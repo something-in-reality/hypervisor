@@ -1,7 +1,7 @@
 #!/bin/bash
 # requirement: R8.3
 # needs: A
-# threshold: memory 3 -> 2 GiB in the file: balloon 900 MiB or more within 5 s, same boot ID, a tmux session survives; back to 3 GiB: within 5 s plan shows the limit at 3 GiB, and at pressure level 1 the balloon is 100 MiB or less
+# threshold: memory 3 -> 2 GiB in the file: balloon 900 MiB or more within 5 s, same boot ID, a tmux session survives; back to 3 GiB: within 5 s plan shows the limit at 3 GiB and the balloon is 100 MiB or less
 # checkpoint: C3
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -36,13 +36,6 @@ if guest tmux has-session -t r83; then session=yes; fi
 guest tmux kill-session -t r83 || true
 configure memory '"3GiB"'
 raised=$(elapsed wait_for 5 limit_raised) || raised=none
-level=$(pressure)
 released=$(elapsed wait_for 5 deflated) || released=none
-if [ "$level" -eq 1 ]; then
-  held="balloon released after $released s"
-else
-  held="balloon $(balloon) MiB held at pressure level $level"
-fi
-measured "balloon $size MiB after $lowered s; same boot ID $same; tmux session $session; limit 3 GiB after $raised s; $held"
-[ "$lowered" != none ] && [ "$same" = yes ] && [ "$session" = yes ] && [ "$raised" != none ] &&
-  { [ "$level" -ne 1 ] || [ "$released" != none ]; }
+measured "balloon $size MiB after $lowered s; same boot ID $same; tmux session $session; limit 3 GiB after $raised s; balloon released after $released s"
+[ "$lowered" != none ] && [ "$same" = yes ] && [ "$session" = yes ] && [ "$raised" != none ] && [ "$released" != none ]

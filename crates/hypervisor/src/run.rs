@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hypervisor_core::config::{self, Bytes, Config, Hardware, Host};
-use hypervisor_core::memory::{self, Controller, HostMemory};
+use hypervisor_core::memory;
 use hypervisor_core::plan::{self, Running, Saved, Stamp};
 use hypervisor_core::protocol::{self, ToGuest, ToHost};
 use vz::{Machine, Serial, Start, Stopped};
@@ -106,7 +106,6 @@ struct Guest {
     /// The configuration file as last read.
     seen: Option<Stamp>,
     agent: Option<Agent>,
-    controller: Controller,
     /// The balloon's target as last set.
     target: u64,
     /// The loopback listener carried to the guest's SMB server.
@@ -287,7 +286,6 @@ pub fn run(path: &Path) -> Result<ExitCode, Error> {
         running,
         seen,
         agent: None,
-        controller: Controller::default(),
         target: plan.memory,
         smb,
         mounted: None,
@@ -409,16 +407,9 @@ impl Guest {
                 self.started.elapsed().as_secs_f32()
             );
         }
-        let target = match guest {
-            Some(guest) => self.controller.target(
-                HostMemory {
-                    pressure: vz::pressure(),
-                },
-                guest,
-                limit,
-            ),
-            None => limit,
-        };
+        // The target is the limit: the stock balloon keeps what it takes in the machine's
+        // footprint, so taking more than the limit asks for returns nothing to the Mac.
+        let target = limit;
         // Set on every tick: a target set before the guest's balloon driver is up is not kept.
         self.machine.set_memory(target);
         if target != self.target {
