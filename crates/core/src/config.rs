@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -29,7 +30,9 @@ impl FromStr for Bytes {
     type Err = Error;
     fn from_str(text: &str) -> Result<Self, Error> {
         let invalid = || Error::Size(text.to_owned());
-        let digits = text.find(|c: char| !c.is_ascii_digit()).ok_or_else(invalid)?;
+        let digits = text
+            .find(|c: char| !c.is_ascii_digit())
+            .ok_or_else(invalid)?;
         let (number, unit) = text.split_at(digits);
         let unit = match unit.trim_start() {
             "B" => 1,
@@ -47,8 +50,16 @@ impl FromStr for Bytes {
 /// The largest binary unit that divides the value: `16GiB`, `512MiB`, `1000B`.
 impl fmt::Display for Bytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let units = [(1u64 << 40, "TiB"), (GIB, "GiB"), (MIB, "MiB"), (1 << 10, "KiB")];
-        match units.iter().find(|(unit, _)| self.0 != 0 && self.0 % unit == 0) {
+        let units = [
+            (1u64 << 40, "TiB"),
+            (GIB, "GiB"),
+            (MIB, "MiB"),
+            (1 << 10, "KiB"),
+        ];
+        match units
+            .iter()
+            .find(|(unit, _)| self.0 != 0 && self.0.is_multiple_of(*unit))
+        {
             Some((unit, name)) => write!(f, "{}{name}", self.0 / unit),
             None => write!(f, "{}B", self.0),
         }
@@ -63,7 +74,9 @@ impl Serialize for Bytes {
 
 impl<'de> Deserialize<'de> for Bytes {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom)
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -79,7 +92,7 @@ pub struct Share {
 impl Share {
     /// The share's virtiofs tag: the first 36 hex digits of the SHA-256 of its path.
     pub fn tag(&self) -> String {
-        todo!()
+        hex(&Sha256::digest(self.path.as_os_str().as_encoded_bytes())[..18])
     }
 }
 
@@ -98,9 +111,31 @@ pub struct Sound {
 pub struct Mac(pub [u8; 6]);
 
 impl fmt::Display for Mac {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [first, rest @ ..] = &self.0;
+        write!(f, "{first:02x}")?;
+        rest.iter().try_for_each(|byte| write!(f, ":{byte:02x}"))
     }
+}
+
+/// Lowercase hexadecimal, two digits per byte.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The TOML form of `Config`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    name: String,
+    directory: Option<PathBuf>,
+    disk_size: Option<Bytes>,
+    memory: Option<Bytes>,
+    #[serde(default)]
+    sound: Sound,
+    home: Option<String>,
+    #[serde(default)]
+    share: Vec<Share>,
 }
 
 /// One guest, as its TOML file states it. Unknown keys are refused.
@@ -149,19 +184,52 @@ pub struct Hardware {
 impl Config {
     /// Parses a configuration file's text. `home` is the Mac user's home directory, which the
     /// default directory is below.
-    pub fn parse(_text: &str, _home: &Path) -> Result<Config, Error> {
-        todo!()
+    pub fn parse(text: &str, home: &Path) -> Result<Config, Error> {
+        let file: File = toml::from_str(text)?;
+        let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+        if file.name.is_empty() || !file.name.chars().all(valid) {
+            return Err(Error::Name(file.name));
+        }
+        let directory = file.directory.unwrap_or_else(|| {
+            home.join("Library/Application Support/hypervisor")
+                .join(&file.name)
+        });
+        if let Some(path) = std::iter::once(&directory)
+            .chain(file.share.iter().map(|share| &share.path))
+            .find(|path| !path.is_absolute())
+        {
+            return Err(Error::Relative(path.clone()));
+        }
+        Ok(Config {
+            name: file.name,
+            directory,
+            disk_size: file.disk_size,
+            memory: file.memory,
+            sound: file.sound,
+            home: file.home,
+            shares: file.share,
+        })
     }
 
     /// `02`, then the first five bytes of the SHA-256 of the name.
     pub fn mac(&self) -> Mac {
-        todo!()
+        let digest = Sha256::digest(&self.name);
+        let mut mac = [0x02; 6];
+        mac[1..].copy_from_slice(&digest[..5]);
+        Mac(mac)
     }
 
     /// The hardware this configuration asks for on `host`: every core, the largest memory
     /// ceiling, the derived MAC, the disk, the shares and the sound streams.
-    pub fn hardware(&self, _host: &Host) -> Hardware {
-        todo!()
+    pub fn hardware(&self, host: &Host) -> Hardware {
+        Hardware {
+            cpus: host.cpus,
+            memory: host.maximum_guest_memory,
+            mac: self.mac(),
+            disk: self.disk(),
+            shares: self.shares.clone(),
+            sound: self.sound,
+        }
     }
 
     /// `<directory>/disk.raw`
@@ -206,4 +274,178 @@ impl Config {
 /// guest, `<name>`, to its control socket.
 pub fn running(home: &Path) -> PathBuf {
     home.join("Library/Application Support/hypervisor/running")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOME: &str = "/Users/dyl";
+
+    fn parse(text: &str) -> Result<Config, Error> {
+        Config::parse(text, Path::new(HOME))
+    }
+
+    #[test]
+    fn minimal() {
+        let config = parse(r#"name = "dev""#).unwrap();
+        assert_eq!(
+            config,
+            Config {
+                name: "dev".into(),
+                directory: "/Users/dyl/Library/Application Support/hypervisor/dev".into(),
+                disk_size: None,
+                memory: None,
+                sound: Sound::default(),
+                home: None,
+                shares: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn full() {
+        let config = parse(
+            r#"
+            name = "work-2"
+            directory = "/tmp/work"
+            disk_size = "200GiB"
+            memory = "16GiB"
+            sound = { output = true }
+            home = "dyl"
+
+            [[share]]
+            path = "/Users/dyl/Downloads"
+
+            [[share]]
+            path = "/Users/dyl/code"
+            read_only = true
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.directory, Path::new("/tmp/work"));
+        assert_eq!(config.disk_size, Some(Bytes(200 * GIB)));
+        assert_eq!(config.memory, Some(Bytes(16 * GIB)));
+        assert_eq!(
+            config.sound,
+            Sound {
+                output: true,
+                input: false
+            }
+        );
+        assert_eq!(config.home.as_deref(), Some("dyl"));
+        assert_eq!(
+            config.shares,
+            [
+                Share {
+                    path: "/Users/dyl/Downloads".into(),
+                    read_only: false
+                },
+                Share {
+                    path: "/Users/dyl/code".into(),
+                    read_only: true
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_keys_are_refused() {
+        for text in [
+            "name = \"dev\"\nrosetta = true",
+            "name = \"dev\"\nsound = { output = true, video = true }",
+            "name = \"dev\"\n[[share]]\npath = \"/a\"\ntag = \"x\"",
+            "name = \"dev\"\nshares = []",
+        ] {
+            assert!(matches!(parse(text), Err(Error::Toml(_))), "{text}");
+        }
+    }
+
+    #[test]
+    fn name_is_required_and_validated() {
+        assert!(matches!(parse("memory = \"1GiB\""), Err(Error::Toml(_))));
+        for name in ["", "Dev", "dev_1", "dev.1", "dév", "a b"] {
+            let text = format!("name = {name:?}");
+            assert!(
+                matches!(parse(&text), Err(Error::Name(n)) if n == name),
+                "{name}"
+            );
+        }
+        assert!(parse("name = \"dev-2\"").is_ok());
+    }
+
+    #[test]
+    fn relative_paths_are_refused() {
+        assert!(matches!(
+            parse("name = \"dev\"\ndirectory = \"vm/dev\""),
+            Err(Error::Relative(path)) if path == Path::new("vm/dev")
+        ));
+        assert!(matches!(
+            parse("name = \"dev\"\n[[share]]\npath = \"code\""),
+            Err(Error::Relative(path)) if path == Path::new("code")
+        ));
+    }
+
+    #[test]
+    fn invalid_size_is_refused() {
+        let error = parse("name = \"dev\"\nmemory = \"16GB\"").unwrap_err();
+        assert!(error.to_string().contains("invalid size `16GB`"), "{error}");
+    }
+
+    #[test]
+    fn json_round_trip() {
+        let config = parse(
+            "name = \"dev\"\nmemory = \"16GiB\"\nhome = \"dyl\"\nsound = { input = true }\n\
+             [[share]]\npath = \"/Users/dyl/code\"\nread_only = true",
+        )
+        .unwrap();
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&json).unwrap(), config);
+    }
+
+    /// `printf %s dev | sha256sum` gives `ef260e9aa3c673af…`.
+    #[test]
+    fn mac_follows_belmont() {
+        let config = parse("name = \"dev\"").unwrap();
+        assert_eq!(config.mac(), Mac([0x02, 0xef, 0x26, 0x0e, 0x9a, 0xa3]));
+        assert_eq!(config.mac().to_string(), "02:ef:26:0e:9a:a3");
+    }
+
+    /// `printf %s /Users/dyl/code | sha256sum` gives `eff54f52738ef6db9227488a6db8af4ffa98e66a…`.
+    #[test]
+    fn tag_follows_belmont() {
+        let share = Share {
+            path: "/Users/dyl/code".into(),
+            read_only: false,
+        };
+        assert_eq!(share.tag(), "eff54f52738ef6db9227488a6db8af4ffa98");
+    }
+
+    #[test]
+    fn hardware() {
+        let config = parse(
+            "name = \"dev\"\nmemory = \"8GiB\"\nsound = { output = true }\n\
+             [[share]]\npath = \"/b\"\n[[share]]\npath = \"/a\"",
+        )
+        .unwrap();
+        let host = Host {
+            cpus: 12,
+            memory: 24 * GIB,
+            maximum_guest_memory: 18 * GIB,
+        };
+        assert_eq!(
+            config.hardware(&host),
+            Hardware {
+                cpus: 12,
+                memory: 18 * GIB,
+                mac: config.mac(),
+                disk: "/Users/dyl/Library/Application Support/hypervisor/dev/disk.raw".into(),
+                shares: config.shares.clone(),
+                sound: Sound {
+                    output: true,
+                    input: false
+                },
+            }
+        );
+    }
 }

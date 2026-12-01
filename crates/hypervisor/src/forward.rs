@@ -1,9 +1,18 @@
 //! Listeners on the Mac whose connections are carried to the guest.
 
+use std::fs;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+
+use rustix::io::Errno;
+use rustix::net::Shutdown;
 
 /// Where a forward listens.
 pub enum Listen {
@@ -15,21 +24,250 @@ pub enum Listen {
 /// A listening forward. Dropping it closes the listener and removes a Unix socket's file;
 /// connections already carried stay until either side closes.
 pub struct Forward {
-    _private: (),
+    listener: Listener,
 }
 
 /// Listens at `listen` and carries each accepted connection, both directions with half-close, to
 /// the stream `dial` returns. A connection whose dial fails is closed. Returns once listening.
 pub fn serve(
-    _listen: Listen,
-    _dial: impl Fn() -> io::Result<OwnedFd> + Send + Sync + 'static,
+    listen: Listen,
+    dial: impl Fn() -> io::Result<OwnedFd> + Send + Sync + 'static,
 ) -> io::Result<Forward> {
-    todo!()
+    let dial = Arc::new(dial);
+    let listener = Listener::new(listen, move |client| {
+        let dial = Arc::clone(&dial);
+        thread::spawn(move || {
+            let Ok(guest) = dial() else { return };
+            let ends = Arc::new((client, guest));
+            let reverse = Arc::clone(&ends);
+            thread::spawn(move || copy(&reverse.1, &reverse.0));
+            copy(&ends.0, &ends.1);
+        });
+    })?;
+    Ok(Forward { listener })
 }
 
 impl Forward {
     /// The address a TCP forward listens at, with the port the system chose for port 0.
     pub fn address(&self) -> Option<SocketAddr> {
-        todo!()
+        match self.listener.address {
+            Listen::Unix(_) => None,
+            Listen::Tcp(address) => Some(address),
+        }
+    }
+}
+
+/// Copies `from` to `to` until `from` ends or either fails, then shuts down `to`'s write side.
+fn copy(from: &OwnedFd, to: &OwnedFd) {
+    let mut buffer = vec![0; 256 << 10];
+    'copy: loop {
+        let length = match rustix::io::read(from, &mut buffer) {
+            Ok(0) => break,
+            Ok(length) => length,
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
+        };
+        let mut written = 0;
+        while written < length {
+            match rustix::io::write(to, &buffer[written..length]) {
+                Ok(count) => written += count,
+                Err(Errno::INTR) => {}
+                Err(_) => break 'copy,
+            }
+        }
+    }
+    let _ = rustix::net::shutdown(to, Shutdown::Write);
+}
+
+/// A bound listener and its accept thread, which passes each connection to a handler. Dropping
+/// it ends the thread and removes a Unix socket's file.
+pub(crate) struct Listener {
+    /// The bound address; a TCP port 0 is resolved.
+    address: Listen,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Listener {
+    /// Binds `listen`, replacing a socket file left at a Unix path, and starts the accept thread.
+    pub(crate) fn new(
+        listen: Listen,
+        handle: impl Fn(OwnedFd) + Send + 'static,
+    ) -> io::Result<Listener> {
+        type Accept = Box<dyn Fn() -> io::Result<OwnedFd> + Send>;
+        let (address, accept): (Listen, Accept) = match listen {
+            Listen::Unix(path) => {
+                remove_socket(&path)?;
+                let listener = UnixListener::bind(&path)?;
+                let accept = move || listener.accept().map(|(stream, _)| stream.into());
+                (Listen::Unix(path), Box::new(accept))
+            }
+            Listen::Tcp(address) => {
+                let listener = TcpListener::bind(address)?;
+                let address = listener.local_addr()?;
+                let accept = move || listener.accept().map(|(stream, _)| stream.into());
+                (Listen::Tcp(address), Box::new(accept))
+            }
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            loop {
+                let connection = accept();
+                if stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(connection) = connection {
+                    handle(connection);
+                }
+            }
+        });
+        Ok(Listener { address, stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for Listener {
+    /// Sets the stop flag and connects once, which wakes the accept thread to see it.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let woken = match &self.address {
+            Listen::Unix(path) => UnixStream::connect(path).is_ok(),
+            Listen::Tcp(address) => TcpStream::connect(address).is_ok(),
+        };
+        if woken && let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Listen::Unix(path) = &self.address {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Removes a socket file at `path`; anything else there stays, and binding then fails.
+pub(crate) fn remove_socket(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(path),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// A forward at `<dir>/f.sock` whose dial hands out one end of a pair; the other end goes to
+    /// the returned receiver.
+    fn forward(dir: &Path) -> (Forward, PathBuf, std::sync::mpsc::Receiver<UnixStream>) {
+        let path = dir.join("f.sock");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let sender = Mutex::new(sender);
+        let forward = serve(Listen::Unix(path.clone()), move || {
+            let (ours, guest) = UnixStream::pair()?;
+            sender.lock().unwrap().send(guest).unwrap();
+            Ok(ours.into())
+        })
+        .unwrap();
+        (forward, path, receiver)
+    }
+
+    #[test]
+    fn unix_both_ways_with_half_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_forward, path, guests) = forward(dir.path());
+        let mut client = UnixStream::connect(&path).unwrap();
+        let mut guest = guests.recv().unwrap();
+
+        client.write_all(b"ping").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut received = Vec::new();
+        guest.read_to_end(&mut received).unwrap();
+        assert_eq!(received, b"ping");
+
+        guest.write_all(b"pong").unwrap();
+        drop(guest);
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"pong");
+    }
+
+    #[test]
+    fn carries_64_mib_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_forward, path, guests) = forward(dir.path());
+        let client = UnixStream::connect(&path).unwrap();
+        let mut guest = guests.recv().unwrap();
+        let data: Vec<u8> = (0..64u32 << 20).map(|i| (i % 251) as u8).collect();
+        let sent = data.clone();
+        let mut writer = client.try_clone().unwrap();
+        let writing = thread::spawn(move || {
+            writer.write_all(&sent).unwrap();
+            writer.shutdown(Shutdown::Write).unwrap();
+        });
+        let mut received = Vec::new();
+        guest.read_to_end(&mut received).unwrap();
+        writing.join().unwrap();
+        assert!(received == data);
+    }
+
+    #[test]
+    fn dial_failure_closes_the_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.sock");
+        let _forward =
+            serve(Listen::Unix(path.clone()), || Err(io::ErrorKind::ConnectionRefused.into()))
+                .unwrap();
+        let mut client = UnixStream::connect(&path).unwrap();
+        let mut received = Vec::new();
+        assert_eq!(client.read_to_end(&mut received).unwrap(), 0);
+    }
+
+    #[test]
+    fn drop_removes_the_socket_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (forward, path, _guests) = forward(dir.path());
+        assert!(path.exists());
+        drop(forward);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn replaces_a_socket_file_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(UnixListener::bind(dir.path().join("f.sock")).unwrap());
+        let (_forward, path, guests) = forward(dir.path());
+        let _client = UnixStream::connect(&path).unwrap();
+        guests.recv().unwrap();
+    }
+
+    #[test]
+    fn tcp_on_port_0() {
+        let (sender, guests) = std::sync::mpsc::channel();
+        let sender = Mutex::new(sender);
+        let forward = serve(Listen::Tcp("127.0.0.1:0".parse().unwrap()), move || {
+            let (ours, guest) = UnixStream::pair()?;
+            sender.lock().unwrap().send(guest).unwrap();
+            Ok(ours.into())
+        })
+        .unwrap();
+        let address = forward.address().unwrap();
+        assert_ne!(address.port(), 0);
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut guest = guests.recv().unwrap();
+        client.write_all(b"ping").unwrap();
+        let mut buffer = [0; 4];
+        guest.read_exact(&mut buffer).unwrap();
+        assert_eq!(&buffer, b"ping");
+        guest.write_all(b"pong").unwrap();
+        client.read_exact(&mut buffer).unwrap();
+        assert_eq!(&buffer, b"pong");
+        drop(forward);
+        assert!(TcpStream::connect(address).is_err());
     }
 }

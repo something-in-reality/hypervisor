@@ -4,9 +4,75 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[dependencies]
-hypervisor-core.workspace = true
-thiserror.workspace = true
+[lints]
+workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+hypervisor-core.workspace = true
 libc.workspace = true
+thiserror.workspace = true
+block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSData",
+    "NSError",
+    "NSFileHandle",
+    "NSObject",
+    "NSString",
+    "NSURL",
+] }
+objc2-virtualization = { version = "0.3", default-features = false, features = [
+    "block2",
+    "dispatch2",
+    "std",
+    "VZAudioDeviceConfiguration",
+    "VZAudioInputStreamSource",
+    "VZAudioOutputStreamSink",
+    "VZBootLoader",
+    "VZDirectoryShare",
+    "VZDirectorySharingDeviceConfiguration",
+    "VZDiskImageStorageDeviceAttachment",
+    "VZEFIBootLoader",
+    "VZEFIVariableStore",
+    "VZEntropyDeviceConfiguration",
+    "VZFileHandleSerialPortAttachment",
+    "VZGenericMachineIdentifier",
+    "VZGenericPlatformConfiguration",
+    "VZHostAudioInputStreamSource",
+    "VZHostAudioOutputStreamSink",
+    "VZMACAddress",
+    "VZMemoryBalloonDevice",
+    "VZMemoryBalloonDeviceConfiguration",
+    "VZNATNetworkDeviceAttachment",
+    "VZNetworkDeviceAttachment",
+    "VZNetworkDeviceConfiguration",
+    "VZPlatformConfiguration",
+    "VZSerialPortAttachment",
+    "VZSerialPortConfiguration",
+    "VZSharedDirectory",
+    "VZSingleDirectoryShare",
+    "VZSocketDevice",
+    "VZSocketDeviceConfiguration",
+    "VZStorageDeviceAttachment",
+    "VZStorageDeviceConfiguration",
+    "VZVirtioBlockDeviceConfiguration",
+    "VZVirtioConsoleDeviceSerialPortConfiguration",
+    "VZVirtioEntropyDeviceConfiguration",
+    "VZVirtioFileSystemDeviceConfiguration",
+    "VZVirtioNetworkDeviceConfiguration",
+    "VZVirtioSocketConnection",
+    "VZVirtioSocketDevice",
+    "VZVirtioSocketDeviceConfiguration",
+    "VZVirtioSoundDeviceConfiguration",
+    "VZVirtioSoundDeviceInputStreamConfiguration",
+    "VZVirtioSoundDeviceOutputStreamConfiguration",
+    "VZVirtioSoundDeviceStreamConfiguration",
+    "VZVirtioTraditionalMemoryBalloonDevice",
+    "VZVirtioTraditionalMemoryBalloonDeviceConfiguration",
+    "VZVirtualMachine",
+    "VZVirtualMachineConfiguration",
+    "VZVirtualMachineDelegate",
+] }

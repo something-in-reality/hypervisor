@@ -28,7 +28,10 @@ only as the first guest, used for parity in C1.
 - **Signing: a self-signed certificate whose key the owner holds.** Every release then keeps one
   designated requirement (E§C). It rules out vmnet custom networks and USB passthrough; neither is
   used.
-- **Everything below is in scope in one pass.** Checkpoints are ordered by risk, not deferral.
+- **Headless first, and lightweight.** The screenless half is built and proven before any display
+  work: reach, the home mount, memory, saved state, then sound and the clipboard. The owner lives
+  in one guest, reached from a terminal on the Mac. At every choice the smaller design wins, and
+  what the headless goal does not need is deferred with its reason ("Deferred" below).
 - **The guest starts at login.** The owner logs in to macOS and is in the guest seconds later.
 - **Working files live on the guest's disk.** Shared folders are for exchange with Mac applications.
   The guest's home appears on the Mac at `~/<name>` while the guest runs.
@@ -53,7 +56,8 @@ only as the first guest, used for parity in C1.
     file, against the running guest ("starts" if none runs). It changes nothing;
   - `hypervisor console <cfg>` attaches to the serial console.
 
-  The running hypervisor re-reads its file when it changes (kqueue). belmont writes the file
+  The running hypervisor re-reads its file when it changes: it compares the file's inode, size and
+  modification time every 2 s, on the tick that also decides memory. belmont writes the file
   atomically, and that is its whole apply. `plan` exists because belmont's plan must say "restarts
   guest `<name>`" before anything is written, and only the running hypervisor can answer that.
   There is no apply verb and no reload signal.
@@ -64,16 +68,18 @@ only as the first guest, used for parity in C1.
     belmont's formulas, so leases and mounts do not move;
   - EFI variables: recreated at each cold boot, kept across saved state;
   - machine identifier, the balloon target, and whether to restore.
-- **One host↔guest channel, virtio-vsock**, for:
-  - ssh (`systemd-ssh-generator`, systemd 262);
-  - the agent (port 1024, JSON lines, bulk data on separate connections);
-  - port forwards;
-  - the guest's home over SMB (E§G).
+- **One host↔guest channel, virtio-vsock**, which the hypervisor always dials
+  (`connectToPort:`); nothing in the guest dials the Mac. Each guest port is a systemd socket unit:
+  - 22: sshd (`sshd -i` per connection), reached on the Mac at `<directory>/ssh.sock`;
+  - 1024: the agent, one process per connection, JSON lines on its standard input and output;
+  - 445: the guest's home over SMB (E§G).
 
   Reaching the guest never uses a network address.
 - **Memory.** The ceiling is the Mac's maximum. The configured `memory` is a limit the balloon
   enforces, live: the balloon's target is writable while the guest runs, and there is no hot-add
-  (E§A).
+  (E§A). At rest the target is the limit. Memory the guest used and freed is returned by lowering
+  the target to the guest's use plus 1 GiB until the balloon has taken the free pages, then
+  raising it again. Under pressure on the Mac the target is what the guest cannot free plus 1 GiB.
 - **Stopping saves the machine state when it can be restored, and otherwise shuts down cleanly.** VZ
   refuses to restore into different hardware (verified, E§C). So hardware changes apply at restart,
   and everything else survives hypervisor upgrades and Mac reboots.
@@ -87,36 +93,29 @@ only as the first guest, used for parity in C1.
 ## Configuration
 
 ```toml
-name = "work"                # required; launchd label, VZ label, ~/<name>. A change is refused.
+name = "work"                # required; ~/<name>. A change is refused.
 directory = "…"              # default ~/Library/Application Support/hypervisor/<name>. At restart.
 disk_size = "200GiB"         # <directory>/disk.raw grows to at least this; never shrinks. At restart.
 memory = "16GiB"             # limit; default the Mac's memory less the reserve. Live (R3.3).
-displays = 1                 # 0 to 16. Live with the custom GPU, at restart with the stock device.
-sound = { output = true, input = true }   # At restart.
-rosetta = true               # At restart.
-nested_virtualization = false             # At restart.
-camera = false               # Live.
+sound = { output = true, input = true }   # default both false. At restart.
 home = "dyl"                 # guest user whose home is mounted at ~/<name>; absent: none. Live.
 
-[[share]]                    # a Mac directory, mounted at the same path in the guest. Live.
+[[share]]                    # a Mac directory, one virtiofs device under belmont's tag. At restart.
 path = "/Users/dyl/Downloads"
-read_only = false
-
-[[forward]]                  # a guest vsock port reached from the Mac. Live.
-guest = 22
-listen = "unix"              # <directory>/forward/22.sock, or "<address>:<port>" for TCP
-
-[[usb]]                      # a disk image attached as USB mass storage. Live.
-image = "/path/to/extra.img"
 read_only = false
 ```
 
+Unknown keys are refused. `displays`, `rosetta`, `nested_virtualization`, `camera`, `[[forward]]` and
+`[[usb]]` arrive with their checkpoints ("Deferred").
+
 The directory holds:
 - `disk.raw`, `efi-variables`, `machine-identifier`;
-- `machine.vzsave`, the saved state;
-- `console.log`, `hypervisor.log`;
-- `control.sock`, the socket `plan` and `console` use;
-- `forward/`.
+- `machine.vzsave`, the saved state, and `machine.json`, the hardware and disk it depends on;
+- `console.log`;
+- `control.sock`, the socket `plan`, `console` and other guests' hypervisors use;
+- `ssh.sock`, carried to the guest's sshd.
+
+The hypervisor logs to standard error; the launchd agent names the file.
 
 ## Requirements
 
@@ -127,7 +126,7 @@ and the procedure. Baselines are today's guest under vfkit (E§D).
 
 | | Requirement | Check |
 |---|---|---|
-| R1.1 | ssh reaches the guest over vsock without the relay | A: `time ssh -o ControlMaster=no -o ProxyCommand='nc -U <dir>/forward/22.sock' g true` under 100 ms (today 1.5 s) |
+| R1.1 | ssh reaches the guest over vsock without the relay | A: `time ssh -o ControlMaster=no -o ProxyCommand='nc -U <dir>/ssh.sock' g true` under 100 ms (today 1.5 s) |
 | R1.2 | That session is independent of anything belmont runs in the guest | A: a `while sleep 1; do date; done` session survives `systemctl restart belmont` in the guest |
 | R1.3 | Reaching the guest causes no "find devices on local networks" prompt | O: on a fresh install, ssh, the home mount and the forwards prompt nothing, and Hypervisor is absent from Privacy › Local Network |
 | R1.4 | vsock moves bulk data | A: `ssh g 'head -c 4G /dev/zero' >/dev/null` at 500 MiB/s or more |
@@ -277,24 +276,22 @@ VZ exposes only `CPUCount`, so macOS places the virtual CPUs on performance and 
 
 | Crate | Interface | Runs on |
 |---|---|---|
-| `config` | `Config::parse(&str)`; `Config::hardware() -> Hardware` (`Eq`, what saved state depends on); the derivations (MAC, tag, effective memory) | Linux and Mac |
-| `plan` | `plan(Option<&Running>, &Config) -> Plan`; `Plan: Display` (R8.2) | Linux and Mac |
-| `protocol` | `enum ToGuest`, `enum ToHost`, as JSON lines | Linux and Mac |
-| `memory` | `fn target(HostMemory, GuestMemory, limit) -> u64`, a pure function evaluated every 2 s | Linux and Mac |
-| `devices` | Custom virtio devices (`input`, `gpu`, `blk` if R9.3 needs it), as state machines over `trait Queue` | Linux (tests) and Mac |
-| `vz` | `Machine::{start, reconcile, save, stop}`; the macOS 27 bindings | Mac |
-| `app` | The `hypervisor` binary: commands, control socket, windows and input, pasteboard, forwards, the home mount, launchd signals | Mac |
-| `agent` | The guest side of `protocol`: data-control clipboard, notifications, clock, battery, share mounts, camera | Linux |
+| `core` | `Config::parse`; `Config::hardware() -> Hardware` (`Eq`, what saved state depends on); the derivations (MAC, tag, `memory::effective`); `plan(Option<&Running>, &Config, &Host, &[Peer]) -> Plan`, `Plan: Display` (R8.2); `memory::Controller::target`, evaluated every 2 s; `protocol::{ToGuest, ToHost}` as JSON lines | Linux and Mac |
+| `vz` | `Machine::{start, save, request_stop, stop, set_memory, connect}` over objc2-virtualization; `host()`, `pressure()` | Mac |
+| `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick), `plan`, `console`; the control socket, forwards, the home mount, the console | Mac (its modules but `run` are tested on Linux) |
+| `agent` | The guest side of `protocol`: memory figures and the clock | Linux |
 | `harness` | The `hypervisor-test` binary | Mac |
 
-Unsafe code lives only in `vz` and `devices`. Each site carries `#[expect(unsafe_code, reason = …)]`,
+Custom virtio devices (`devices`) arrive with the display checkpoints. Unsafe code lives only in
+`vz`. Each site carries `#[expect(unsafe_code, reason = …)]`,
 so `rg 'expect\(unsafe_code'` is the review list.
 
 **Packaging.**
 - `nix build .#hypervisor` (aarch64-darwin, `apple-sdk_27`) produces an unsigned `Hypervisor.app`.
-- `nix run .#install -- --key <file> --cert <file>` places it at `~/Applications/Hypervisor.app` and
-  signs it with nixpkgs' `rcodesign`, with R2.3's entitlements and an Info.plist carrying the usage
-  descriptions and the version.
+- `nix run .#install -- identity <directory>` creates the self-signed certificate and its key, once.
+- `nix run .#install -- --key <file> --cert <file>` places the app at `~/Applications/Hypervisor.app`
+  and signs it with nixpkgs' `rcodesign`, with R2.3's entitlements and an Info.plist carrying the
+  usage descriptions and the version.
 - The key never enters the store.
 
 **Boundaries.**
@@ -316,20 +313,20 @@ so `rg 'expect\(unsafe_code'` is the review list.
 
   E§F maps each line of the script to its replacement.
 - **The guest module ships:**
-  - the agent;
-  - share mounts;
-  - sshd on vsock (`systemd-ssh-generator`);
-  - the home export (smbd on 127.0.0.1:445 behind `systemd-socket-proxyd` on vsock port 445, E§G);
-  - kernel modules (`virtio_snd`, `virtio_gpu`, `virtio_input`, the vsock transport, `test_power`,
-    and `v4l2loopback` with `camera`);
-  - the SSD udev rule, `fstrim`, and Rosetta.
+  - the agent, on vsock port 1024;
+  - sshd on vsock port 22 (a socket unit of its own, `sshd -i` per connection);
+  - the home export (smbd on 127.0.0.1:445 behind `systemd-socket-proxyd` on vsock port 445, E§G),
+    for the users in its one option, `hypervisor.homes`;
+  - kernel modules (the vsock transport, virtiofs, the balloon, `virtio_snd`);
+  - with their checkpoints: share mounts, the SSD udev rule, `fstrim`, Rosetta.
 
   belmont's cluster roles are not this project's concern.
 
 ## Checkpoints
 
-Ordered by risk: the one part that may not work, the GPU, is proven second. Each checkpoint is one
-agent session and ends with the harness output of its checks.
+Headless first: C1, C3, C4, C6 and C7 come before anything with a window. C2 and C5 (GPU, display,
+input) follow the headless set, then C8 to C11. Each checkpoint ends with the harness output of
+its checks.
 
 | | Adds | Checks | Decides or leaves |
 |---|---|---|---|
@@ -345,12 +342,26 @@ agent session and ends with the harness output of its checks.
 | C10 Time, power, LAN | Wake clock step, battery, the sleep assertion, notifications, TCP forwards | R12.1–R12.4, R11.2, R2.2 (notifications) | |
 | C11 Rosetta, nested, camera | The configuration booleans; the camera over vsock | R13.4–R13.6, R2.2 (camera) | |
 
+### Deferred, with the reason
+
+- **`[[forward]]`, and R11.3**: ssh has `ssh.sock` and the home has its own loopback listener, both
+  derived; no other forward is needed until LAN ports (C10).
+- **Live shares (R8.3's share, R10)**: C1 keeps belmont's one device per share so `dev` boots
+  unchanged; C8 replaces them with one device and makes shares live.
+- **E-mem**: it needs a custom balloon device; the stock balloon with the reclaim above meets R3.2.
+- **`hypervisor.log`**: standard error is the log; launchd names the file.
+- **Clipboard without a window (C7)**: data-control needs a Wayland compositor in the guest. In
+  a terminal the clipboard is the terminal's (OSC 52), which needs nothing from the hypervisor.
+- **R1.9 under launchd, R1.6 at login**: the harness adds no launchd job on the owner's Mac; it
+  restarts the process itself. The launchd agent is belmont's (BELMONT.md).
+
 ## Steering
 
 **Rules for an implementing agent.**
 1. **Done is the output of `hypervisor-test run <checks>` on the Mac, pasted unedited.** O checks are
    listed as waiting.
-2. **Only scratch guests**, under `$TMPDIR/hypervisor-test/<run>/`. Never start, stop or read a guest
+2. **Only scratch guests**, under `/tmp/hypervisor-test/<run>/` (short: a Unix socket's path is at
+   most 104 bytes). Never start, stop or read a guest
    the owner uses, and never touch `/var/lib/belmont`.
 3. **Memory is scarce.** No scratch guest starts below 25% free memory (`memory_pressure`). Scratch
    guests get 2 GiB unless a check says otherwise.

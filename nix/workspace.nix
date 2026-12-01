@@ -60,10 +60,8 @@ in
   };
 
   devShells.default = craneLib.devShell {
-    packages = lib.optionals hostPlatform.isDarwin [
-      pkgs.apple-sdk_27
-      pkgs.rcodesign
-    ];
+    inherit (commonArgs) buildInputs;
+    packages = lib.optionals hostPlatform.isDarwin [ pkgs.rcodesign ];
     # Off the folder the Mac and the guest share, and one directory for every build.
     shellHook = ''
       export CARGO_TARGET_DIR="$HOME/.cache/hypervisor/target"

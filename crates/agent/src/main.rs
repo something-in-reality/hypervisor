@@ -1,5 +1,88 @@
 //! `hypervisor-agent`: the guest side of `hypervisor_core::protocol`.
+//!
+//! systemd starts one agent per vsock connection with the connection as standard input and
+//! output. Each line read is a `ToGuest`, answered by one `ToHost` line; the agent exits at the
+//! end of its input.
 
-fn main() {
-    todo!()
+use std::io::{self, BufRead, Write};
+
+use hypervisor_core::memory::GuestMemory;
+use hypervisor_core::protocol::{ToGuest, ToHost};
+use rustix::time::{ClockId, Timespec, clock_settime};
+
+fn main() -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let reply = match serde_json::from_str(&line?) {
+            Ok(request) => handle(request).unwrap_or_else(|message| ToHost::Error { message }),
+            Err(error) => ToHost::Error {
+                message: format!("invalid request: {error}"),
+            },
+        };
+        serde_json::to_writer(&mut stdout, &reply)?;
+        stdout.write_all(b"\n")?;
+        stdout.flush()?;
+    }
+    Ok(())
+}
+
+/// Carries out one request.
+fn handle(request: ToGuest) -> Result<ToHost, String> {
+    match request {
+        ToGuest::Memory => {
+            let text = std::fs::read_to_string("/proc/meminfo")
+                .map_err(|error| format!("cannot read `/proc/meminfo`: {error}"))?;
+            meminfo(&text).map(ToHost::Memory)
+        }
+        ToGuest::Clock { realtime_ns } => {
+            let time = Timespec {
+                tv_sec: (realtime_ns / 1_000_000_000) as _,
+                tv_nsec: (realtime_ns % 1_000_000_000) as _,
+            };
+            clock_settime(ClockId::Realtime, time)
+                .map_err(|error| format!("cannot set `CLOCK_REALTIME`: {error}"))?;
+            Ok(ToHost::Done)
+        }
+    }
+}
+
+/// `MemTotal`, `MemFree` and `MemAvailable` of `/proc/meminfo`'s text, in bytes.
+fn meminfo(text: &str) -> Result<GuestMemory, String> {
+    let field = |name: &str| -> Result<u64, String> {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+            .and_then(|value| value.trim().strip_suffix("kB")?.trim().parse::<u64>().ok())
+            .map(|kib| kib * 1024)
+            .ok_or_else(|| format!("no `{name}` in `/proc/meminfo`"))
+    };
+    Ok(GuestMemory {
+        total: field("MemTotal")?,
+        free: field("MemFree")?,
+        available: field("MemAvailable")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_meminfo() {
+        let text = "MemTotal:        2014340 kB\n\
+                    MemFree:          123456 kB\n\
+                    MemAvailable:    1500000 kB\n\
+                    Buffers:            4096 kB\n";
+        assert_eq!(
+            meminfo(text),
+            Ok(GuestMemory {
+                total: 2014340 * 1024,
+                free: 123456 * 1024,
+                available: 1500000 * 1024,
+            })
+        );
+        assert_eq!(
+            meminfo("MemTotal: 1 kB\n"),
+            Err("no `MemFree` in `/proc/meminfo`".to_owned())
+        );
+    }
 }

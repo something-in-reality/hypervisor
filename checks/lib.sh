@@ -1,0 +1,170 @@
+#!/bin/bash
+# The scratch guest's lifecycle and the helpers every check sources. hypervisor-test sets HV, CFG,
+# DIR (the guest's directory), RUN (the run directory), NAME, GUEST (an ssh command), IMAGE and REPO.
+# macOS tools only, bash 3.2.
+
+set -eEuo pipefail
+trap 'echo "failed: $BASH_COMMAND (line $LINENO)" >&2' ERR
+
+# Prints `measured: <value>`, the line hypervisor-test reports.
+measured() {
+  echo "measured: $*"
+}
+
+# Runs `command…` until it succeeds, for at most `seconds`.
+wait_for() {
+  local deadline=$(($(date +%s) + $1))
+  shift
+  until "$@"; do
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    sleep 0.1
+  done
+}
+
+# Prints the wall-clock seconds `command…` took, to the millisecond; its standard output is
+# discarded and its standard error goes to the log.
+elapsed() {
+  local TIMEFORMAT=%3R
+  { time "$@" >/dev/null 2>&3; } 3>&2 2>&1
+}
+
+# Prints the value of an awk expression: `calc "$a < 0.1"` prints 1 or 0.
+calc() {
+  awk "BEGIN { print $1 }"
+}
+
+# Runs a command in the guest as root over vsock ssh.
+guest() {
+  # shellcheck disable=SC2086 # GUEST is an ssh command line
+  $GUEST "$@"
+}
+
+boot_id() {
+  guest cat /proc/sys/kernel/random/boot_id
+}
+
+# Prints the Mac's free memory in percent, from memory_pressure.
+free_memory() {
+  /usr/bin/memory_pressure | sed -n 's/^System-wide memory free percentage: \([0-9]*\)%$/\1/p'
+}
+
+# Writes the default configuration of the guest NAME in DIR to CFG.
+write_config() {
+  cat >"$CFG" <<EOF
+name = "$NAME"
+directory = "$DIR"
+memory = "2GiB"
+disk_size = "8GiB"
+home = "scratch"
+EOF
+}
+
+# Sets `key = value` in CFG, in place; `value` is TOML.
+configure() {
+  local text
+  if grep -q "^$1 = " "$CFG"; then
+    text=$(sed "s|^$1 = .*|$1 = $2|" "$CFG")
+  else
+    text=$(printf '%s\n%s = %s' "$(cat "$CFG")" "$1" "$2")
+  fi
+  printf '%s\n' "$text" >"$CFG"
+}
+
+# Creates the guest: DIR with `disk.raw` an APFS clone of IMAGE, and the default configuration.
+create() {
+  mkdir -p "$DIR"
+  cp -c "$IMAGE" "$DIR/disk.raw"
+  write_config
+}
+
+# Whether the hypervisor named by RUN/pid runs.
+running() {
+  [ -s "$RUN/pid" ] && kill -0 "$(cat "$RUN/pid")" 2>/dev/null
+}
+
+# Starts `$HV run $CFG` in the background (pid in RUN/pid, its exit status in RUN/status when it
+# exits) and waits up to 120 s for ssh. Refused below 25% free memory.
+start() {
+  local free deadline
+  free=$(free_memory)
+  if [ "$free" -lt 25 ]; then
+    echo "start: free memory ${free}% is below 25%" >&2
+    return 1
+  fi
+  cat >"$RUN/ssh_config" <<EOF
+Host scratch
+  User root
+  ProxyCommand nc -U $DIR/ssh.sock
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  ControlMaster no
+  ControlPath none
+  LogLevel ERROR
+  PreferredAuthentications none,password
+  BatchMode no
+EOF
+  rm -f "$RUN/pid" "$RUN/status"
+  (
+    status=0
+    "$HV" run "$CFG" </dev/null >>"$RUN/hypervisor.log" 2>&1 &
+    echo $! >"$RUN/pid"
+    wait $! || status=$?
+    echo "$status" >"$RUN/status"
+  ) </dev/null >/dev/null 2>&1 &
+  wait_for 5 test -s "$RUN/pid"
+  deadline=$(($(date +%s) + 120))
+  until guest true 2>/dev/null; do
+    if [ -e "$RUN/status" ]; then
+      echo "start: $HV exited with status $(cat "$RUN/status"), see $RUN/hypervisor.log" >&2
+      return 1
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      echo "start: no ssh within 120 s" >&2
+      return 1
+    fi
+    sleep 0.1
+  done
+}
+
+# Sends SIGTERM to the hypervisor RUN/pid names, waits up to 150 s for it to exit and returns its
+# exit status.
+stop() {
+  local pid
+  [ -s "$RUN/pid" ] || return 0
+  pid=$(cat "$RUN/pid")
+  kill -TERM "$pid" 2>/dev/null || true
+  if ! wait_for 150 exited "$pid"; then
+    echo "stop: $HV ($pid) still runs after 150 s" >&2
+    return 1
+  fi
+  rm -f "$RUN/pid"
+  wait_for 5 test -s "$RUN/status"
+  return "$(cat "$RUN/status")"
+}
+
+exited() {
+  ! kill -0 "$1" 2>/dev/null
+}
+
+# Prints the free -b total of the guest's memory, in bytes.
+memory_total() {
+  guest free -b | awk '/^Mem:/ { print $2 }'
+}
+
+# Prints the pid of the Virtualization.framework VM process (com.apple.Virtualization.VirtualMachine,
+# an XPC service of the hypervisor) that holds DIR/disk.raw open.
+vm_process() {
+  local pid
+  for pid in $(lsof -t "$DIR/disk.raw"); do
+    case $(ps -o comm= -p "$pid") in
+      *com.apple.Virtualization.VirtualMachine) echo "$pid" && return 0 ;;
+    esac
+  done
+  echo "vm_process: no VM process holds $DIR/disk.raw" >&2
+  return 1
+}
+
+# Prints the resident size of process `pid` in MiB.
+resident() {
+  ps -o rss= -p "$1" | awk '{ print int($1 / 1024) }'
+}

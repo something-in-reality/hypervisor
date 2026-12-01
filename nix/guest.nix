@@ -1,5 +1,140 @@
-# The guest module: what a NixOS guest of the hypervisor runs.
+# The guest module: what a NixOS guest of the hypervisor runs. sshd, the agent and the home export
+# each listen on virtio-vsock, where the hypervisor dials them.
 self:
-{ ... }:
 {
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  agent = self.packages.${pkgs.stdenv.hostPlatform.system}.hypervisor-agent;
+  inherit (config.hypervisor) homes;
+  sshd = config.services.openssh;
+in
+{
+  options.hypervisor.homes = lib.mkOption {
+    type = lib.types.listOf lib.types.str;
+    default = [ ];
+    description = "The users whose homes the Mac may mount, each as the SMB share named for the user.";
+  };
+
+  config = lib.mkMerge [
+    {
+      # The drivers of the vsock transport, virtiofs, the memory balloon and virtio-snd.
+      boot.initrd.availableKernelModules = [
+        "vmw_vsock_virtio_transport"
+        "virtiofs"
+        "virtio_balloon"
+        "virtio_snd"
+      ];
+
+      # The system's sshd, its configuration and its host keys serve the vsock sessions.
+      services.openssh.enable = lib.mkDefault true;
+
+      # systemd-ssh-generator's own vsock:22 socket is off; hypervisor-ssh holds the port.
+      systemd.generators.systemd-ssh-generator = "/dev/null";
+
+      # sshd on vsock port 22: one `sshd -i` per connection, after the host keys exist, depending
+      # on nothing else in the guest.
+      systemd.sockets.hypervisor-ssh = {
+        description = "SSH on vsock";
+        wantedBy = [ "sockets.target" ];
+        listenStreams = [ "vsock::22" ];
+        socketConfig = {
+          Accept = true;
+          TriggerLimitIntervalSec = 0;
+        };
+      };
+      systemd.services."hypervisor-ssh@" = {
+        description = "SSH per-connection daemon on vsock";
+        wants = [ "sshd-keygen.service" ];
+        after = [ "sshd-keygen.service" ];
+        path = [ sshd.package ];
+        environment.LD_LIBRARY_PATH = config.system.nssModules.path;
+        serviceConfig = {
+          ExecStart = "-${lib.getExe' sshd.package "sshd"} -i -D -f /etc/ssh/sshd_config";
+          KillMode = "process";
+          StandardInput = "socket";
+          StandardError = "journal";
+        };
+      };
+
+      # The agent on vsock port 1024: one `hypervisor-agent` per connection, as root, with the
+      # connection as its standard input and output.
+      systemd.sockets.hypervisor-agent = {
+        description = "Hypervisor agent on vsock";
+        wantedBy = [ "sockets.target" ];
+        listenStreams = [ "vsock::1024" ];
+        socketConfig.Accept = true;
+      };
+      systemd.services."hypervisor-agent@" = {
+        description = "Hypervisor agent";
+        serviceConfig = {
+          ExecStart = lib.getExe agent;
+          StandardInput = "socket";
+          StandardOutput = "socket";
+          StandardError = "journal";
+        };
+      };
+    }
+
+    (lib.mkIf (homes != [ ]) {
+      # Each listed user's home as the SMB 3 share named for the user, on loopback alone, every
+      # connection a guest's and every file operation as that user.
+      services.samba = {
+        enable = true;
+        nmbd.enable = false;
+        winbindd.enable = false;
+        settings = {
+          global = {
+            "server min protocol" = "SMB3";
+            "smb ports" = "445";
+            "disable netbios" = "yes";
+            interfaces = "127.0.0.1";
+            "bind interfaces only" = "yes";
+            "hosts allow" = "127.0.0.1";
+            "hosts deny" = "ALL";
+            # The hypervisor mounts without a password.
+            "map to guest" = "Bad User";
+            "load printers" = "no";
+            printing = "bsd";
+            "printcap name" = "/dev/null";
+            "disable spoolss" = "yes";
+            # macOS's metadata and extended attributes as the files' extended attributes, and
+            # names in their own characters.
+            "vfs objects" = "catia fruit streams_xattr";
+            "fruit:encoding" = "native";
+            # Finder's per-folder view settings stay off the guest's disk.
+            "veto files" = "/.DS_Store/";
+            "delete veto files" = "yes";
+          };
+        }
+        // lib.genAttrs homes (user: {
+          path = config.users.users.${user}.home;
+          "read only" = "no";
+          "guest ok" = "yes";
+          "guest only" = "yes";
+          "force user" = user;
+          "force group" = config.users.users.${user}.group;
+          # Names as ext4 holds them, without a search for another case.
+          "case sensitive" = "yes";
+          browseable = "no";
+        });
+      };
+
+      # vsock port 445 proxied to smbd on 127.0.0.1:445.
+      systemd.sockets.hypervisor-home = {
+        description = "SMB home export on vsock";
+        wantedBy = [ "sockets.target" ];
+        listenStreams = [ "vsock::445" ];
+      };
+      systemd.services.hypervisor-home = {
+        description = "SMB home export on vsock";
+        requires = [ "samba-smbd.service" ];
+        after = [ "samba-smbd.service" ];
+        serviceConfig.ExecStart = "${config.systemd.package}/lib/systemd/systemd-socket-proxyd 127.0.0.1:445";
+      };
+    })
+  ];
 }

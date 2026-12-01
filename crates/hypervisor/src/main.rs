@@ -1,9 +1,11 @@
 //! `hypervisor`: runs one Linux guest from one configuration file.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
+use hypervisor_core::config::Config;
 
 mod console;
 mod control;
@@ -23,7 +25,57 @@ enum Command {
     Console { configuration: PathBuf },
 }
 
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error("`{path}`: {source}")]
+    File { path: PathBuf, source: std::io::Error },
+    #[error(transparent)]
+    Config(#[from] hypervisor_core::config::Error),
+    #[cfg(target_os = "macos")]
+    #[error(transparent)]
+    Machine(#[from] vz::Error),
+    #[error("guest `{0}` already runs")]
+    Runs(String),
+    #[error("guest `{0}` does not run")]
+    Stopped(String),
+    #[error("{0}")]
+    Refused(String),
+    #[error("the home directory is unknown; set `HOME`")]
+    Home,
+}
+
+/// Wraps an I/O error with the path it concerns.
+fn file(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
+    move |source| Error::File { path: path.to_owned(), source }
+}
+
+/// The configuration in the file at `path`, and the user's home directory.
+fn read(path: &Path) -> Result<(Config, PathBuf), Error> {
+    let home = std::env::home_dir().ok_or(Error::Home)?;
+    let text = std::fs::read_to_string(path).map_err(file(path))?;
+    Ok((Config::parse(&text, &home)?, home))
+}
+
 fn main() -> ExitCode {
-    let _ = Command::parse();
-    todo!()
+    let result = match Command::parse() {
+        #[cfg(target_os = "macos")]
+        Command::Run { configuration } => run::run(&configuration),
+        #[cfg(target_os = "macos")]
+        Command::Plan { configuration } => run::plan(&configuration),
+        #[cfg(not(target_os = "macos"))]
+        Command::Run { .. } | Command::Plan { .. } => {
+            Err(Error::Refused("guests run on macOS only".to_owned()))
+        }
+        Command::Console { configuration } => read(&configuration).and_then(|(config, _)| {
+            let socket = config.control_socket();
+            let stream = control::request(&socket, control::Request::Console)
+                .map_err(|_| Error::Stopped(config.name.clone()))?;
+            console::join(stream).map_err(file(&socket))?;
+            Ok(ExitCode::SUCCESS)
+        }),
+    };
+    result.unwrap_or_else(|error| {
+        eprintln!("{error}");
+        ExitCode::FAILURE
+    })
 }

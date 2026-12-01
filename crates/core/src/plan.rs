@@ -4,8 +4,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, Hardware, Host};
-use crate::memory::Peer;
+use crate::config::{Bytes, Config, Hardware, Host, Share, Sound};
+use crate::memory::{self, Peer};
 
 /// A running guest, as its hypervisor answers on the control socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,12 +50,16 @@ pub struct Plan {
 impl Plan {
     /// Whether any change is refused; the configuration is then not applied.
     pub fn refused(&self) -> bool {
-        self.changes.iter().any(|change| matches!(change.effect, Effect::Refused(_)))
+        self.changes
+            .iter()
+            .any(|change| matches!(change.effect, Effect::Refused(_)))
     }
 
     /// Whether any change waits for a restart.
     pub fn restart(&self) -> bool {
-        self.changes.iter().any(|change| change.effect == Effect::AtRestart)
+        self.changes
+            .iter()
+            .any(|change| change.effect == Effect::AtRestart)
     }
 }
 
@@ -63,9 +67,62 @@ impl Plan {
 /// `name a -> b refused: <reason>`, `memory 8GiB -> 4GiB reduced: <peer> holds 12GiB`. With no
 /// guest running, the one line `<name> starts` (or `memory … refused: …`).
 impl fmt::Display for Plan {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.changes
+            .iter()
+            .try_for_each(|change| writeln!(f, "{change}"))
     }
+}
+
+impl fmt::Display for Change {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Change {
+            property,
+            old,
+            new,
+            effect,
+        } = self;
+        match effect {
+            Effect::Starts => write!(f, "{new} {effect}"),
+            _ => write!(f, "{property} {old} -> {new} {effect}"),
+        }
+    }
+}
+
+impl fmt::Display for Effect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Effect::Starts => write!(f, "starts"),
+            Effect::Live => write!(f, "live"),
+            Effect::AtRestart => write!(f, "at restart"),
+            Effect::Reduced(reason) => write!(f, "reduced: {reason}"),
+            Effect::Refused(reason) => write!(f, "refused: {reason}"),
+        }
+    }
+}
+
+/// A value as the configuration writes it; `none` when absent.
+fn optional(value: Option<impl fmt::Display>) -> String {
+    value.map_or_else(|| "none".into(), |value| value.to_string())
+}
+
+fn sound(sound: Sound) -> String {
+    match (sound.output, sound.input) {
+        (false, false) => "off",
+        (true, false) => "output",
+        (false, true) => "input",
+        (true, true) => "output+input",
+    }
+    .into()
+}
+
+/// The paths joined by `,`, each read-only one followed by `:ro`.
+fn shares(shares: &[Share]) -> String {
+    let path = |share: &Share| {
+        let suffix = if share.read_only { ":ro" } else { "" };
+        format!("{}{suffix}", share.path.display())
+    };
+    optional((!shares.is_empty()).then(|| shares.iter().map(path).collect::<Vec<_>>().join(",")))
 }
 
 /// Plans `candidate` against the running guest, or against none.
@@ -73,8 +130,89 @@ impl fmt::Display for Plan {
 /// Rules (EVIDENCE.md §A): `name` refused; `memory` live, reduced when the peers leave less,
 /// refused at a start that leaves less than `memory::MINIMUM`; `home` live; `directory`,
 /// `disk_size`, `sound` and `share` at restart.
-pub fn plan(_running: Option<&Running>, _candidate: &Config, _host: &Host, _peers: &[Peer]) -> Plan {
-    todo!()
+pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &[Peer]) -> Plan {
+    let limit = candidate.memory.map(|Bytes(bytes)| bytes);
+    let effective = |peers| memory::effective(limit, host.maximum_guest_memory, host.memory, peers);
+    let memory = effective(peers);
+    // The peer holding the most memory.
+    let holder = peers
+        .iter()
+        .max_by_key(|peer| peer.memory)
+        .filter(|peer| peer.memory > 0)
+        .map(|peer| format!("{} holds {}", peer.name, Bytes(peer.memory)));
+    let reduced = (limit.is_some() && memory < effective(&[]))
+        .then(|| holder.clone())
+        .flatten();
+    let memory_change = |old: String, effect| Change {
+        property: "memory".into(),
+        old,
+        new: Bytes(memory).to_string(),
+        effect,
+    };
+    let changes = match running {
+        None if memory < memory::MINIMUM => {
+            let minimum = format!("below the minimum {}", Bytes(memory::MINIMUM));
+            let reason = holder.map_or(minimum.clone(), |holder| format!("{minimum}, {holder}"));
+            vec![memory_change(
+                optional(candidate.memory),
+                Effect::Refused(reason),
+            )]
+        }
+        None => {
+            let starts = Change {
+                property: "name".into(),
+                old: "none".into(),
+                new: candidate.name.clone(),
+                effect: Effect::Starts,
+            };
+            let reduced = reduced
+                .map(|reason| memory_change(optional(candidate.memory), Effect::Reduced(reason)));
+            std::iter::once(starts).chain(reduced).collect()
+        }
+        Some(running) => {
+            let (was, is) = (&running.config, candidate);
+            // Refused, then live, then at-restart properties.
+            let rows = [
+                ("name", was.name.clone(), is.name.clone()),
+                (
+                    "memory",
+                    Bytes(running.memory).to_string(),
+                    Bytes(memory).to_string(),
+                ),
+                (
+                    "home",
+                    optional(was.home.as_deref()),
+                    optional(is.home.as_deref()),
+                ),
+                (
+                    "directory",
+                    was.directory.display().to_string(),
+                    is.directory.display().to_string(),
+                ),
+                ("disk_size", optional(was.disk_size), optional(is.disk_size)),
+                ("sound", sound(was.sound), sound(is.sound)),
+                ("share", shares(&was.shares), shares(&is.shares)),
+            ];
+            rows.into_iter()
+                .filter(|(_, old, new)| old != new)
+                .map(|(property, old, new)| {
+                    let effect = match property {
+                        "name" => Effect::Refused("the name identifies the guest".into()),
+                        "memory" => reduced.clone().map_or(Effect::Live, Effect::Reduced),
+                        "home" => Effect::Live,
+                        _ => Effect::AtRestart,
+                    };
+                    Change {
+                        property: property.into(),
+                        old,
+                        new,
+                        effect,
+                    }
+                })
+                .collect()
+        }
+    };
+    Plan { changes, memory }
 }
 
 /// What a saved machine state depends on, written beside it. The state restores only into equal
@@ -91,4 +229,267 @@ pub struct Stamp {
     pub inode: u64,
     pub size: u64,
     pub modified_ns: i128,
+}
+
+impl Stamp {
+    pub fn of(metadata: &std::fs::Metadata) -> Stamp {
+        use std::os::unix::fs::MetadataExt;
+        Stamp {
+            inode: metadata.ino(),
+            size: metadata.size(),
+            modified_ns: i128::from(metadata.mtime()) * 1_000_000_000
+                + i128::from(metadata.mtime_nsec()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::config::GIB;
+
+    const HOST: Host = Host {
+        cpus: 8,
+        memory: 18 * GIB,
+        maximum_guest_memory: 16 * GIB,
+    };
+
+    fn config(text: &str) -> Config {
+        Config::parse(&format!("name = \"dev\"\n{text}"), Path::new("/Users/dyl")).unwrap()
+    }
+
+    fn running(text: &str, memory: u64) -> Running {
+        let config = config(text);
+        Running {
+            hardware: config.hardware(&HOST),
+            config,
+            memory: memory * GIB,
+        }
+    }
+
+    fn peer(name: &str, memory: u64) -> Peer {
+        Peer {
+            name: name.into(),
+            memory: memory * GIB,
+        }
+    }
+
+    /// The plan of `candidate` against a guest running `was` at `memory` GiB, without peers.
+    fn change(was: &str, memory: u64, candidate: &str) -> Plan {
+        plan(Some(&running(was, memory)), &config(candidate), &HOST, &[])
+    }
+
+    #[test]
+    fn start() {
+        let plan = plan(None, &config(""), &HOST, &[]);
+        assert_eq!(plan.to_string(), "dev starts\n");
+        assert_eq!(plan.memory, 16 * GIB);
+        assert!(!plan.refused() && !plan.restart());
+        assert_eq!(
+            super::plan(None, &config("memory = \"8GiB\""), &HOST, &[]).memory,
+            8 * GIB
+        );
+    }
+
+    #[test]
+    fn start_reduced() {
+        let plan = plan(
+            None,
+            &config("memory = \"8GiB\""),
+            &HOST,
+            &[peer("first", 12)],
+        );
+        assert_eq!(
+            plan.to_string(),
+            "dev starts\nmemory 8GiB -> 4GiB reduced: first holds 12GiB\n"
+        );
+        assert_eq!(plan.memory, 4 * GIB);
+        assert!(!plan.refused());
+    }
+
+    #[test]
+    fn start_asking_nothing_takes_what_is_left() {
+        let plan = plan(None, &config(""), &HOST, &[peer("first", 12)]);
+        assert_eq!(plan.to_string(), "dev starts\n");
+        assert_eq!(plan.memory, 4 * GIB);
+    }
+
+    #[test]
+    fn start_below_the_minimum_is_refused() {
+        let peers = [peer("second", 3), peer("first", 12)];
+        let plan = plan(None, &config("memory = \"8GiB\""), &HOST, &peers);
+        assert_eq!(
+            plan.to_string(),
+            "memory 8GiB -> 1GiB refused: below the minimum 2GiB, first holds 12GiB\n"
+        );
+        assert!(plan.refused());
+        assert_eq!(plan.memory, GIB);
+        let small = Host {
+            memory: 3 * GIB,
+            ..HOST
+        };
+        let plan = super::plan(None, &config(""), &small, &[]);
+        assert_eq!(
+            plan.to_string(),
+            "memory none -> 1GiB refused: below the minimum 2GiB\n"
+        );
+    }
+
+    #[test]
+    fn unchanged() {
+        let text = "memory = \"8GiB\"\nhome = \"dyl\"\n[[share]]\npath = \"/Users/dyl/code\"";
+        let plan = change(text, 8, text);
+        assert_eq!(plan.changes, []);
+        assert_eq!(plan.to_string(), "");
+        assert_eq!(plan.memory, 8 * GIB);
+    }
+
+    #[test]
+    fn name_is_refused() {
+        let was = running("directory = \"/vm\"", 16);
+        let work = Config {
+            name: "work".into(),
+            ..was.config.clone()
+        };
+        let plan = plan(Some(&was), &work, &HOST, &[]);
+        assert_eq!(
+            plan.to_string(),
+            "name dev -> work refused: the name identifies the guest\n"
+        );
+        assert!(plan.refused());
+    }
+
+    #[test]
+    fn memory_is_live() {
+        let plan = change("memory = \"14GiB\"", 14, "memory = \"16GiB\"");
+        assert_eq!(plan.to_string(), "memory 14GiB -> 16GiB live\n");
+        assert_eq!(plan.memory, 16 * GIB);
+        assert!(!plan.restart());
+        // A guest running reduced grows back once its peer stops.
+        let plan = change("memory = \"8GiB\"", 4, "memory = \"8GiB\"");
+        assert_eq!(plan.to_string(), "memory 4GiB -> 8GiB live\n");
+    }
+
+    #[test]
+    fn memory_is_reduced_by_peers() {
+        let was = running("memory = \"8GiB\"", 8);
+        let plan = plan(
+            Some(&was),
+            &config("memory = \"8GiB\""),
+            &HOST,
+            &[peer("first", 12)],
+        );
+        assert_eq!(
+            plan.to_string(),
+            "memory 8GiB -> 4GiB reduced: first holds 12GiB\n"
+        );
+        assert_eq!(plan.memory, 4 * GIB);
+        assert!(!plan.refused());
+        // Still running at the reduced limit: nothing changes.
+        let was = running("memory = \"8GiB\"", 4);
+        let plan = super::plan(
+            Some(&was),
+            &config("memory = \"8GiB\""),
+            &HOST,
+            &[peer("first", 12)],
+        );
+        assert_eq!(plan.changes, []);
+    }
+
+    #[test]
+    fn home_is_live() {
+        assert_eq!(
+            change("", 16, "home = \"dyl\"").to_string(),
+            "home none -> dyl live\n"
+        );
+        assert_eq!(
+            change("home = \"dyl\"", 16, "").to_string(),
+            "home dyl -> none live\n"
+        );
+    }
+
+    #[test]
+    fn directory_is_at_restart() {
+        let plan = change("directory = \"/a\"", 16, "directory = \"/b\"");
+        assert_eq!(plan.to_string(), "directory /a -> /b at restart\n");
+        assert!(plan.restart());
+    }
+
+    #[test]
+    fn disk_size_is_at_restart() {
+        let plan = change("", 16, "disk_size = \"200GiB\"");
+        assert_eq!(plan.to_string(), "disk_size none -> 200GiB at restart\n");
+        let plan = change("disk_size = \"100GiB\"", 16, "disk_size = \"200GiB\"");
+        assert_eq!(plan.to_string(), "disk_size 100GiB -> 200GiB at restart\n");
+    }
+
+    #[test]
+    fn sound_is_at_restart() {
+        let plan = change(
+            "sound = { output = true }",
+            16,
+            "sound = { output = true, input = true }",
+        );
+        assert_eq!(
+            plan.to_string(),
+            "sound output -> output+input at restart\n"
+        );
+        let plan = change("", 16, "sound = { input = true }");
+        assert_eq!(plan.to_string(), "sound off -> input at restart\n");
+    }
+
+    #[test]
+    fn share_is_at_restart() {
+        let shares = "[[share]]\npath = \"/Users/dyl/code\"\nread_only = true\n\
+                      [[share]]\npath = \"/Users/dyl/Downloads\"";
+        let plan = change("", 16, shares);
+        assert_eq!(
+            plan.to_string(),
+            "share none -> /Users/dyl/code:ro,/Users/dyl/Downloads at restart\n"
+        );
+        assert!(plan.restart());
+        let plan = change(shares, 16, "");
+        assert_eq!(
+            plan.to_string(),
+            "share /Users/dyl/code:ro,/Users/dyl/Downloads -> none at restart\n"
+        );
+    }
+
+    /// SPEC R8.2, with `home` for the share.
+    #[test]
+    fn memory_home_and_sound() {
+        let plan = change(
+            "memory = \"14GiB\"",
+            14,
+            "memory = \"16GiB\"\nhome = \"dyl\"\nsound = { output = true }",
+        );
+        assert_eq!(
+            plan.to_string(),
+            "memory 14GiB -> 16GiB live\nhome none -> dyl live\nsound off -> output at restart\n"
+        );
+        let effects: Vec<_> = plan
+            .changes
+            .iter()
+            .map(|change| change.effect.to_string())
+            .collect();
+        assert_eq!(effects, ["live", "live", "at restart"]);
+        assert!(!plan.refused() && plan.restart());
+    }
+
+    #[test]
+    fn stamp() {
+        let path =
+            std::env::temp_dir().join(format!("hypervisor-core-stamp-{}", std::process::id()));
+        std::fs::write(&path, b"disk").unwrap();
+        let before = Stamp::of(&std::fs::metadata(&path).unwrap());
+        assert_eq!(before.size, 4);
+        assert!(before.inode != 0 && before.modified_ns > 0);
+        std::fs::write(&path, b"disk grown").unwrap();
+        let after = Stamp::of(&std::fs::metadata(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((after.inode, after.size), (before.inode, 10));
+        assert_ne!(after, before);
+    }
 }
