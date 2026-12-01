@@ -273,3 +273,31 @@ Both move into this repository's guest module.
   to a LAN-class address, so no Local Network prompt.
 - The cost: the loopback port is reachable by every local process. The Mac has one user, and the
   share is the guest user's home with that user's rights, as today.
+
+## H. Measured while building the headless set, 2026-12-01
+
+Scratch guests on the owner's Mac under the hypervisor, signed with a scratch self-signed
+certificate.
+
+- **The balloon negotiates deflate-on-OOM.** The guest's balloon device shows feature bits
+  `101000…` (bit 0 `MUST_TELL_HOST`, bit 2 `DEFLATE_ON_OOM`; no statistics queue, no free page
+  hinting or reporting). With a 16 GiB balloon under an 18 GiB machine, `MemTotal` stayed
+  18,356,104 kB, `free` showed 16,892 MiB used, and `/proc/meminfo` had `Balloon: 16777216 kB`.
+  So the balloon's pages count as used, and the guest may take them back under memory pressure.
+- **A balloon target set before the guest's driver is up is not kept.** Set once at start,
+  `Balloon:` stayed 0 for 195 s; set again later, the balloon reached 15 GiB within 30 s. It
+  moves about 1 GiB in 5 s, and the guest stays responsive throughout.
+- **A vsock connection ends when its `VZVirtioSocketConnection` is released**, even when its
+  descriptor was duplicated first. With the object dropped after `dup`, 6 of 40 ssh connections
+  closed before the banner (the guest's sshd logged `banner exchange: … Broken pipe`); with the
+  object kept for the connection's life, 60 of 60 succeeded.
+- **ssh throughput, 2 GiB of zeros from the guest:** through `nc -U` to a forwarded Unix socket
+  272 MiB/s; through `hypervisor connect` 1,045 MiB/s; ssh to itself inside the guest 670 MiB/s.
+  With `ProxyUseFdpass` ssh prints `setsockopt TCP_NODELAY: Operation not supported on socket` at
+  each connection.
+- **ssh connection time:** 0.06 to 0.10 s through `hypervisor connect`; 0.14 s from the guest to
+  itself over loopback. The time is OpenSSH's own handshake and session setup.
+- **Saved state:** a 2 GiB guest saves in 2 to 11 s (247 MB file) and a new process restores it;
+  the agent answers 2.9 s after the start from saved state and 8.3 s after a cold boot.
+- **Linux `splice` between a socket and a pipe can stall** (`std::io::copy` on Linux): the console
+  copies with read and write.
