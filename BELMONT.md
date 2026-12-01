@@ -1,5 +1,27 @@
 # What belmont keeps and deletes
 
+> **Pin: `ce03afe` on `main`** (2026-12-01 23:15 AEDT), or any later commit of `main` unless a
+> dated line here says the interface changed. The repository has no remote: pin it as
+> `git+file:///home/dyl/code/hypervisor?rev=<commit>` (on the Mac the same tree is
+> `/Users/dyl/code/hypervisor`). At that commit `nix build .#hypervisor .#hypervisor-install` was
+> built on the Mac, the installed app booted a clone of `dev`'s disk to its login prompt, and the
+> harness's checks for reach, home, shares, saved state and live changes pass (the log has the
+> output).
+>
+> Interface changes since the first draft, newest first:
+> - 2026-12-01 23:10: install is one command, `hypervisor-install` (no `identity` subcommand, no
+>   `--key`/`--cert`); it creates the identity when missing.
+> - 2026-12-01 22:30: `home` is a boolean on the Mac; the guest module's option is
+>   `hypervisor.home = "<user>"` (was `hypervisor.homes`); the share is named for the guest.
+> - 2026-12-01 22:30: ssh is `hypervisor connect <file>` as ProxyCommand; there is no `ssh.sock`.
+> - 2026-12-01 22:30: `memory` is the machine's size (lowering is live, raising is at restart);
+>   the machine has the Mac's cores less two.
+>
+> Two things that bite if missed: the guest module and belmont's `nix/nixos/homes.nix` both
+> configure `services.samba`, so `homes.nix` must go in the same change that sets
+> `hypervisor.home`; and the launchd job must be an agent in `gui/<uid>` running the signed copy
+> in `~/Applications`, not the store path.
+
 The handover list: what belmont does per guest once it starts guests with `hypervisor`, and what it
 can delete as each checkpoint lands. Paths are in belmont's repository. Nothing here has been
 changed in belmont.
