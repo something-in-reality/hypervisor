@@ -18,7 +18,7 @@ output=$({
   printf 'echo $((6 * 7))-console\n'
   sleep 2
   printf 'exit\n'
-} | "$HV" console "$CFG" 2>&1)
+} | hv console "$CFG" 2>&1)
 printf '%s\n' "$output"
 prompt=no
 if echo "$output" | grep -q 'login:'; then prompt=yes; fi

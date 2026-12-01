@@ -1,6 +1,8 @@
 #!/bin/bash
 # The scratch guest's lifecycle and the helpers every check sources. hypervisor-test sets HV, CFG,
-# DIR (the guest's directory), RUN (the run directory), NAME, GUEST (an ssh command), IMAGE and REPO.
+# DIR (the guest's directory), RUN (the run directory), HV_HOME (the HOME every hypervisor command
+# runs with, so scratch guests register and mount there and never beside the owner's guests),
+# NAME, GUEST (an ssh command), IMAGE and REPO.
 # macOS tools only, bash 3.2.
 
 set -eEuo pipefail
@@ -33,6 +35,11 @@ calc() {
   awk "BEGIN { print ($1) }"
 }
 
+# Runs the hypervisor under test with HOME set to HV_HOME.
+hv() {
+  HOME=$HV_HOME "$HV" "$@"
+}
+
 # Runs a command in the guest as root over vsock ssh.
 guest() {
   # shellcheck disable=SC2086 # GUEST is an ssh command line
@@ -49,7 +56,7 @@ free_memory() {
 }
 
 # Writes the default configuration of the guest NAME in DIR to CFG; its home is mounted at
-# ~/NAME.
+# HV_HOME/NAME.
 write_config() {
   cat >"$CFG" <<EOF
 name = "$NAME"
@@ -83,7 +90,7 @@ running() {
   [ -s "$RUN/pid" ] && kill -0 "$(cat "$RUN/pid")" 2>/dev/null
 }
 
-# Starts `$HV run $CFG` in the background (pid in RUN/pid, its exit status in RUN/status when it
+# Starts `hv run $CFG` in the background (pid in RUN/pid, its exit status in RUN/status when it
 # exits) and waits up to 120 s for ssh. Refused below 25% free memory.
 start() {
   local free deadline
@@ -95,7 +102,7 @@ start() {
   cat >"$RUN/ssh_config" <<EOF
 Host scratch
   User root
-  ProxyCommand $HV connect $CFG
+  ProxyCommand /usr/bin/env HOME=$HV_HOME $HV connect $CFG
   StrictHostKeyChecking no
   UserKnownHostsFile /dev/null
   ControlMaster no
@@ -111,7 +118,7 @@ EOF
   # A separate sh waits for the hypervisor and records its status; being an exec'd program, it
   # holds none of this shell's descriptors, so `$(elapsed start)` returns.
   # shellcheck disable=SC2016 # sh expands its own arguments
-  /bin/sh -c '"$0" run "$1" & echo $! >"$2/pid"; wait $!; echo $? >"$2/status"' \
+  HOME=$HV_HOME /bin/sh -c '"$0" run "$1" & echo $! >"$2/pid"; wait $!; echo $? >"$2/status"' \
     "$HV" "$CFG" "$RUN" </dev/null >>"$RUN/hypervisor.log" 2>&1 &
   wait_for 5 test -s "$RUN/pid"
   deadline=$(($(date +%s) + 120))

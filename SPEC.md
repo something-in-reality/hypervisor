@@ -410,7 +410,9 @@ its checks.
 - `hypervisor-test run [CHECK…]`:
   1. clones the scratch image into a run directory;
   2. writes a configuration;
-  3. starts `hypervisor run` as a child process (under launchd only for the launchd checks);
+  3. starts `hypervisor run` as a child process with `HOME=<run>/home`, as every hypervisor command
+     of the run, so a scratch guest registers and mounts its home there, never beside the owner's
+     guests;
   4. waits for ssh over vsock;
   5. runs `checks/<ID>.sh` for each named check, or for every check up to the current checkpoint.
 - Each script has a header (`requirement`, `needs: A|O`, `threshold`). It gets `$GUEST` (an ssh

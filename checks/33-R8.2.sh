@@ -16,7 +16,7 @@ cp "$CFG" "$candidate"
 CFG=$candidate configure memory '"2GiB"'
 CFG=$candidate configure home false
 CFG=$candidate configure sound '{ output = true }'
-plan=$("$HV" plan "$candidate")
+plan=$(hv plan "$candidate")
 printf '%s\n' "$plan"
 measured "$(echo "$plan" | tr '\n' ';')"
 [ "$(echo "$plan" | wc -l)" -eq 3 ] &&

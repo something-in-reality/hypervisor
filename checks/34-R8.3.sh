@@ -14,7 +14,7 @@ deflated() {
 }
 # Whether the running limit is 3 GiB: plan of a 2 GiB candidate starts `memory 3GiB -> 2GiB`.
 limit_raised() {
-  "$HV" plan "$candidate" 2>/dev/null | grep -q '^memory 3GiB -> 2GiB'
+  hv plan "$candidate" 2>/dev/null | grep -q '^memory 3GiB -> 2GiB'
 }
 trap restart_default EXIT
 stop

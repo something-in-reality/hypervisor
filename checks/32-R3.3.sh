@@ -21,7 +21,7 @@ released() {
 # Whether the second's limit is back at 3 GiB: plan of its own file prints no memory line.
 unreduced() {
   local out
-  out=$("$HV" plan "$RUN/second/scratch.toml" 2>/dev/null) && ! echo "$out" | grep -q '^memory '
+  out=$(hv plan "$RUN/second/scratch.toml" 2>/dev/null) && ! echo "$out" | grep -q '^memory '
 }
 trap 'second stop || true; rm -rf "$RUN/second"; write_config' EXIT
 
@@ -33,7 +33,7 @@ second create
 second configure memory '"3GiB"'
 second configure home false
 second start
-plan=$("$HV" plan "$RUN/second/scratch.toml" || true)
+plan=$(hv plan "$RUN/second/scratch.toml" || true)
 printf '%s\n' "$plan"
 reduced=$(second balloon)
 stop
