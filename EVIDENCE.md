@@ -1,0 +1,275 @@
+# Evidence
+
+What SPEC.md's decisions rest on. It covers the macOS 27.0 SDK headers, the probes run on the owner's
+Mac on 2026-12-01, the guest as measured that day, and where the two earlier studies
+(`201-firefox-gpu.md` and `202-embedded-hypervisor.md`) are contradicted. SPEC.md cites sections
+by letter.
+
+## A. What Virtualization.framework allows while a guest runs
+
+Each row gives the evidence for SPEC.md's live-change rules (R8).
+
+| Property | Live? | Evidence |
+|---|---|---|
+| Memory limit | Live, up to the ceiling | `VZVirtioTraditionalMemoryBalloonDevice.targetVirtualMachineMemorySize` is readwrite (11.0); set on a running guest in the probe. |
+| Memory ceiling | Never changes: derived as the Mac's maximum at every start | `memorySize` exists only on `VZVirtualMachineConfiguration`. No hot-add API. A custom virtio-mem device validates, but Linux's virtio-mem needs a guest-physical region the custom device API does not expose (only one shared memory region behind a PCI BAR whose address the host is not told). |
+| CPU count | Never changes: derived | `CPUCount` exists only on the configuration. |
+| Shared folders | Live (set, add, remove, read-only per folder) | `VZVirtioFileSystemDevice.share` readwrite (12.0) with `VZMultipleDirectoryShare`. |
+| Number of virtiofs devices, Rosetta | At restart | `directorySharingDevices` exists only on the configuration. Setting a Rosetta share on a running device raises an exception. |
+| Directory (and so the disk), disk size | At restart | `storageDevices` exists only on the configuration. Attachments are immutable, with no capacity-change API. |
+| Extra disks | Live, as USB mass storage | `VZUSBMassStorageDevice` is "hot-pluggable" via `-[VZUSBController attachDevice:completionHandler:]` (15.0). |
+| Discard | Always on, not configurable | The device advertises it (measured in the guest). No API. |
+| Network attachment | Live | `VZNetworkDevice.attachment` readwrite (12.0). Not exposed in the configuration, because NAT is always used. |
+| MAC address | Derived from the name, never changes | `MACAddress` exists only on `VZNetworkDeviceConfiguration`. |
+| Port forwards (Unix and LAN) | Live | Host-side listeners over vsock: `-[VZVirtioSocketDevice connectToPort:completionHandler:]`. |
+| USB passthrough | Not done | `VZUSBPassthroughDeviceConfiguration` (27.0) needs the restricted `com.apple.developer.accessory-access.usb`, which a self-signed identity cannot carry. |
+| Guest's home on the Mac | Live (`home`) | The SMB mount over a vsock forward is host-side (§G). |
+| Sound streams | At restart | `audioDevices` exists only on the configuration. `VZVirtualMachine` has no runtime sound property. |
+| Display resolution | Live | `-[VZGraphicsDisplay reconfigureWithSizeInPixels:error:]` (14.0). `VZVirtualMachineView.automaticallyReconfiguresDisplay`. |
+| Display scale | Live, set in the guest | Not a device property. The agent sets niri's output scale from the Mac screen's `backingScaleFactor`. |
+| Number of displays | At restart on the stock device. Live on the custom GPU (C5) | `graphicsDevices` exists only on the configuration. A custom virtio-gpu enables scanouts by itself. |
+| Clipboard, notifications, time, battery, camera | Live | Agent features over vsock. |
+| Nested virtualization | At restart | A `VZGenericPlatformConfiguration` property. |
+
+## B. SDK evidence
+
+Source: the macOS 27.0 SDK, `/nix/store/…-macOS-SDK-27.0` (nixpkgs `apple-sdk_27`; Virtualization
+framework version 308.1.7). The Mac's Command Line Tools have only SDK 26.2.
+
+### New in macOS 27.0 (`API_AVAILABLE(macos(27.0))`)
+
+- Custom virtio devices:
+  - `VZCustomVirtioDeviceConfiguration`: `deviceID`, `PCIClassID`, `PCISubclassID`,
+    `virtioQueueCount`, `mandatoryFeatures`, `optionalFeatures`, `deviceSpecificConfiguration`,
+    `provider`, `sharedMemoryRegions`, `+maximumAllowedSharedMemoryRegionCount` (1 on this Mac),
+    `supportsSaveRestore`.
+  - `VZCustomVirtioDevice`: `delegate`, `deviceQueue`, `negotiatedFeatures`, `sharedMemoryRegions`,
+    `-guestMemoryMappingAtPhysicalAddress:length:`, `-queueAtIndex:`, `-requestDeviceReset`,
+    `-updateDeviceSpecificConfiguration:completionHandler:`.
+  - `VZCustomVirtioDeviceDelegate`: `didReceiveNotificationForQueue:`, `DidAcceptDriverOk:`,
+    `WillStop:`, `WillPause:`, `WillResume:`, `WillReset:`, `SaveStateForRestore:` and
+    `ShouldRestore:saveState:`.
+  - The provider classes: `VZCustomVirtioDeviceConfigurationDelegate`, `VZCustomVirtioDeviceProvider`
+    and `VZCustomVirtioDeviceDelegateProvider` ("The delegate runs in the same process as the
+    guest's `VZVirtualMachine` instance").
+  - Queues: `VZVirtioQueue` (`nextElement`, `queueIndex`, `queueSize`) and `VZVirtioQueueElement`
+    (read and write buffers, `returnToQueue`).
+  - Memory: `VZGuestMemoryMapping` (`mutableBytes`, `physicalAddress`, `length`) and
+    `VZVirtioSharedMemoryRegion(Configuration)` (`mapMemory:atOffset:size:completionHandler:`,
+    `unmapMemoryAtOffset:size:completionHandler:`).
+  - Feature bits and device configuration: `VZVirtioFeatureSet`, `VZNegotiatedVirtioFeatureSet` and
+    `VZVirtioDeviceSpecificConfiguration`.
+  - `VZVirtualMachineConfiguration.customVirtioDevices`.
+- `VZVirtualMachineConfiguration.label`.
+- `VZUSBPassthroughDevice` and `VZUSBPassthroughDeviceConfiguration` (`initWithDevice:(AAUSBAccessory
+  *)`); `VZUSBControllerDelegate` (`usbPassthroughDeviceDidDisconnect:`). AccessoryAccess's
+  `AAUSBAccessoryManager` documentation: "Sign your application with the
+  `com.apple.developer.accessory-access.usb` entitlement."
+- EFI Secure Boot on `VZEFIVariableStore`:
+  - `enableSecureBootUsingDefaultPlatformKeyWithError:`, `enableSecureBootWithPlatformKey:error:`,
+    `disableSecureBootWithError:`, `resetSecureBootWithError:`;
+  - `enrollDefaultSecureBootSignaturesWithError:`, `enrollSecureBootSignatures:error:`;
+  - `VZEFISignature*` and `VZEFISignatureDatabaseConfiguration`.
+- `VZGuestProvisioningOptions` and `VZMacGuestProvisioningOptions` (macOS guests).
+- Swift only: `VZDiskImageStorageDeviceAttachment(diskImage: DiskImageKit.DiskImage, …)`, where
+  DiskImageKit (macOS 27.0) has ASIF and RAW creation and stackable `overlay` and `cache` layers;
+  and `VZVirtualMachineViewAdaptor`.
+
+### Used by this specification, with first availability
+
+| Area | Class or member | macOS |
+|---|---|---|
+| Machine | `VZVirtualMachine` (start, pause, resume, stop, `requestStopWithError:`), `VZVirtualMachineDelegate` | 11.0 |
+| | `-saveMachineStateToURL:`, `-restoreMachineStateFromURL:`, `-validateSaveRestoreSupportWithError:` | 14.0 |
+| | `VZVirtualMachine.queue` | 26.0 |
+| Platform, boot | `VZGenericPlatformConfiguration` 12.0; `machineIdentifier`, `VZGenericMachineIdentifier` 13.0; `nestedVirtualizationEnabled` 15.0; `VZEFIBootLoader`, `VZEFIVariableStore` 13.0; `VZLinuxBootLoader` 11.0 | |
+| Memory | `VZVirtioTraditionalMemoryBalloonDevice(Configuration)`, `targetVirtualMachineMemorySize` | 11.0 |
+| Disk | `VZDiskImageStorageDeviceAttachment` 11.0 (caching and synchronization modes 12.0); `VZVirtioBlockDeviceConfiguration` 11.0 (`blockDeviceIdentifier` 12.3); `VZNVMExpressControllerDeviceConfiguration` 14.0; `VZDiskBlockDeviceStorageDeviceAttachment`, `VZNetworkBlockDeviceStorageDeviceAttachment`, `VZDiskSynchronizationMode` 14.0 | |
+| USB | `VZXHCIControllerConfiguration`, `VZUSBController` (attach, detach), `VZUSBMassStorageDevice` 15.0; `VZUSBMassStorageDeviceConfiguration` 13.0 | |
+| Shares | `VZVirtioFileSystemDeviceConfiguration`, `VZVirtioFileSystemDevice` (`share` readwrite), `VZMultipleDirectoryShare`, `VZSharedDirectory` 12.0; `VZLinuxRosettaDirectoryShare` 13.0, caching options 14.0 | |
+| Network | `VZVirtioNetworkDeviceConfiguration`, `VZNATNetworkDeviceAttachment`, `VZFileHandleNetworkDeviceAttachment` 11.0; `VZNetworkDevice.attachment` readwrite 12.0; `VZBridgedNetworkDeviceAttachment` 11.0 (restricted entitlement); `VZVmnetNetworkDeviceAttachment` 26.0 with vmnet's `vmnet_network_create`, `vmnet_network_configuration_add_port_forwarding_rule`, `…_add_dhcp_reservation`, `…_set_mtu` 26.0 | |
+| vsock | `VZVirtioSocketDeviceConfiguration`, `VZVirtioSocketDevice` (`connectToPort:`, `setSocketListener:forPort:`) | 11.0 |
+| Console | `VZVirtioConsoleDeviceSerialPortConfiguration`, `VZFileSerialPortAttachment`, `VZFileHandleSerialPortAttachment` 11.0; `VZVirtioConsoleDeviceConfiguration`, ports 13.0 | |
+| Sound | `VZVirtioSoundDeviceConfiguration`, input and output stream configurations, `VZHostAudioInputStreamSource`, `VZHostAudioOutputStreamSink` | 12.0 |
+| Display | `VZVirtioGraphicsDeviceConfiguration`, `VZVirtioGraphicsScanoutConfiguration` (one scanout per device) 13.0; `VZGraphicsDisplay` (`reconfigureWithSizeInPixels:error:`, observers) 14.0; `VZVirtualMachineView` 12.0 (`capturesSystemKeys`; `automaticallyReconfiguresDisplay` 14.0) | |
+| Input | `VZUSBKeyboardConfiguration`, `VZUSBScreenCoordinatePointingDeviceConfiguration` 12.0; `VZMacKeyboardConfiguration` 14.0 and `VZMacTrackpadConfiguration` 13.0 (macOS guests only, per their headers) | |
+| Clipboard | `VZSpiceAgentPortAttachment` (`sharesClipboard`, `spiceAgentPortName`), not used | 13.0 |
+| Entropy | `VZVirtioEntropyDeviceConfiguration` | 11.0 |
+| Mac guests (not used) | `VZMacGraphicsDeviceConfiguration`, `VZMacGraphicsDisplayConfiguration` (`pixelsPerInch`), `VZMacPlatformConfiguration`, … | 12.0 |
+
+### Entitlements and permissions
+
+- `com.apple.security.virtualization` is the only entitlement VZ needs. It worked under an ad-hoc
+  signature and under a self-signed certificate (§C).
+- Restricted entitlements, which need an Apple provisioning profile:
+  - `com.apple.developer.accessory-access.usb` (USB passthrough);
+  - `com.apple.vm.networking` (bridged networking; not used).
+- vmnet's header: "The vmnet framework requires an entitlement to create or configure a network."
+  On this Mac, creation succeeded with only `com.apple.security.virtualization` under an ad-hoc
+  signature, and failed under the self-signed one.
+- `VZNetworkBlockDeviceStorageDeviceAttachment` requires `com.apple.security.network.client` (its
+  header). Not used.
+- Permissions (TCC), each tied to the designated requirement:
+  - microphone (`VZHostAudioInputStreamSource`; `NSMicrophoneUsageDescription`);
+  - camera (AVFoundation; `NSCameraUsageDescription`);
+  - files and folders, for shares under `~/Documents`, `~/Downloads` and `~/Desktop`;
+  - notifications (`UNUserNotificationCenter`);
+  - "Paste from other apps" (pasteboard reads; **to verify** on macOS 27).
+
+  Screen recording, accessibility and input monitoring are not needed:
+  - `VZVirtualMachineView` and the hypervisor's own view receive events as the key window;
+  - the custom input path (C5) reads `NSEvent` and `NSTouch` in its own window. If capturing
+    Command-Tab there needs an event tap, accessibility is added, and that is reported at C5.
+  - Local Network is not needed for listening (**to verify**, SPEC R11.2).
+
+## C. Probes run on the Mac, 2026-12-01
+
+All were built against the 27.0 SDK. They were deleted afterwards, together with the scratch
+signing key.
+
+- Limits:
+  - `VZVirtualMachine.isSupported` 1;
+  - memory 4 MiB to 18,432 MiB;
+  - CPUs 1 to 64;
+  - `isNestedVirtualizationSupported` 1;
+  - Rosetta availability "installed";
+  - custom device shared memory regions at most 1.
+- `validateWithError:` accepted:
+  - EFI + virtio-blk;
+  - one virtio-gpu with one scanout; two virtio-gpu devices;
+  - virtio-snd with host input and output;
+  - virtiofs with a multiple-directory share;
+  - SPICE agent port;
+  - traditional balloon;
+  - vsock;
+  - NAT;
+  - nested virtualization;
+  - USB keyboard and absolute pointer; the Mac keyboard and Mac trackpad on the generic platform;
+  - XHCI;
+  - `label`;
+  - custom devices with IDs 16 (GPU, one 4 GiB shared region), 5 (balloon), 18 (input, two
+    devices) and 24 (memory), once given a `VZCustomVirtioDeviceDelegateProvider`. Without a
+    provider: "The device was missing a provider".
+- `validateWithError:` refused: two scanouts on one device ("More than one scanout is configured").
+- `validateSaveRestoreSupportWithError:` accepted every accepted stock configuration above. It
+  accepted a custom device with `supportsSaveRestore = YES`, and refused custom devices without it
+  ("Unsupported custom virtio device in configuration").
+- `VZDiskImageStorageDeviceAttachment initWithURL:readOnly:error:` accepted an ASIF image made by
+  `diskutil image create blank --fs none --format ASIF`, although the header says "Only RAW data
+  disk images are supported". Booting from ASIF is untested (SPEC C9).
+- vmnet:
+  - `vmnet_network_configuration_create(VMNET_SHARED_MODE)`, a port forwarding rule, and
+    `vmnet_network_create` returned `VMNET_SUCCESS` (1000) under an ad-hoc signature with only the
+    virtualization entitlement.
+  - The same binary signed with the self-signed certificate got `VMNET_FAILURE` (1001), repeatably.
+- Signing:
+  - Ad-hoc signatures of two builds with the same identifier had designated requirements of
+    different `cdhash` values. This is the cause of today's lost permissions.
+  - `rcodesign sign` (nixpkgs rcodesign 0.29.0) with one scratch self-signed certificate gave two
+    different builds the same requirement, `identifier "org.example.probe" and certificate root =
+    H"011e…"`, and `codesign -v` reported that each satisfies it.
+- A scratch guest, run as above with the self-signed signature (`dev`'s kernel and initrd by direct
+  boot, 512 MiB, no root disk):
+  - It started and ran with a NAT device attached.
+  - The balloon target was set while it ran.
+  - It was paused and saved in 2.78 s (60 MiB).
+  - It was restored by a new process in 1.75 s and resumed, and its console log continued.
+  - A restore with 768 MiB instead of 512 MiB was refused ("failed to restore with error 'invalid
+    argument'").
+- Toolchain:
+  - The Command Line Tools' linker rejected the 27.0 SDK's `.tbd` stubs ("unknown architecture";
+    the stubs list `arm64e.x1-macos`).
+  - A Nix derivation with `buildInputs = [ apple-sdk_27 ]` compiled, linked and ran the same probe.
+  - objc2-virtualization 0.3.2 (2025-10-04) has the macOS 26 additions (`VZVmnetNetworkDeviceAttachment`)
+    and none of the 27.0 ones.
+- Guest facts (`dev`, read in place):
+  - kernel 6.18.65, 4 KiB pages, systemd 262 with `systemd-ssh-generator`;
+  - `virtio_snd`, `virtio_gpu`, `virtio_input`, `virtio_mem`, `test_power` as modules;
+    `virtio_balloon` built in; `CONFIG_PAGE_REPORTING=y`;
+  - `/dev/kvm` absent;
+  - the disk advertises discard (`discard_max_bytes` 214748364800, granularity 512);
+  - PCI virtio devices 1041 (net), 1042 (blk), 1043 (console), 1044 (rng), and 105a (fs) ×6.
+
+## D. Baseline, measured 2026-12-01
+
+`dev` under vfkit compared with the Mac, as given by the coordinator. The guest columns were measured
+under a load of 9 to 16, so they are pessimistic.
+
+- CPU, one thread:
+  - SHA-256 of 2 GiB: guest 0.74 s, Mac 0.67 s;
+  - a Python loop: guest 0.92 s, Mac 0.87 s.
+- Network: guest to host round trip over NAT 0.3 ms. Reaching the guest through the relay: 1.5 s
+  per connection.
+- Disk: the table in R8. 20,000 small files:
+  - created on the guest disk in 0.51 s and deleted in 0.13 s;
+  - created on a share in 8.05 s and deleted in 2.67 s.
+- Everyday commands: `rg` over a crates directory 15 ms on a share against 4 ms on the guest disk;
+  `git status` 35 ms against 7 ms.
+- Memory: the guest is fixed at 14 GiB. Five parallel Rust builds nearly exhausted it while the Mac
+  kept about 4 GiB.
+
+## E. Earlier studies against the SDK
+
+- 202 says "the owner's Mac is on macOS 26". It runs macOS 27.2.1, so the macOS 27 APIs are
+  available now.
+- 202 says that saving VZ machine state works for Linux guests "only in some cases (… unsupported
+  graphics device)". On macOS 27, save-and-restore validation accepts virtio-gpu, virtiofs, sound,
+  balloon, vsock, NAT, the SPICE port and XHCI, and a running Linux guest was saved and restored
+  into a new process. That the save file is opaque stays true. Restoring on another Mac is still
+  unverified, and this specification does not need it.
+- 202 lists `VZCustomVirtioDevice` with `queue(at:)`, `guestMemoryMapping`, `sharedMemoryRegions` and
+  `negotiatedFeatures`. That is confirmed. The SDK adds:
+  - the device is a PCI device (class and subclass are required);
+  - at most one shared memory region per device;
+  - the delegate runs in the hypervisor's process;
+  - devices take part in save and restore only through `supportsSaveRestore` and the delegate's
+    save and restore methods.
+- 202 says vmnet "needs root or the restricted `com.apple.vm.networking` entitlement". The macOS 26
+  `vmnet_network_create` worked unprivileged with only `com.apple.security.virtualization` under an
+  ad-hoc signature. It failed under an untrusted certificate.
+- 202 proposes virtio-mem for a memory range. VZ has no hot-add, and a custom virtio-mem device
+  cannot give the guest the device-memory region Linux's driver expects. This specification raises
+  the ceiling to the Mac's maximum and uses the balloon instead.
+- 201 says that VZ's graphics device "exposes only display count and size". More precisely: one
+  scanout per device, several devices allowed, live resize, and no 3D.
+- 201 says Rosetta needs a 4 KiB-page guest. `dev` has 4 KiB pages, and Rosetta is installed.
+- The problem statement says the guest's disk has "no discard". The device advertises discard; what
+  is unverified is whether the image file shrinks (SPEC R9.3).
+
+## F. What belmont's guest script does today, and where each part goes
+
+`nix/darwin/guests.nix` in belmont (0.66.0) runs each guest from a launchd daemon whose script
+does the following.
+
+| Today (shell in `guests.nix`) | In the hypervisor |
+|---|---|
+| `mkdir -p` each shared folder on the Mac | `run` creates missing share directories |
+| `truncate --size='>…'` grows `disk.raw` | `run` grows the image to `disk_size`, never shrinks it |
+| vfkit with every core, `--memory`, EFI variables created anew each start, virtio-blk, NAT with MAC `02` + sha256(name)[0..5], virtio-serial to `console.log`, virtio-rng, one virtio-fs per share with tag sha256(path)[0..36] | The same devices. The MAC and tags use the same formulas, derived by the hypervisor. EFI variables are recreated at each cold boot and kept across a saved state. |
+| awk over `/var/db/dhcpd_leases` to find the guest's address by MAC, then `nc -z` on port 445 | Not needed. The home is reached over vsock, so no address is looked up |
+| `mount -t smbfs //guest:@<ip>/<user> ~/<guest>`, skipped if the mount point holds files | The same mount through `127.0.0.1:<port>`, which the hypervisor forwards to guest vsock port 445 |
+| `umount`, then `umount -f`, then `rmdir`, before stop and after vfkit exits, and once at start for a mount left by a killed run | The same order, as typed functions with unit tests |
+| SIGTERM: unmount, then `curl` vfkit's REST socket `{"state":"Stop"}` | SIGTERM: unmount, then save state or request a guest stop (SPEC R8.4) |
+| `KeepAlive.PathState` on the disk, `ExitTimeOut = 120`, stderr to `vfkit.log` | The launchd agent belmont writes (SPEC, "Boundaries") |
+
+Guest side today: `nix/nixos/homes.nix` (Samba serving each shared user's home to `_gateway` on port
+445, guest-only, `fruit` and `streams_xattr`), and the share mounts in `nix/nixos/configuration.nix`.
+Both move into this repository's guest module.
+
+## G. Mechanism for the guest's home on the Mac
+
+- Virtualization.framework's directory sharing only exports Mac directories into the guest.
+  `VZDirectorySharingDeviceConfiguration`, `VZSharedDirectory` and `VZVirtioFileSystemDevice` all
+  take host URLs, and no API serves guest files to the Mac. So virtiofs in the other direction is not
+  available.
+- macOS has no FUSE. A file system of our own (FSKit) would be a second file-system implementation
+  to carry.
+- So the mechanism stays SMB, as belmont runs it today, with the transport moved off the network:
+  - In the guest, smbd listens on 127.0.0.1:445 only, and a systemd socket unit
+    (`ListenStream=vsock::445`) runs `systemd-socket-proxyd 127.0.0.1:445`.
+  - On the Mac, the hypervisor listens on 127.0.0.1 at a port it derives, carries each connection
+    to guest vsock port 445, and mounts `smb://guest@127.0.0.1:<port>/<user>` at `~/<name>`.
+- What this removes: the DHCP lease lookup, the guest's firewall opening for 445, and any traffic
+  to a LAN-class address, so no Local Network prompt.
+- The cost: the loopback port is reachable by every local process. The Mac has one user, and the
+  share is the guest user's home with that user's rights, as today.

@@ -1,48 +1,42 @@
 # hypervisor
 
-A program for one Mac that runs one Linux guest the owner lives in. The Mac is reduced to the host
-underneath; the guest is where the work, the windows, the sound and the files are. It is built on
-Apple's Virtualization.framework (macOS 27), written in Rust, packaged with Nix, and signed with an
-identity that stays the same from release to release.
+A program that runs Linux guests on a Mac, for one person who lives in them. The Mac is the host
+underneath; a guest is where the work, the windows, the sound and the files are. It is built on
+Apple's Virtualization.framework (macOS 27), written in Rust, packaged with Nix, and signed with a
+certificate the owner holds, so macOS permissions are granted once and survive releases.
 
-It is for one person: a Rust and Nix user who works entirely inside a NixOS guest (`dev`,
-aarch64-linux) on an Apple-silicon Mac, and who wants that guest to feel like the machine itself.
+Each guest is one configuration file and one process, and guests are peers: two can run side by
+side. The owner logs in to macOS and is in the guest seconds later, where he left it.
 
-## What "living in the guest" means
+## What living in the guest means
 
-Each of these must feel as if the guest were running on the hardware directly. SPEC.md gives each
-one a numbered requirement and an acceptance check.
+Each item below is a numbered requirement with an acceptance check in [SPEC.md](SPEC.md).
 
-- **Reach**: the guest is reached from the Mac in milliseconds over a direct host-to-guest socket
-  (virtio-vsock), and through a serial console when the graphical session is down.
-- **Memory**: the guest can use nearly all of the Mac's memory, and gives back what it does not
-  use, with no restart.
-- **Display**: a full-screen graphical session (niri, a Wayland compositor) at the Mac's native
-  resolution and scale, later with GPU acceleration and more than one display.
-- **Keyboard and trackpad**: every key, including Command, reaches the guest; trackpad gestures work
-  as gestures; key remapping is done in the guest.
-- **Sound**: the Mac's speakers and microphone in the guest, with low enough latency for voice input.
-- **Clipboard**: text, images and files copy and paste in both directions.
-- **Disk**: the guest's own disk performs close to the Mac's SSD, and its image file shrinks when
-  the guest deletes data.
-- **Shared folders**: chosen Mac folders appear in the guest at the same path as on the Mac, and can
-  be added or removed while the guest runs.
-- **Continuity**: configuration changes apply to the running guest where the platform allows it;
-  stopping the hypervisor saves the whole machine state, so upgrading the hypervisor or rebooting
-  the Mac does not end the guest's sessions.
-- **The rest**: correct time after sleep, the Mac's battery state, notifications, network ports
-  reachable from the LAN, Rosetta for x86-64 binaries, KVM inside the guest, the camera, USB
-  devices, disk snapshots.
+- **Reach**: ssh in milliseconds over a direct host↔guest socket (virtio-vsock), independent of
+  anything else running in the guest and of the network; a serial console when the session is down.
+- **Home**: the guest's home appears on the Mac at `~/<name>` while the guest runs. Working files live
+  there, on the guest's disk.
+- **Memory**: a guest grows to its limit, near the whole Mac, and gives back what it does not use;
+  two guests share the Mac by rule.
+- **Display**: a full-screen niri session at the panel's resolution, scale and refresh rate, with GPU
+  acceleration and more than one display.
+- **Keyboard and trackpad**: every key, including Command, and trackpad gestures as gestures.
+- **Sound**: the Mac's speakers and microphone, with latency low enough for voice input.
+- **Clipboard**: text, images and files in both directions.
+- **Continuity**: configuration changes apply live where the platform allows it; stopping saves the
+  machine, so hypervisor upgrades and Mac restarts keep the session.
+- **The rest**: a disk close to the Mac's SSD speed that shrinks after deletes; shared Mac folders at
+  the same path; correct time after sleep; battery state; notifications; ports reachable from the
+  LAN; Rosetta; KVM inside the guest; the camera.
 
 ## How it is used
 
-The hypervisor takes one file, a TOML configuration that describes one machine (schema in
-SPEC.md, "Configuration"):
+One TOML file per guest (schema in SPEC.md):
 
 ```toml
-name = "dev"
-disk = "/var/lib/belmont/guests/dev/disk.raw"
+name = "work"
 memory = "16GiB"
+home = "dyl"
 
 [[share]]
 path = "/Users/dyl/Downloads"
@@ -52,37 +46,40 @@ guest = 22
 listen = "unix"
 ```
 
-It has four commands:
+Three commands:
 
 ```sh
-hypervisor run dev.toml       # run the machine (as a launchd agent); restores saved state if any
-hypervisor plan dev.toml      # show, per changed property: applied live, at next start, or refused
-hypervisor apply dev.toml     # make the running machine match the file, and print the same answers
-hypervisor console dev.toml   # attach to the guest's serial console
+hypervisor run work.toml       # run the guest; the launchd agent's command. Re-reads the file on change.
+hypervisor plan work.toml      # for a candidate file: per property, live, at restart, or refused
+hypervisor console work.toml   # the guest's serial console
 ```
 
-`ssh` reaches the guest through the forwarded socket, for example
-`ssh -o ProxyCommand='nc -U "%d/Library/Application Support/hypervisor/dev/forward/22.sock"' dev`.
-
-The guest side is a NixOS module from this repository's flake. It adds a small agent (clipboard,
-memory reports, time after wake, battery state, notifications, shared-folder mounts) and the kernel
-modules and settings the devices need.
+ssh goes through the forwarded socket:
+`ssh -o ProxyCommand='nc -U "<directory>/forward/22.sock"' work`.
 
 ## Boundaries
 
-**With belmont.** The hypervisor knows nothing of belmont. belmont writes the configuration file from
-its declaration, installs and signs the application with the owner's key, runs it as a launchd
-agent in place of today's vfkit daemon, calls `hypervisor plan` and `hypervisor apply` from its own
-plan and apply, and imports the guest module into the guest's NixOS configuration. Until that
-switch, vfkit remains the fallback: the hypervisor boots the same disk unchanged.
+**With belmont.**
+- The hypervisor knows nothing of belmont.
+- belmont, per guest:
+  - writes the configuration file, which is how it applies a change;
+  - runs one launchd agent with `hypervisor run`;
+  - installs and signs the app with the owner's key;
+  - asks `hypervisor plan` whether a change restarts the guest;
+  - imports the guest module into the guest's NixOS configuration.
+- This replaces belmont's vfkit launchd script, its lease lookup and its SMB mount. vfkit stays the
+  fallback until the switch: the first guest, `dev`, boots unchanged.
 
-**With macOS.** The hypervisor runs as a launchd agent in the owner's login session, because windows,
-sound and permission prompts exist only there; the guest therefore runs while the owner is logged
-in. It changes no system settings. It asks for the permissions it needs (microphone, camera,
-pasteboard, folders, notifications) under one bundle identifier and one signing certificate, so
-each is granted once. It uses only public Virtualization.framework, vmnet and AppKit APIs.
+**With macOS.**
+- The hypervisor is a launchd agent in the owner's login session, where windows, sound and
+  permission prompts live.
+- It changes no system settings.
+- It uses only public Virtualization.framework and AppKit APIs.
+- Reaching a guest uses no network, so it never triggers the Local Network prompt.
 
-## Status
+## Files
 
-Specification only. SPEC.md is the contract the implementation is built and checked against,
-checkpoint by checkpoint.
+- [SPEC.md](SPEC.md): the requirements, decisions, architecture and checkpoints.
+- [EVIDENCE.md](EVIDENCE.md): the SDK facts and probe results they rest on.
+
+Status: specification only.
