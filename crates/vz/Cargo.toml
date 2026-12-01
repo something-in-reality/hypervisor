@@ -44,6 +44,7 @@ objc2-virtualization = { version = "0.3", default-features = false, features = [
     "VZGenericPlatformConfiguration",
     "VZHostAudioInputStreamSource",
     "VZHostAudioOutputStreamSink",
+    "VZLinuxRosettaDirectoryShare",
     "VZMACAddress",
     "VZMemoryBalloonDevice",
     "VZMemoryBalloonDeviceConfiguration",

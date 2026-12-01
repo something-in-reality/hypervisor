@@ -311,6 +311,11 @@ certificate.
   the agent answers 2.9 s after the start from saved state and 8.3 s after a cold boot.
 - **Linux `splice` between a socket and a pipe can stall** (`std::io::copy` on Linux): the console
   copies with read and write.
+- **Rosetta and saved state combine.** With `VZLinuxRosettaDirectoryShare` as a virtiofs device
+  (`availability` is `installed` here), an x86_64-linux `hello` runs in the guest, and again after
+  a save and a restore (same boot ID). binfmt_misc is mounted only by NixOS's binfmt units, which
+  exist only when the system has registrations: without them `systemd-binfmt` registers nothing
+  and still exits 0.
 
 ## I. Hill-climbing, 2026-12-02
 

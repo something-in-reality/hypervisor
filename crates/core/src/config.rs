@@ -140,6 +140,8 @@ struct File {
     #[serde(default)]
     nested_virtualization: bool,
     #[serde(default)]
+    rosetta: bool,
+    #[serde(default)]
     share: Vec<Share>,
 }
 
@@ -160,6 +162,9 @@ pub struct Config {
     /// Whether the guest has `/dev/kvm`. A machine with it is not saved on stop: its saved state
     /// restores into a guest that does not run.
     pub nested_virtualization: bool,
+    /// Whether the guest runs x86-64 binaries through Rosetta.
+    #[serde(default)]
+    pub rosetta: bool,
     /// TOML key `share`.
     pub shares: Vec<Share>,
 }
@@ -175,6 +180,9 @@ pub struct Host {
     pub maximum_guest_memory: u64,
     /// `VZGenericPlatformConfiguration.isNestedVirtualizationSupported`: guests can run KVM.
     pub nested_virtualization: bool,
+    /// `VZLinuxRosettaDirectoryShare.availability` is `installed`.
+    #[serde(default)]
+    pub rosetta: bool,
 }
 
 /// The virtual hardware of a guest: what the machine is built from, and what a saved state
@@ -192,7 +200,14 @@ pub struct Hardware {
     pub sound: Sound,
     /// Whether the guest has `/dev/kvm`: asked for, and supported by the Mac.
     pub nested_virtualization: bool,
+    /// Whether the guest has Rosetta as the virtiofs device `ROSETTA_TAG`: asked for, and
+    /// installed on the Mac.
+    #[serde(default)]
+    pub rosetta: bool,
 }
+
+/// The virtiofs tag of the Rosetta runtime's share, which the guest module mounts.
+pub const ROSETTA_TAG: &str = "rosetta";
 
 impl Config {
     /// Parses a configuration file's text. `home` is the Mac user's home directory, which the
@@ -221,6 +236,7 @@ impl Config {
             sound: file.sound,
             home: file.home,
             nested_virtualization: file.nested_virtualization,
+            rosetta: file.rosetta,
             shares: file.share,
         })
     }
@@ -235,7 +251,8 @@ impl Config {
 
     /// The hardware this configuration asks for on `host`: the Mac's cores less two (at least
     /// one), the configured memory (absent, the Mac's memory less the reserve) up to the largest
-    /// machine, the derived MAC, the disk, the shares and the sound streams.
+    /// machine, the derived MAC, the disk, the shares, the sound streams, and nested
+    /// virtualization and Rosetta where the Mac has them.
     pub fn hardware(&self, host: &Host) -> Hardware {
         let memory = self
             .memory
@@ -248,6 +265,7 @@ impl Config {
             shares: self.shares.clone(),
             sound: self.sound,
             nested_virtualization: self.nested_virtualization && host.nested_virtualization,
+            rosetta: self.rosetta && host.rosetta,
         }
     }
 
@@ -314,6 +332,7 @@ mod tests {
                 sound: Sound::default(),
                 home: false,
                 nested_virtualization: false,
+                rosetta: false,
                 shares: vec![],
             }
         );
@@ -368,7 +387,7 @@ mod tests {
     #[test]
     fn unknown_keys_are_refused() {
         for text in [
-            "name = \"dev\"\nrosetta = true",
+            "name = \"dev\"\ncamera = true",
             "name = \"dev\"\nsound = { output = true, video = true }",
             "name = \"dev\"\n[[share]]\npath = \"/a\"\ntag = \"x\"",
             "name = \"dev\"\nshares = []",
@@ -449,6 +468,7 @@ mod tests {
             memory: 24 * GIB,
             maximum_guest_memory: 18 * GIB,
             nested_virtualization: true,
+            rosetta: true,
         };
         assert_eq!(
             config.hardware(&host),
@@ -463,6 +483,7 @@ mod tests {
                     input: false
                 },
                 nested_virtualization: false,
+                rosetta: false,
             }
         );
     }
@@ -473,6 +494,7 @@ mod tests {
             memory: 24 * GIB,
             maximum_guest_memory: 18 * GIB,
             nested_virtualization: true,
+            rosetta: true,
         };
         let hardware = |text: &str, cpus| {
             let config = parse(&format!("name = \"dev\"\n{text}")).unwrap();
@@ -498,5 +520,34 @@ mod tests {
             parse("name = \"dev\"\nhome = \"dyl\""),
             Err(Error::Toml(_))
         ));
+    }
+
+    #[test]
+    fn rosetta_where_the_mac_has_it() {
+        let config = parse("name = \"dev\"\nrosetta = true").unwrap();
+        assert!(config.rosetta);
+        let host = |rosetta| Host {
+            cpus: 8,
+            memory: 16 * GIB,
+            maximum_guest_memory: 16 * GIB,
+            nested_virtualization: false,
+            rosetta,
+        };
+        assert!(config.hardware(&host(true)).rosetta);
+        assert!(!config.hardware(&host(false)).rosetta);
+        assert!(
+            !parse("name = \"dev\"")
+                .unwrap()
+                .hardware(&host(true))
+                .rosetta
+        );
+    }
+
+    /// A record written before a key existed reads with the key's default.
+    #[test]
+    fn json_without_later_keys() {
+        let mut json = serde_json::to_value(parse("name = \"dev\"").unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("rosetta");
+        assert!(!serde_json::from_value::<Config>(json).unwrap().rosetta);
     }
 }

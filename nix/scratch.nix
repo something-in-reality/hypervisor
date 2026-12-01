@@ -139,6 +139,8 @@ in
     socat
     # aplay, without PipeWire's ALSA plugin.
     (alsa-utils.override { withPipewireLib = false; })
+    # GNU hello built for x86_64-linux, which runs through Rosetta.
+    (import pkgs.path { system = "x86_64-linux"; }).hello
   ];
 
   nix.enable = false;

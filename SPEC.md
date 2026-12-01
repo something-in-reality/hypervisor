@@ -126,14 +126,15 @@ memory = "16GiB"             # default the Mac's memory less the reserve. Loweri
 sound = { output = true, input = true }   # default both false. At restart.
 home = true                  # mount the guest's home at ~/<name>; the guest names the user. Live.
 nested_virtualization = true # /dev/kvm in the guest; default false. At restart. No saved state with it.
+rosetta = true               # x86-64 binaries through Rosetta, when the Mac has it; default false. At restart.
 
 [[share]]                    # a Mac directory, one virtiofs device under belmont's tag. At restart.
 path = "/Users/dyl/Downloads"
 read_only = false
 ```
 
-Unknown keys are refused. `displays`, `rosetta`, `camera`, `[[forward]]` and
-`[[usb]]` arrive with their checkpoints ("Deferred").
+Unknown keys are refused. `displays`, `camera`, `[[forward]]` and `[[usb]]` arrive with their
+checkpoints ("Deferred").
 
 The directory holds:
 - `disk.raw`, `efi-variables`, `machine-identifier`;
@@ -279,7 +280,7 @@ VZ exposes only `CPUCount`, so macOS places the virtual CPUs on performance and 
 | R13.1 | Every core but the two macOS keeps | A: `nproc` equals the Mac's `hw.ncpu` less 2 |
 | R13.2 | Single-thread work within 15% of the Mac | A: `openssl speed -evp sha256` at 8192-byte blocks: the guest takes at most 1.15 times the Mac's time (a pipe from `/dev/zero` measures `head` and the pipe: 1.3 times there, with the hashing itself equal) |
 | R13.3 | Work on all of the guest's cores within 15% of the Mac at the same thread count; a shortfall is reported, since no API can change it | A: `openssl speed -multi <nproc> sha256` at least 85% of the Mac's with the same `<nproc>` |
-| R13.4 | x86-64 binaries run through Rosetta | A: `nix run nixpkgs#legacyPackages.x86_64-linux.hello` prints `Hello, world!` |
+| R13.4 | x86-64 binaries run through Rosetta (`rosetta = true`, when `VZLinuxRosettaDirectoryShare` reports it installed; the hypervisor never installs it) | A: an x86_64-linux `hello` in the scratch image prints `Hello, world!`, also after a restore from saved state |
 | R13.5 | KVM works in the guest with `nested_virtualization = true` (`isNestedVirtualizationSupported` is true here). Such a guest is shut down on stop, never saved: measured, its saved state restores into a guest that does not run (E§H) | A: `/dev/kvm` exists; after stop there is no saved state and the next start boots. A minimal `nixosTest` with KVM is belmont's gate |
 | R13.6 | The Mac's camera is a video device in the guest: AVFoundation, frames over vsock, `v4l2loopback` | A: `ffmpeg -f v4l2 -i /dev/video0 -frames:v 1 x.jpg` gives 1280×720. O: the camera light is on only while it is read |
 
@@ -344,7 +345,9 @@ so `rg 'expect\(unsafe_code'` is the review list.
   - the home export (smbd on 127.0.0.1:445 behind `systemd-socket-proxyd` on vsock port 445, E§G),
     as the share named for the guest's host name, for the user in its one option, `hypervisor.home`;
   - kernel modules (the vsock transport, virtiofs, the balloon, `virtio_snd`);
-  - with their checkpoints: share mounts, the SSD udev rule, `fstrim`, Rosetta.
+  - Rosetta when the hypervisor shares it: the virtiofs tag `rosetta` mounted at `/run/rosetta`
+    and registered with binfmt_misc (a unit skipped when the tag is absent);
+  - with their checkpoints: share mounts, the SSD udev rule, `fstrim`.
 
   belmont's cluster roles are not this project's concern.
 

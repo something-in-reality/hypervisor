@@ -5,12 +5,22 @@ self:
   config,
   lib,
   pkgs,
+  utils,
   ...
 }:
 let
   agent = self.packages.${pkgs.stdenv.hostPlatform.system}.hypervisor-agent;
   user = config.hypervisor.home;
   sshd = config.services.openssh;
+
+  # The Rosetta runtime's virtiofs tag (`ROSETTA_TAG` in the hypervisor) and its mount point.
+  rosettaTag = "rosetta";
+  rosetta = "/run/rosetta";
+  # binfmt_misc's entry for x86-64 ELF binaries with the runtime as interpreter: argv[0] kept (P),
+  # the binary's credentials (C), the interpreter opened once at registration (F).
+  rosettaBinfmt =
+    with utils.binfmtMagics.x86_64-linux;
+    ":rosetta:M::${magicOrExtension}:${mask}:${rosetta}/rosetta:PCF";
 in
 {
   options.hypervisor.home = lib.mkOption {
@@ -76,6 +86,28 @@ in
           StandardOutput = "socket";
           StandardError = "journal";
         };
+      };
+
+      # Rosetta, when the hypervisor shares it (`rosetta = true`): the runtime mounted at
+      # /run/rosetta and registered with binfmt_misc, which is mounted first when no other entry
+      # has mounted it. Without the share the unit is skipped.
+      systemd.services.hypervisor-rosetta = {
+        description = "Rosetta for x86-64 binaries";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "systemd-udev-trigger.service" ];
+        path = [ pkgs.util-linux ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          # The virtiofs devices are bound once udev has handled the coldplug events.
+          ExecCondition = "${pkgs.runtimeShell} -c 'udevadm settle; grep -qsx ${rosettaTag} /sys/fs/virtiofs/*/tag'";
+        };
+        script = ''
+          binfmt=/proc/sys/fs/binfmt_misc
+          mountpoint -q $binfmt || mount -t binfmt_misc binfmt_misc $binfmt
+          mountpoint -q ${rosetta} || mount --mkdir -t virtiofs ${rosettaTag} ${rosetta}
+          [ -e $binfmt/rosetta ] || printf '%s\n' '${rosettaBinfmt}' > $binfmt/register
+        '';
       };
     }
 

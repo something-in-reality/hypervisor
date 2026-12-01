@@ -8,6 +8,10 @@
 > clone of `dev`'s disk to its login prompt.
 >
 > Interface changes since the first draft, newest first:
+> - 2026-12-02 01:30: new key `rosetta = true` (default false, at restart): x86-64 binaries run
+>   in the guest through Rosetta when the Mac has it installed (the hypervisor never installs it).
+>   The guest module mounts the runtime at `/run/rosetta` and registers it with binfmt_misc by
+>   itself when the hypervisor shares it; nothing to set in the guest.
 > - 2026-12-02 00:20: no interface change; the hypervisor now holds an idle-sleep assertion while
 >   a guest runs, and was exercised as a launchd agent in `gui/<uid>` (start, restart under
 >   KeepAlive after `kill -9`, `bootout`). `launchctl bootout` returns before the job has exited
@@ -67,6 +71,7 @@ The binary every command below names is
    home = true                                   # mount the guest's home at ~/<name>; default false
    sound = { output = true, input = true }       # default both false; input asks for the microphone
    nested_virtualization = true                  # /dev/kvm in the guest; default false; no saved state with it
+   rosetta = true                                # x86-64 binaries through Rosetta; default false
 
    [[share]]                                     # one per shared folder; `read_only = true` optional
    path = "/Users/dyl/code"

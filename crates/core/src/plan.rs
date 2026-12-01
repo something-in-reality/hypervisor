@@ -224,6 +224,12 @@ pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &
             Effect::AtRestart,
         ),
         (
+            "rosetta",
+            was.rosetta.to_string(),
+            is.rosetta.to_string(),
+            Effect::AtRestart,
+        ),
+        (
             "share",
             shares(&was.shares),
             shares(&is.shares),
@@ -286,6 +292,7 @@ mod tests {
         memory: 18 * GIB,
         maximum_guest_memory: 16 * GIB,
         nested_virtualization: true,
+        rosetta: true,
     };
 
     fn config(text: &str) -> Config {
@@ -488,6 +495,13 @@ mod tests {
         );
         let plan = change("", 16, "sound = { input = true }");
         assert_eq!(plan.to_string(), "sound off -> input at restart\n");
+    }
+
+    #[test]
+    fn rosetta_is_at_restart() {
+        let plan = change("", 16, "rosetta = true");
+        assert_eq!(plan.to_string(), "rosetta false -> true at restart\n");
+        assert!(plan.restart());
     }
 
     #[test]

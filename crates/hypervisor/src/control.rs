@@ -190,6 +190,7 @@ mod tests {
                 sound: Sound::default(),
                 home: true,
                 nested_virtualization: false,
+                rosetta: false,
                 shares: Vec::new(),
             },
             hardware: Hardware {
@@ -200,6 +201,7 @@ mod tests {
                 shares: Vec::new(),
                 sound: Sound::default(),
                 nested_virtualization: false,
+                rosetta: false,
             },
             memory,
         }

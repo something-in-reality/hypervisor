@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use block2::{DynBlock, RcBlock};
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use hypervisor_core::config::{Hardware, Host};
+use hypervisor_core::config::{Hardware, Host, ROSETTA_TAG};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
@@ -38,9 +38,10 @@ pub enum Error {
     },
 }
 
-/// The Mac's limits: `hw.ncpu`, `hw.memsize`, and
-/// `VZVirtualMachineConfiguration.maximumAllowedMemorySize`.
-#[expect(unsafe_code, reason = "a class property without preconditions")]
+/// The Mac's limits: `hw.ncpu`, `hw.memsize`,
+/// `VZVirtualMachineConfiguration.maximumAllowedMemorySize`, and whether nested virtualization is
+/// supported and Rosetta installed.
+#[expect(unsafe_code, reason = "class properties without preconditions")]
 pub fn host() -> Host {
     Host {
         cpus: sysctl::<libc::c_int>(c"hw.ncpu").expect("sysctl `hw.ncpu`") as usize,
@@ -49,6 +50,8 @@ pub fn host() -> Host {
         nested_virtualization: unsafe {
             VZGenericPlatformConfiguration::isNestedVirtualizationSupported()
         },
+        rosetta: unsafe { VZLinuxRosettaDirectoryShare::availability() }
+            == VZLinuxRosettaAvailability::Installed,
     }
 }
 
@@ -174,7 +177,8 @@ use delegate::Delegate;
 impl Machine {
     /// Builds the machine from `hardware` and starts it: EFI boot loader, virtio-blk on the disk
     /// (synchronization `full`), NAT with the MAC, the serial console, entropy, the memory
-    /// balloon, one virtio-fs device per share, the vsock device, and the sound streams. The
+    /// balloon, one virtio-fs device per share and one for Rosetta, the vsock device, and the
+    /// sound streams. The
     /// machine identifier is read from `machine_identifier`, created when missing. `stopped` is
     /// called once, from another thread, if the machine stops by itself.
     #[expect(unsafe_code, reason = "VZVirtualMachine calls on its own queue")]
@@ -494,7 +498,7 @@ fn configuration(
             VZVirtioSocketDeviceConfiguration::new().into_super(),
         ]));
 
-        let shares = hardware
+        let mut shares = hardware
             .shares
             .iter()
             .map(|share| {
@@ -516,6 +520,17 @@ fn configuration(
                 Ok(device.into_super())
             })
             .collect::<Result<Vec<_>, Error>>()?;
+        if hardware.rosetta {
+            let rosetta =
+                VZLinuxRosettaDirectoryShare::initWithError(VZLinuxRosettaDirectoryShare::alloc())
+                    .map_err(|error| framework("rosetta", &error))?;
+            let device = VZVirtioFileSystemDeviceConfiguration::initWithTag(
+                VZVirtioFileSystemDeviceConfiguration::alloc(),
+                &NSString::from_str(ROSETTA_TAG),
+            );
+            device.setShare(Some(&rosetta));
+            shares.push(device.into_super());
+        }
         configuration.setDirectorySharingDevices(&NSArray::from_retained_slice(&shares));
 
         let mut streams = Vec::new();
