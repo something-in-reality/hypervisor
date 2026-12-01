@@ -141,6 +141,7 @@ struct File {
     nested_virtualization: bool,
     #[serde(default)]
     rosetta: bool,
+    #[serde(default)]
     displays: u32,
     #[serde(default)]
     share: Vec<Share>,
@@ -167,6 +168,7 @@ pub struct Config {
     #[serde(default)]
     pub rosetta: bool,
     /// The guest's displays, one Mac window each; 0, headless.
+    #[serde(default)]
     pub displays: u32,
     /// TOML key `share`.
     pub shares: Vec<Share>,
