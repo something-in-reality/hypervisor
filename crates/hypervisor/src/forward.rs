@@ -175,7 +175,7 @@ mod tests {
         let forward = serve(Listen::Unix(path.clone()), move || {
             let (ours, guest) = UnixStream::pair()?;
             sender.lock().unwrap().send(guest).unwrap();
-            Ok(ours.into())
+            Ok(OwnedFd::from(ours))
         })
         .unwrap();
         (forward, path, receiver)
@@ -225,7 +225,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.sock");
         let _forward = serve(Listen::Unix(path.clone()), || {
-            Err(io::ErrorKind::ConnectionRefused.into())
+            Err::<OwnedFd, _>(io::ErrorKind::ConnectionRefused.into())
         })
         .unwrap();
         let mut client = UnixStream::connect(&path).unwrap();
@@ -258,7 +258,7 @@ mod tests {
         let forward = serve(Listen::Tcp("127.0.0.1:0".parse().unwrap()), move || {
             let (ours, guest) = UnixStream::pair()?;
             sender.lock().unwrap().send(guest).unwrap();
-            Ok(ours.into())
+            Ok(OwnedFd::from(ours))
         })
         .unwrap();
         let address = forward.address().unwrap();
