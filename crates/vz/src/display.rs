@@ -26,8 +26,8 @@ use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSEvent,
-    NSEventModifierFlags, NSEventType, NSResponder, NSTouchPhase, NSTouchTypeMask, NSView,
-    NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    NSEventModifierFlags, NSEventType, NSResponder, NSScreen, NSTouchPhase, NSTouchTypeMask,
+    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGDisplayScreenSize;
@@ -266,7 +266,8 @@ pub fn run<T: Send + 'static>(
 
     let mut windows = Vec::new();
     let mut screens = Vec::new();
-    for _ in 0..displays {
+    let macs = NSScreen::screens(mtm);
+    for index in 0..displays as usize {
         let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1280.0, 800.0));
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -280,6 +281,18 @@ pub fn run<T: Send + 'static>(
             )
         };
         unsafe { window.setReleasedWhenClosed(false) };
+        // Display `index` on the Mac's screen `index`, or the last.
+        if let Some(mac) = macs.iter().nth(index.min(macs.count().saturating_sub(1))) {
+            window.setFrame_display(mac.visibleFrame(), false);
+            let size = mac.convertRectToBacking(mac.frame()).size;
+            eprintln!(
+                "display {index} is on {}, {}x{} pixels at {} Hz",
+                mac.localizedName(),
+                size.width,
+                size.height,
+                mac.maximumFramesPerSecond()
+            );
+        }
         window.setTitle(&NSString::from_str(title));
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(&device));
