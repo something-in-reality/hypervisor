@@ -80,6 +80,10 @@ fn handle(request: ToGuest) -> Result<ToHost, String> {
             }
             Ok(ToHost::Done)
         }
+        ToGuest::Sync => {
+            rustix::fs::sync();
+            Ok(ToHost::Done)
+        }
     }
 }
 

@@ -334,6 +334,47 @@ VZ exposes only `CPUCount`, so macOS places the virtual CPUs on performance and 
 - **A snapshot command**: `cp -c disk.raw` while the guest is stopped is an APFS clone, and a
   configuration whose `directory` holds the copy boots it.
 
+## Data on the Mac
+
+A guest's data is `disk.raw`, a sparse raw file. Checks 60–66 (C9) measure each statement on a
+scratch guest; the figures are in E§M.
+
+- **A guest's fsync is durable on the Mac.** Synchronization `full`: "No synchronized data is lost
+  on panic or loss of power" (SDK). `fsync` "does not ensure the data is moved from the disk's
+  internal cache to permanent storage"; `none` "does not guarantee data integrity if any error
+  condition occurs such as disk full on the host, panic, power loss". A guest's 4k write with
+  fsync runs at 136/s against the Mac's 287 `F_FULLFSYNC`/s: two full syncs per guest fsync (the
+  data, then ext4's journal commit), so every guest flush reaches the Mac's storage (R9.2).
+- **A hard stop is a power loss for the guest.** After `kill -9` of the hypervisor the root mounts
+  with journal replay only; every record whose fsync returned is on disk; what the guest had not
+  yet written back is lost (the last 5 s: 0.5 million of 3.1 million records written in 30 s
+  without fsync). Check 60.
+- **The ESP is not mounted** in the scratch guest (systemd's `/boot` automount masked, the boot
+  loader's random seed not installed), so a hard stop leaves nothing for fsck to repair (R1.9). A
+  guest that mounts the ESP read-write sees `fsck.fat` clear the FAT dirty bit after a hard stop.
+- **Stop syncs before it saves.** The hypervisor asks the agent to `sync(2)`, then saves. A save
+  that is not used (the disk touched or cloned, the save deleted) then boots with everything
+  written before the stop on disk: 4,768 of 3.7 million records lost, those written between the
+  sync and the pause. The sync took 0.1 s of a 4.9 s stop. Check 61.
+- **A full guest file system** leaves ssh and systemd running; deleting files recovers it. Check 62.
+- **The Mac's volume full** is not tested on the owner's Mac. `disk.raw` is sparse (`ls -l` shows
+  `disk_size`, `du` the blocks written), so a guest write can need space the Mac no longer has;
+  under `full` the write fails to the guest as an I/O error, and ext4 turns read-only once a journal
+  write fails. The Mac's free space should exceed the sum of each guest's `disk_size` less its `du`.
+- **Deletes return space.** virtio-blk passes discard: after `fstrim` the image's `du` falls by
+  what the guest freed (R9.3). Check 64.
+- **Snapshots are APFS clones.** `cp -c disk.raw` takes 3 ms for the scratch image and 10 ms for a
+  200 GiB sparse file (check 65). A clone has another inode, so the saved state never restores into
+  it: it boots as after a stop with an unused save. `machine.vzsave` and `machine.json` stay with
+  the original.
+- **Time Machine** copies a changed file whole on every backup, so a 200 GiB image that changes is
+  copied whole each time, and an excluded file still sits in the volume's local snapshots. The
+  owner decides: exclude the guest's directory (System Settings or `tmutil addexclusion`) and keep
+  clones instead. On the owner's Mac today: no backup destination, no local snapshots.
+- **Sleep and wake.** Each 2 s tick, a wall clock more than 10 s ahead of the last tick steps the
+  guest's clock through the agent (R12.1). O: close the lid for five minutes, open it, and within
+  5 s `ssh g date +%s.%N` is within 0.1 s of `perl -MTime::HiRes=time -e 'printf "%.3f\n", time'`.
+
 ## Architecture
 
 | Crate | Interface | Runs on |

@@ -32,6 +32,8 @@ const WATCH: Duration = Duration::from_millis(250);
 const BACKOFF: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(300)];
 /// How long a guest has to power off when asked.
 const STOP: Duration = Duration::from_secs(90);
+/// How long the agent has to write the guest's dirty data before its machine state is saved.
+const SYNC: Duration = Duration::from_secs(30);
 
 /// The Mac's limits; `HYPERVISOR_TEST_HOST_MEMORY` replaces its memory, for the harness.
 fn host() -> Host {
@@ -112,6 +114,16 @@ impl Agent {
         let mut line = String::new();
         self.reader.read_line(&mut line)?;
         Ok(serde_json::from_str(&line)?)
+    }
+
+    /// Asks the guest to write its dirty data to its disks, waiting up to `SYNC`.
+    fn sync(&mut self) -> std::io::Result<ToHost> {
+        rustix::net::sockopt::set_socket_timeout(
+            &self.writer,
+            rustix::net::sockopt::Timeout::Recv,
+            Some(SYNC),
+        )?;
+        self.ask(&ToGuest::Sync)
     }
 }
 
@@ -650,6 +662,24 @@ impl Guest {
         }
     }
 
+    /// Writes the guest's dirty data to its disk through the agent, so a save that is never
+    /// restored loses nothing the guest wrote before the stop.
+    fn sync(&mut self) {
+        let asked = Instant::now();
+        let agent = self
+            .agent
+            .take()
+            .or_else(|| Agent::connect(&self.machine).ok());
+        match agent.map(|mut agent| agent.sync()) {
+            Some(Ok(ToHost::Done)) => {
+                eprintln!("synced the guest in {:.1} s", asked.elapsed().as_secs_f64());
+            }
+            Some(Ok(answer)) => eprintln!("guest not synced: the agent answered `{answer:?}`"),
+            Some(Err(error)) => eprintln!("guest not synced: {error}"),
+            None => eprintln!("guest not synced: no agent"),
+        }
+    }
+
     /// Stops the guest: its home is unmounted, then its machine state is saved when the file
     /// still asks for the hardware it runs on and that hardware can be restored, and otherwise
     /// the guest is asked to power off.
@@ -666,6 +696,7 @@ impl Guest {
         });
         let (state, record) = (running.config.saved_state(), running.config.saved_record());
         if hardware == running.hardware && !hardware.nested_virtualization {
+            self.sync();
             match self.machine.save(&state) {
                 Ok(()) => {
                     if let Err(error) = self.machine.stop() {

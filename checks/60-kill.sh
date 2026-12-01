@@ -24,11 +24,15 @@ kill "$synced" "$unsynced" 2>/dev/null || true
 wait "$synced" "$unsynced" 2>/dev/null || true
 start
 
-# The last number the Mac received from each writer, and what the guest's file holds: the records
-# out of sequence, the last record, and the lines that are not records (a crash can leave a file's
-# tail as NUL bytes).
-acked() { awk 'END { print $1 + 0 }' "$RUN/$1.acked"; }
-held() { guest "awk '/^[0-9]+\$/ { bad += \$1 != n; n = \$1 + 1; last = \$1; next } { other++ } END { print bad + 0, last + 0, other + 0 }' /root/$1"; }
+# The last whole number the Mac received from each writer (the one before its last line).
+acked() { awk '{ if (NR > 1) a = p; p = $1 } END { print a + 0 }' "$RUN/$1.acked"; }
+# The records out of sequence, the last record, and the lines that are not records (a crash can
+# leave a file's tail as NUL bytes); a last line cut short by the stop is not counted.
+# shellcheck disable=SC2016 # awk expands
+check='function check(v) { if (v ~ /^[0-9]+$/) { bad += v != n; n = v + 1; last = v } else other++ }
+  { if (NR > 1) check(p); p = $0 }
+  END { if (NR && (p !~ /^[0-9]+$/ || p == n)) check(p); print bad + 0, last + 0, other + 0 }'
+held() { guest "awk '$check' /root/$1"; }
 read -r s_bad s_last s_other <<<"$(held synced)"
 read -r _ u_last u_other <<<"$(held unsynced)"
 s_acked=$(acked synced)

@@ -527,3 +527,34 @@ with tccd's and the VM process's logs (`log stream`).
 - **Data-control.** niri 26.04 (smithay) and sway 1.12 (wlroots 0.19) both offer
   `ext-data-control-v1`. A data-control client that sets the selection receives its own selection
   back as an event after its old source's `cancelled`, so the agent recognises its own selection.
+
+## M. Data on the Mac, measured 2026-12-02
+
+Scratch guests (2 GiB, 8 GiB disk) on the owner's Mac, checks 45 and 60–65, with the Mac under the
+owner's guest and other agents' builds (load average about 20).
+
+- **R1.9's repair lines were the ESP.** systemd's `gpt-auto` generator mounted the ESP at `/boot`
+  and `systemd-boot-random-seed` wrote to it at every boot, so a `kill -9` left the FAT dirty bit
+  and the next boot's `fsck.fat` printed "Dirty bit is set… Automatically removing dirty bit". The
+  root printed only `root: recovering journal`. With the automount masked and the random seed not
+  installed: `booted in 6.676 s; 2 fsck lines, 0 naming a repair`.
+- **`kill -9` during writes** (check 60): 2,306 fsynced records acknowledged, 2,308 on disk, none
+  out of sequence; 3,133,111 records without fsync acknowledged, 2,610,311 on disk (the last 5 s
+  lost); journal replay only.
+- **An unused save** (check 61), with the agent's `sync` before the save: 3,661,607 records without
+  fsync acknowledged, 3,656,839 on disk; the sync took 0.1 s, the stop 4.9 s. Without the sync a
+  stop at a moment of writes loses what a `kill -9` loses.
+- **A full guest file system** (check 62): `echo: write error: No space left on device`; ssh logs
+  in in 0.35 s and the state stays `running`; after deleting, writes succeed.
+- **Flushes and modes** (check 63, the SDK's `VZDiskImageSynchronizationMode` wording in SPEC):
+  4k writes with fsync each 136/s in the guest under `full`, against 287 `F_FULLFSYNC`/s on the
+  Mac; sequential write 892 MiB/s (256 MiB, direct).
+- **Discard reaches the file** (check 64): virtio-blk shows discard granularity 512 B, maximum
+  8 GiB; `du -k` of `disk.raw` 2,453,260 before, 3,436,300 after writing 1 GiB, 1,615,880 within
+  0.03 s of `fstrim -v /` (6.3 GiB trimmed, the image's own unused blocks included).
+- **Clones** (check 65): `cp -c` of `disk.raw` (1.6 GB used) 0.003 s, of a 200 GiB `mkfile -n`
+  file 0.010 s; the guest restores from its save afterwards.
+- **Time Machine and snapshots** (`tmutil`, read only): no destination configured, no local
+  snapshots of `/`; `/tmp` excluded. Time Machine copies a changed file whole, and an excluded
+  file still sits in the volume's local snapshots (eclecticlight.co, "Time Machine 15: Large
+  files including VMs", 2020). The Mac's data volume had 68 GiB free.
