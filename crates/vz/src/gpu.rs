@@ -31,8 +31,8 @@ use crate::{Error, OnQueue};
 /// The host-visible region's size: the guest's mapped Vulkan memory at once.
 const REGION: u64 = 8 << 30;
 
-/// Guest RAM is mapped in windows of this size, or of the request's when a window fails.
-const WINDOW: u64 = 256 << 20;
+/// Guest RAM is mapped in the largest of these aligned windows that is all RAM, or as asked.
+const WINDOWS: [u64; 3] = [1 << 30, 64 << 20, 2 << 20];
 
 /// A request waiting for its fence: the element and its answer.
 type Pending = Arc<OnQueue<RefCell<Fences<(Retained<VZVirtioQueueElement>, Vec<u8>)>>>>;
@@ -43,7 +43,7 @@ pub(crate) struct Ivars {
     gpu: RefCell<Gpu>,
     pending: Pending,
     device: RefCell<Option<Retained<VZCustomVirtioDevice>>>,
-    mappings: RefCell<Vec<Retained<VZGuestMemoryMapping>>>,
+    mappings: RefCell<Vec<Mapping>>,
 }
 
 define_class!(
@@ -239,40 +239,50 @@ fn answer(element: &VZVirtioQueueElement, bytes: &[u8]) {
     element.returnToQueue();
 }
 
+/// A mapping of guest RAM: its guest physical range and host address.
+pub(crate) struct Mapping {
+    start: u64,
+    end: u64,
+    bytes: *mut u8,
+    /// Keeps `bytes` mapped.
+    _object: Retained<VZGuestMemoryMapping>,
+}
+
 /// Guest RAM through the device's mappings, kept while the machine runs.
 struct Memory<'a> {
     device: &'a VZCustomVirtioDevice,
-    mappings: &'a RefCell<Vec<Retained<VZGuestMemoryMapping>>>,
+    mappings: &'a RefCell<Vec<Mapping>>,
 }
 
 impl gpu::GuestMemory for Memory<'_> {
     fn host(&self, address: u64, len: usize) -> Option<*mut u8> {
         let end = address.checked_add(len as u64)?;
-        let within = |mapping: &VZGuestMemoryMapping| {
-            let start = mapping.physicalAddress();
-            (start <= address && end <= start + mapping.length() as u64).then(|| {
-                // In bounds of the mapping, which stays mapped while it is retained.
-                unsafe {
-                    mapping
-                        .mutableBytes()
-                        .cast::<u8>()
-                        .add((address - start) as usize)
-                }
-            })
+        let within = |m: &Mapping| {
+            // In bounds of the mapping, which stays mapped while it is retained.
+            (m.start <= address && end <= m.end)
+                .then(|| unsafe { m.bytes.add((address - m.start) as usize) })
         };
         let mut mappings = self.mappings.borrow_mut();
-        if let Some(found) = mappings.iter().find_map(|m| within(m)) {
+        if let Some(found) = mappings.iter().rev().find_map(within) {
             return Some(found);
         }
-        let window = address & !(WINDOW - 1);
-        let mapping = self
-            .device
-            .guestMemoryMappingAtPhysicalAddress_length(window, WINDOW as usize)
-            .filter(|m| within(m).is_some())
-            .or_else(|| {
-                self.device
-                    .guestMemoryMappingAtPhysicalAddress_length(address, len)
-            })?;
+        let mapping = WINDOWS
+            .iter()
+            .map(|size| (address & !(size - 1), *size))
+            .chain([(address, len as u64)])
+            .filter_map(|(start, size)| {
+                let object = self
+                    .device
+                    .guestMemoryMappingAtPhysicalAddress_length(start, size as usize)?;
+                let start = object.physicalAddress();
+                Some(Mapping {
+                    start,
+                    end: start + object.length() as u64,
+                    bytes: object.mutableBytes().cast(),
+                    _object: object,
+                })
+            })
+            .find(|m| within(m).is_some())?;
         let found = within(&mapping);
         mappings.push(mapping);
         found

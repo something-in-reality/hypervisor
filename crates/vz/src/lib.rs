@@ -110,6 +110,8 @@ pub struct Machine {
     queue: DispatchRetained<DispatchQueue>,
     /// Released on `queue` when the machine is dropped.
     objects: ManuallyDrop<Arc<OnQueue<Objects>>>,
+    /// Why the configuration's state cannot be saved, if it cannot.
+    unsaveable: Option<String>,
 }
 
 /// The machine and its delegate, which the machine holds weakly.
@@ -208,6 +210,9 @@ impl Machine {
             &custom,
         )?;
         let gpu = gpu.map(|(device, _)| device);
+        let unsaveable = unsafe { configuration.validateSaveRestoreSupportWithError() }
+            .err()
+            .map(|error| message(&error));
         let delegate = Delegate::new(Box::new(stopped));
         let queue = DispatchQueue::new("hypervisor.machine", DispatchQueueAttr::SERIAL);
         let (sender, receiver) = mpsc::channel();
@@ -237,6 +242,7 @@ impl Machine {
         let machine = Machine {
             queue,
             objects: ManuallyDrop::new(Arc::new(objects)),
+            unsaveable,
         };
         match start {
             Start::Boot => machine.complete("start", |vm, handler| unsafe {
@@ -255,10 +261,17 @@ impl Machine {
         Ok(machine)
     }
 
-    /// Pauses the machine and saves its state to `state`. The machine stays paused. When saving
-    /// fails, the machine is resumed and the error returned.
+    /// Pauses the machine and saves its state to `state`. The machine stays paused. A
+    /// configuration that cannot be saved (a custom device without save support) is refused;
+    /// when saving fails, the machine is resumed and the error returned.
     #[expect(unsafe_code, reason = "VZVirtualMachine calls on its own queue")]
     pub fn save(&self, state: &Path) -> Result<(), Error> {
+        if let Some(message) = &self.unsaveable {
+            return Err(Error::Framework {
+                operation: "save",
+                message: message.clone(),
+            });
+        }
         let url = url(state)?;
         self.complete("pause", |vm, handler| unsafe {
             vm.pauseWithCompletionHandler(handler)
