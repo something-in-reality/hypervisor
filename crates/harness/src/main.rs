@@ -6,6 +6,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::hash::BuildHasher;
 use std::io::{self, BufRead, Write};
@@ -19,6 +20,9 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// The variables every script gets.
+type Env = [(&'static str, OsString)];
 
 /// The least free memory, in percent, at which a scratch guest starts (SPEC rule 3).
 const MINIMUM_FREE: u32 = 25;
@@ -53,6 +57,7 @@ struct Run {
     /// Skips the checks that need the owner.
     #[arg(long)]
     unattended: bool,
+    /// The checks to run; default every A check.
     names: Vec<String>,
 }
 
@@ -150,23 +155,20 @@ fn execute(args: Run) -> Result<bool> {
 
     eprintln!("run {}: starting the guest", run.display());
     let started = lifecycle("create && start")?;
-    let mut outcomes = Vec::new();
-    for check in checks.iter().take_while(|_| started) {
-        if interrupted.load(Ordering::Relaxed) {
-            break;
-        }
-        eprint!("{:<12} ", check.id);
-        let outcome = if check.needs == "O" {
-            owner(check, args.unattended, &env, &run)?
-        } else if !lifecycle("running || start")? {
-            outcome(check, "fail", "the guest did not start".into(), "-".into())
-        } else {
-            automatic(check, &env, &run)?
-        };
-        eprintln!("{} {}", outcome.result, outcome.measured);
-        outcomes.push(outcome);
-    }
+    let outcomes = if started {
+        run_checks(
+            &checks,
+            args.unattended,
+            &env,
+            &run,
+            &interrupted,
+            &lifecycle,
+        )
+    } else {
+        Ok(Vec::new())
+    };
     let stopped = lifecycle("stop")?;
+    let outcomes = outcomes?;
 
     fs::write(
         run.join("results.json"),
@@ -198,8 +200,37 @@ fn execute(args: Run) -> Result<bool> {
     Ok(passed)
 }
 
+/// Runs the checks in order until one is interrupted, starting the guest again before an A check
+/// when it no longer runs.
+fn run_checks(
+    checks: &[&Check],
+    unattended: bool,
+    env: &Env,
+    run: &Path,
+    interrupted: &AtomicBool,
+    lifecycle: &dyn Fn(&str) -> Result<bool>,
+) -> Result<Vec<Outcome>> {
+    let mut outcomes = Vec::new();
+    for check in checks {
+        if interrupted.load(Ordering::Relaxed) {
+            break;
+        }
+        eprint!("{:<12} ", check.id);
+        let outcome = if check.needs == "O" {
+            owner(check, unattended, env, run)?
+        } else if !lifecycle("running || start")? {
+            outcome(check, "fail", "the guest did not start".into(), "-".into())
+        } else {
+            automatic(check, env, run)?
+        };
+        eprintln!("{} {}", outcome.result, outcome.measured);
+        outcomes.push(outcome);
+    }
+    Ok(outcomes)
+}
+
 /// Runs an A check with its output in `<run>/<id>.log`.
-fn automatic(check: &Check, env: &[(&str, std::ffi::OsString)], run: &Path) -> Result<Outcome> {
+fn automatic(check: &Check, env: &Env, run: &Path) -> Result<Outcome> {
     let log = run.join(format!("{}.log", check.id));
     let file = File::create(&log)?;
     let status = Command::new("/bin/bash")
@@ -223,12 +254,7 @@ fn automatic(check: &Check, env: &[(&str, std::ffi::OsString)], run: &Path) -> R
 
 /// Runs an O check: the script prints the owner's instructions, then the owner answers `y`, `n`
 /// or a note. Unattended, it is left waiting.
-fn owner(
-    check: &Check,
-    unattended: bool,
-    env: &[(&str, std::ffi::OsString)],
-    run: &Path,
-) -> Result<Outcome> {
+fn owner(check: &Check, unattended: bool, env: &Env, run: &Path) -> Result<Outcome> {
     if unattended {
         return Ok(outcome(check, "waiting", String::new(), "-".into()));
     }
@@ -329,7 +355,9 @@ fn select<'a>(checks: &'a [Check], names: &[String]) -> Result<Vec<&'a Check>> {
 
 /// The Mac's free memory in percent, from `memory_pressure`.
 fn free_memory() -> Result<u32> {
-    let output = Command::new("/usr/bin/memory_pressure").output()?;
+    let output = Command::new("/usr/bin/memory_pressure")
+        .output()
+        .map_err(|e| format!("`/usr/bin/memory_pressure`: {e}"))?;
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .find_map(|line| {

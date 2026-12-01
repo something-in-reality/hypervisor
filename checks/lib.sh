@@ -87,7 +87,7 @@ running() {
 start() {
   local free deadline
   free=$(free_memory)
-  if [ "$free" -lt 25 ]; then
+  if [ -z "$free" ] || [ "$free" -lt 25 ]; then
     echo "start: free memory ${free}% is below 25%" >&2
     return 1
   fi
@@ -104,13 +104,11 @@ Host scratch
   BatchMode no
 EOF
   rm -f "$RUN/pid" "$RUN/status"
-  (
-    status=0
-    "$HV" run "$CFG" </dev/null >>"$RUN/hypervisor.log" 2>&1 &
-    echo $! >"$RUN/pid"
-    wait $! || status=$?
-    echo "$status" >"$RUN/status"
-  ) </dev/null >/dev/null 2>&1 &
+  # A separate sh waits for the hypervisor and records its status; being an exec'd program, it
+  # holds none of this shell's descriptors, so `$(elapsed start)` returns.
+  # shellcheck disable=SC2016 # sh expands its own arguments
+  /bin/sh -c '"$0" run "$1" & echo $! >"$2/pid"; wait $!; echo $? >"$2/status"' \
+    "$HV" "$CFG" "$RUN" </dev/null >>"$RUN/hypervisor.log" 2>&1 &
   wait_for 5 test -s "$RUN/pid"
   deadline=$(($(date +%s) + 120))
   until guest true 2>/dev/null; do
