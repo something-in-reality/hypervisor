@@ -8,10 +8,13 @@
 # command, polls up to 5 minutes more, logs whether the guest came back, and exits 1.
 #
 # Each command is one string run with `sh -c`. Defaults:
-#   answers  `belmont exec <name> -- true`, ended after 20 s;
+#   answers  one ping of the address macOS's DHCP server leased to the guest's MAC (`02`, then the
+#            first five bytes of the SHA-256 of its name), which needs neither belmont's daemon
+#            nor sshd in the guest;
 #   stop     `launchctl bootout gui/<uid>/$LABEL` (LABEL is then required);
-#   restore  `sudo -n "$PREVIOUS/activate"`, where PREVIOUS is the generation
-#            /nix/var/nix/profiles/system pointed to when this script started.
+#   restore  what belmont's switch does and its sudoers rule allows: set the system profile to
+#            PREVIOUS with PREVIOUS's own `nix-env`, then run `PREVIOUS/activate`. PREVIOUS is the
+#            store path /nix/var/nix/profiles/system resolved to when this script started.
 # Commands see PREVIOUS in their environment.
 #
 # It detaches from the terminal and session (setsid) and logs to
@@ -37,13 +40,19 @@ BACK=${BACK:-300}
 
 # The generation the Mac runs now, resolved once: the apply makes a newer one.
 if [ -z "${PREVIOUS:-}" ]; then
-  link=$(readlink "$PROFILE")
-  case $link in
-    /*) PREVIOUS=$link ;;
-    *) PREVIOUS=$(dirname "$PROFILE")/$link ;;
-  esac
+  PREVIOUS=$(/usr/bin/perl -MCwd -e 'print Cwd::realpath($ARGV[0])' "$PROFILE")
 fi
 export PREVIOUS
+
+# The address in macOS's DHCP leases for the guest's MAC, which the lease file writes with each
+# byte's leading zero dropped.
+address() {
+  local digest mac
+  digest=$(printf %s "$name" | /usr/bin/shasum -a 256 | cut -c1-10)
+  mac=$(echo "02$digest" | sed -e 's/../&:/g' -e 's/:$//' -e 's/^0//' -e 's/:0/:/g')
+  /usr/bin/awk -v hw="hw_address=1,$mac" \
+    '/ip_address=/ { sub(/.*=/, ""); ip = $0 } $1 == hw { print ip; exit }' /var/db/dhcpd_leases
+}
 
 if [ $# -eq 5 ]; then
   answers=$3
@@ -54,10 +63,10 @@ else
     echo "fallback.sh: \`LABEL\` is required for the default stop command" >&2
     exit 2
   fi
-  answers="belmont exec $name -- true"
+  answers="/sbin/ping -c 1 -t 2 $(address)"
   stop="launchctl bootout gui/$(id -u)/$LABEL"
   # shellcheck disable=SC2016 # sh expands PREVIOUS when it runs the command
-  restore='sudo -n "$PREVIOUS/activate"'
+  restore='sudo -n "$PREVIOUS/sw/bin/nix-env" --profile /nix/var/nix/profiles/system --set "$PREVIOUS" && sudo -n "$PREVIOUS/activate"'
 fi
 
 # Re-runs this script in a new session with its output in the log, and returns to the caller.
