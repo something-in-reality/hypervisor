@@ -168,6 +168,8 @@ pub struct Host {
     pub memory: u64,
     /// `VZVirtualMachineConfiguration.maximumAllowedMemorySize`, the largest machine.
     pub maximum_guest_memory: u64,
+    /// `VZGenericPlatformConfiguration.isNestedVirtualizationSupported`: guests can run KVM.
+    pub nested_virtualization: bool,
 }
 
 /// The virtual hardware of a guest: what the machine is built from, and what a saved state
@@ -183,6 +185,8 @@ pub struct Hardware {
     /// One virtiofs device each, under `Share::tag`.
     pub shares: Vec<Share>,
     pub sound: Sound,
+    /// Whether the guest has `/dev/kvm`: on wherever the Mac supports it.
+    pub nested_virtualization: bool,
 }
 
 impl Config {
@@ -237,6 +241,7 @@ impl Config {
             disk: self.disk(),
             shares: self.shares.clone(),
             sound: self.sound,
+            nested_virtualization: host.nested_virtualization,
         }
     }
 
@@ -436,6 +441,7 @@ mod tests {
             cpus: 12,
             memory: 24 * GIB,
             maximum_guest_memory: 18 * GIB,
+            nested_virtualization: true,
         };
         assert_eq!(
             config.hardware(&host),
@@ -449,6 +455,7 @@ mod tests {
                     output: true,
                     input: false
                 },
+                nested_virtualization: true,
             }
         );
     }
@@ -458,6 +465,7 @@ mod tests {
             cpus,
             memory: 24 * GIB,
             maximum_guest_memory: 18 * GIB,
+            nested_virtualization: true,
         };
         let hardware = |text: &str, cpus| {
             let config = parse(&format!("name = \"dev\"\n{text}")).unwrap();

@@ -279,6 +279,7 @@ mod tests {
         cpus: 8,
         memory: 18 * GIB,
         maximum_guest_memory: 16 * GIB,
+        nested_virtualization: true,
     };
 
     fn config(text: &str) -> Config {

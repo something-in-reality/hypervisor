@@ -45,6 +45,9 @@ pub fn host() -> Host {
         cpus: sysctl::<libc::c_int>(c"hw.ncpu").expect("sysctl `hw.ncpu`") as usize,
         memory: sysctl::<u64>(c"hw.memsize").expect("sysctl `hw.memsize`"),
         maximum_guest_memory: unsafe { VZVirtualMachineConfiguration::maximumAllowedMemorySize() },
+        nested_virtualization: unsafe {
+            VZGenericPlatformConfiguration::isNestedVirtualizationSupported()
+        },
     }
 }
 
@@ -414,6 +417,7 @@ fn configuration(
         let platform = VZGenericPlatformConfiguration::new();
         let identifier = identifier(machine_identifier)?;
         platform.setMachineIdentifier(&identifier);
+        platform.setNestedVirtualizationEnabled(hardware.nested_virtualization);
         configuration.setPlatform(&platform);
 
         let store_url = url(efi_variables)?;

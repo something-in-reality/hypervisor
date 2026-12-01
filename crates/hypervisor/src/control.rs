@@ -198,6 +198,7 @@ mod tests {
                 disk: directory.join("disk.raw"),
                 shares: Vec::new(),
                 sound: Sound::default(),
+                nested_virtualization: false,
             },
             memory,
         }
