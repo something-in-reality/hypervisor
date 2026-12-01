@@ -1,5 +1,6 @@
 # The scratch guest the harness boots: root with an empty password on the serial console and on
-# vsock sshd, the user `scratch` whose home the Mac mounts, and the tools the checks run.
+# vsock sshd, the user `scratch` whose home the Mac mounts and whose headless Wayland session holds
+# the clipboard, and the tools the checks run.
 #
 # `system.build.image` is `disk.raw`, a GPT disk systemd-repart writes in the build sandbox: an ESP
 # with systemd-boot at the fallback path, one entry, the kernel and the initrd, and an ext4 root
@@ -116,8 +117,41 @@ in
     isNormalUser = true;
     uid = 1000;
     home = "/home/scratch";
+    # The user's manager, and with it the session, runs from boot.
+    linger = true;
   };
   hypervisor.home = "scratch";
+
+  # A Wayland session without a display: sway on wlroots' headless backend, as the graphical
+  # session of `scratch` alone. User units are every user's, so `session` starts sway only in the
+  # manager of `scratch`, as niri-session starts niri; sway brings up graphical-session.target and
+  # gives its socket's name to the user's manager for the session agent.
+  systemd.user.services.session = {
+    description = "Headless Wayland session";
+    wantedBy = [ "default.target" ];
+    unitConfig.ConditionUser = "scratch";
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${config.systemd.package}/bin/systemctl --user --no-block start sway.service";
+    };
+  };
+  systemd.user.services.sway = {
+    description = "Headless sway";
+    bindsTo = [ "graphical-session.target" ];
+    before = [ "graphical-session.target" ];
+    wants = [ "graphical-session-pre.target" ];
+    after = [ "graphical-session-pre.target" ];
+    environment = {
+      WLR_BACKENDS = "headless";
+      WLR_RENDERER = "pixman";
+      WLR_LIBINPUT_NO_DEVICES = "1";
+    };
+    # sway runs `exec` through `sh`.
+    path = [ pkgs.bash ];
+    serviceConfig.ExecStart = "${pkgs.sway}/bin/sway --config ${pkgs.writeText "sway.conf" ''
+      exec ${config.systemd.package}/bin/systemctl --user import-environment WAYLAND_DISPLAY
+    ''}";
+  };
 
   # The stand-in for belmont's own service, which a check restarts.
   systemd.services.belmont = {
@@ -154,6 +188,7 @@ in
     coreutils
     procps
     socat
+    wl-clipboard
     # aplay, without PipeWire's ALSA plugin.
     (alsa-utils.override { withPipewireLib = false; })
     # GNU hello built for x86_64-linux, which runs through Rosetta.

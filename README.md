@@ -74,7 +74,8 @@ That creates the signing identity (a self-signed certificate and its key, in fil
 `~/Library/Application Support/hypervisor/identity/`) when it is missing, and places
 `~/Applications/Hypervisor.app` signed with it, so that every later build has the same designated
 requirement and macOS permissions are granted once. The guest imports `nixosModules.guest` (sshd,
-the agent and the home export, each on virtio-vsock) and sets `hypervisor.home = "<user>"`.
+the agent, the home export and, in a Wayland session, the clipboard, each on virtio-vsock) and sets
+`hypervisor.home = "<user>"`.
 
 ## Development
 

@@ -114,7 +114,7 @@ framework version 308.1.7). The Mac's Command Line Tools have only SDK 26.2.
   - camera (AVFoundation; `NSCameraUsageDescription`);
   - files and folders, for shares under `~/Documents`, `~/Downloads` and `~/Desktop`;
   - notifications (`UNUserNotificationCenter`);
-  - "Paste from other apps" (pasteboard reads; **to verify** on macOS 27).
+  - "Paste from other apps" (reads of the general pasteboard; AppKit asks by default, §J).
 
   Screen recording, accessibility and input monitoring are not needed:
   - `VZVirtualMachineView` and the hypervisor's own view receive events as the key window;
@@ -479,7 +479,7 @@ built with `--features vz/gpu`.
   goes on screen `i`. With `displays = 2` niri has two outputs, 5120×2880 and 3600×2338, one in
   each screen's window (`75-R4.5`, run of 03:52).
 
-## L. Sound, measured 2026-12-02
+## L. Sound and the clipboard, measured 2026-12-02
 
 A scratch guest under a copy of the hypervisor signed with a scratch certificate and its own
 bundle identifier (`local.hypervisor.session-scratch`), run as a launchd agent in `gui/<uid>`,
@@ -517,3 +517,13 @@ with tccd's and the VM process's logs (`log stream`).
   needs System Audio Recording (kTCCServiceAudioCapture, a Core Audio process tap) or Screen
   Recording (ScreenCaptureKit); VZ's `VZHostAudioOutputStreamSink` exposes no samples. R6.3 is
   measured speaker to microphone in the morning.
+- **The pasteboard needs the login session.** In launchd's System domain (`belmont exec`), `pbcopy`
+  fails and `pbpaste` prints nothing; from a `gui/<uid>` agent both work.
+- **AppKit asks before a process reads the general pasteboard** (27.0 SDK, `NSPasteboard.h`):
+  "The default behavior for the General pasteboard is to ask upon programmatic access. All other
+  pasteboards default to always allow access." After the first alert the app is listed in System
+  Settings, where the owner can choose "always allow". `accessBehavior` (macOS 15.4) reads the
+  setting without asking.
+- **Data-control.** niri 26.04 (smithay) and sway 1.12 (wlroots 0.19) both offer
+  `ext-data-control-v1`. A data-control client that sets the selection receives its own selection
+  back as an event after its old source's `cancelled`, so the agent recognises its own selection.

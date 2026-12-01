@@ -205,6 +205,48 @@ phys_footprint() {
   }'
 }
 
+# The named pasteboard the hypervisor uses in place of the general one when run by the harness, so a
+# check never reads or replaces the owner's clipboard and AppKit never asks to allow a paste.
+export HYPERVISOR_TEST_PASTEBOARD=${HYPERVISOR_TEST_PASTEBOARD:-hypervisor-test-$(basename "$RUN")}
+
+# Runs checks/pasteboard.js on the test pasteboard; the `set-…` commands print nothing.
+pasteboard() {
+  local script
+  script=$(dirname "${BASH_SOURCE[0]}")/pasteboard.js
+  case $1 in
+    set-*) osascript -l JavaScript "$script" "$HYPERVISOR_TEST_PASTEBOARD" "$@" >/dev/null ;;
+    *) osascript -l JavaScript "$script" "$HYPERVISOR_TEST_PASTEBOARD" "$@" ;;
+  esac
+}
+
+# Fails unless this runs in the login session, where the pasteboard is: a launchd agent in
+# gui/<uid>, not an ssh or belmont session.
+login_session() {
+  local manager
+  manager=$(launchctl managername)
+  [ "$manager" = Aqua ] || {
+    measured "needs the login session (launchctl managername: $manager)"
+    return 1
+  }
+}
+
+# Runs a shell command line in the guest as `scratch`, in its home and its headless Wayland
+# session.
+session() {
+  guest "cd /home/scratch && runuser -u scratch -- env HOME=/home/scratch XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 sh -c $(printf %q "$1")"
+}
+
+# Waits up to 60 s for the clipboard to carry text from the Mac to the guest's session.
+clipboard_ready() {
+  local deadline=$(($(date +%s) + 60)) text
+  text="ready $RANDOM"
+  pasteboard set-text "$text"
+  until [ "$(session 'wl-paste -n 2>/dev/null')" = "$text" ]; do
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    sleep 0.5
+  done
+}
+
 # Prints the Mac's clock in milliseconds.
 milliseconds() {
   perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'

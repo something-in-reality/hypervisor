@@ -1,4 +1,5 @@
-//! A guest as Virtualization.framework runs it. The crate is empty off macOS.
+//! A guest as Virtualization.framework runs it, and the Mac's pasteboard. The crate is empty off
+//! macOS.
 #![cfg(target_os = "macos")]
 
 pub mod custom;
@@ -6,6 +7,7 @@ pub mod custom;
 mod display;
 #[cfg(feature = "gpu")]
 mod gpu;
+pub mod pasteboard;
 
 #[cfg(feature = "gpu")]
 pub use display::Screens;

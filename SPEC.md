@@ -84,6 +84,9 @@ only as the first guest, used for parity in C1.
   (`connectToPort:`); nothing in the guest dials the Mac. Each guest port is a systemd socket unit:
   - 22: sshd (`sshd -i` per connection), reached on the Mac through `hypervisor connect`;
   - 1024: the agent, one process per connection, JSON lines on its standard input and output;
+  - 1025: the input agent, the window's keyboard and trackpad on uinput devices;
+  - 1026: the session agent, while a user's graphical session runs (a systemd user socket that is
+    part of `graphical-session.target`), one process per connection as that user: the clipboard;
   - 445: the guest's home over SMB (E§G);
   - any other: a guest service's socket unit (`ListenStream=vsock::<port>`), reached through a
     `[[forward]]`.
@@ -112,12 +115,29 @@ only as the first guest, used for parity in C1.
   refuses to restore into different hardware (verified, E§C). So hardware changes apply at restart,
   and everything else survives hypervisor upgrades and Mac reboots.
 - **Display: one Mac window per guest display, normally full screen; niri is the only window
-  manager.** C2 passed (E§L): the custom GPU (Venus on KosmicKrisp) presents into each window's
+  manager.** C2 passed (E§J): the custom GPU (Venus on KosmicKrisp) presents into each window's
   `CAMetalLayer`, and the keyboard and trackpad reach the guest's uinput devices over vsock.
   Until the renderer exports dma-bufs, niri composites with llvmpipe and only Vulkan clients
   reach the GPU (E§J, E§K); each window covers its screen without a full-screen space.
-- **Clipboard through the agent**; VZ's SPICE port offers only on/off. **Key remapping in the
-  guest**; the hypervisor forwards raw key codes.
+- **Clipboard through the session agent**; VZ's SPICE port offers only on/off.
+  - In the guest, `hypervisor-agent session` is a clipboard manager through the compositor's
+    `ext-data-control-v1` (niri 26.04 and sway 1.12 both have it, so `wlr-data-control` is not
+    used). On the Mac, one thread owns `NSPasteboard` and reads its `changeCount` every 200 ms.
+  - One connection carries everything (`core::clipboard`): JSON lines, `offer` when a side's
+    clipboard changes, `want` and `file` requests answered in order by `data` and its bytes.
+    vsock moves about 1 GiB/s (R1.4), so bulk data needs no connection of its own.
+  - Text is `text/plain;charset=utf-8` ↔ `public.utf8-plain-text`, images `image/png` ↔
+    `public.png`, files `text/uri-list` ↔ `public.file-url`: a file is named at the same path when
+    the other side has a file there (a share at the same path), and is otherwise copied to
+    `~/Downloads/clipboard/`. A side serves only files its own clipboard named.
+  - A copy in the guest goes to the pasteboard at once; the pasteboard goes to the guest only when
+    a guest client pastes, so the Mac's clipboard is read only then.
+  - No echo: the hypervisor does not report its own writes, and the agent ignores the selection it
+    set itself.
+  - AppKit asks before a process reads the general pasteboard ("Paste from other apps", E§B); the
+    harness uses a named pasteboard (`HYPERVISOR_TEST_PASTEBOARD`), which never asks and never
+    touches the owner's clipboard.
+- **Key remapping in the guest**; the hypervisor forwards raw key codes.
 - **Disk.** Synchronization is always `full`. The caching mode and the device (virtio-blk or NVMe)
   are chosen by measurement in C9.
 
@@ -232,7 +252,7 @@ and the procedure. Baselines are today's guest under vfkit (E§D).
 
 | | Requirement | Check |
 |---|---|---|
-| R7.1 | Text in both directions | A: `pbcopy` → `wl-paste` and `wl-copy` → `pbpaste`, the same bytes within 500 ms |
+| R7.1 | Text in both directions | A: text set on the pasteboard → `wl-paste` and `wl-copy` → the pasteboard, the same bytes within 500 ms. O: `pbcopy` → `wl-paste` and `wl-copy` → `pbpaste` on the general pasteboard |
 | R7.2 | Images in both directions | A: a PNG set with `osascript` is `image/png` in the guest with the same dimensions, and the reverse. O: a Mac screenshot pastes into Firefox |
 | R7.3 | Files in both directions | A: a Finder file is `text/uri-list` in the guest, naming a file with the same SHA-256 (by path under a share, else copied to `~/Downloads/clipboard/`), and the reverse |
 | R7.4 | No echo or loops | A: one copy gives one `changeCount` step on the Mac and one selection event in the guest |
@@ -318,10 +338,10 @@ VZ exposes only `CPUCount`, so macOS places the virtual CPUs on performance and 
 
 | Crate | Interface | Runs on |
 |---|---|---|
-| `core` | `Config::parse`; `Config::hardware() -> Hardware` (`Eq`, what saved state depends on); the derivations (MAC, tag, `memory::effective`); `plan(Option<&Running>, &Config, &Host, &[Peer]) -> Plan`, `Plan: Display` (R8.2); `memory::Controller::target` (not wired, see "Memory"); `protocol::{ToGuest, ToHost}` as JSON lines | Linux and Mac |
-| `vz` | `Machine::{start, save, request_stop, stop, set_memory, connect, attach, detach}` over objc2-virtualization; `host()`, `pressure()` | Mac |
-| `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick), `plan`, `console`, `connect`; the control socket, the loopback forward for SMB, the home mount, the console | Mac (its modules but `run` are tested on Linux) |
-| `agent` | The guest side of `protocol`: memory figures and the clock | Linux |
+| `core` | `Config::parse`; `clipboard::{connect, Peer}`, the clipboard's connection, for both sides; `Config::hardware() -> Hardware` (`Eq`, what saved state depends on); the derivations (MAC, tag, `memory::effective`); `plan(Option<&Running>, &Config, &Host, &[Peer]) -> Plan`, `Plan: Display` (R8.2); `memory::Controller::target` (not wired, see "Memory"); `protocol::{ToGuest, ToHost}` as JSON lines | Linux and Mac |
+| `vz` | `Machine::{start, save, request_stop, stop, set_memory, connect, attach, detach}` over objc2-virtualization; `host()`, `pressure()`; `pasteboard::Pasteboard` over objc2-app-kit | Mac |
+| `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick), `plan`, `console`, `connect`; the control socket, the loopback forward for SMB, the home mount, the console, the clipboard | Mac (its modules but `run` and `clipboard` are tested on Linux) |
+| `agent` | The guest side of `protocol`: memory figures and the clock; `session`, the guest side of `clipboard` | Linux |
 | `harness` | The `hypervisor-test` binary | Mac |
 
 Custom virtio devices (`devices`) arrive with the display checkpoints. Unsafe code lives only in
@@ -397,8 +417,9 @@ its checks.
 - **Raising `memory` live**: no hot-add, and a balloon held under a higher ceiling is not a limit
   (see "Memory"); it applies at restart, which saved state makes cheap for everything but the size.
 - **`hypervisor.log`**: standard error is the log; launchd names the file.
-- **Clipboard without a window (C7)**: data-control needs a Wayland compositor in the guest. In
-  a terminal the clipboard is the terminal's (OSC 52), which needs nothing from the hypervisor.
+- **Clipboard without a graphical session**: data-control needs a Wayland compositor in the
+  guest. In a terminal the clipboard is the terminal's (OSC 52), which needs nothing from the
+  hypervisor. The scratch guest runs a headless sway session for the C7 checks.
 - **R1.9 under launchd, R1.6 at login**: the harness adds no launchd job on the owner's Mac; it
   restarts the process itself. The launchd agent is belmont's (BELMONT.md).
 
@@ -439,5 +460,8 @@ its checks.
 - Checkpoint `M` checks only measure, and always pass: start from saved state and cold, stop with
   save and the save's size, ssh connection time, and the idle CPU of the hypervisor and its VM
   process. They are the before and after of each hill-climbing round (EVIDENCE §I).
+- The clipboard checks (C7) need the login session, which has the pasteboard: the harness then
+  runs as a launchd agent in `gui/<uid>`; from an ssh session they fail with `needs the login
+  session`. The harness's hypervisor uses a named pasteboard (`HYPERVISOR_TEST_PASTEBOARD`).
 - Checks that need the microphone are O checks: the permission is the responsible process's, which
   for a harness started from a terminal is the terminal (E§L).

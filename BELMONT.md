@@ -8,6 +8,11 @@
 > clone of `dev`'s disk to its login prompt.
 >
 > Interface changes since the first draft, newest first:
+> - 2026-12-02 04:25: no change for belmont. The guest module adds a systemd *user* socket,
+>   `hypervisor-session.socket` (vsock port 1026, part of `graphical-session.target`), that carries
+>   the clipboard of the user's Wayland session, and the kernel parameter
+>   `virtio_snd.msg_timeout_ms=10000`. With `sound = { input = true }` the hypervisor asks macOS for
+>   the microphone when it starts.
 > - 2026-12-02 04:20: new table `[[usb]]` (`image = "<absolute path>"`, `read_only`, live): a disk
 >   image attached to the running guest as USB mass storage, detached when it leaves the file.
 > - 2026-12-02 04:15: no interface change, two facts for `home = true`. (1) The mount needs the

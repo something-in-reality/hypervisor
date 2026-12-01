@@ -7,6 +7,8 @@ use std::process::ExitCode;
 use clap::Parser;
 use hypervisor_core::config::Config;
 
+#[cfg(target_os = "macos")]
+mod clipboard;
 mod console;
 mod control;
 mod forward;

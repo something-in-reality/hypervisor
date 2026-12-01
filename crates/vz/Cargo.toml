@@ -13,7 +13,19 @@ workspace = true
 gpu = [
     "dep:hypervisor-devices",
     "hypervisor-devices/gpu",
-    "dep:objc2-app-kit",
+    "objc2-app-kit/objc2-core-foundation",
+    "objc2-app-kit/objc2-quartz-core",
+    "objc2-app-kit/NSApplication",
+    "objc2-app-kit/NSCursor",
+    "objc2-app-kit/NSTouch",
+    "objc2-app-kit/NSEvent",
+    "objc2-app-kit/NSGraphics",
+    "objc2-app-kit/NSGraphicsContext",
+    "objc2-app-kit/NSResponder",
+    "objc2-app-kit/NSRunningApplication",
+    "objc2-app-kit/NSScreen",
+    "objc2-app-kit/NSView",
+    "objc2-app-kit/NSWindow",
     "dep:objc2-core-foundation",
     "dep:objc2-core-graphics",
     "dep:objc2-metal",
@@ -33,6 +45,11 @@ objc2-av-foundation = { version = "0.3", default-features = false, features = [
     "block2",
     "AVCaptureDevice",
     "AVMediaFormat",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSPasteboard",
+    "NSPasteboardItem",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
@@ -109,22 +126,6 @@ objc2-virtualization = { version = "0.3", default-features = false, features = [
     "VZUSBMassStorageDeviceConfiguration",
     "VZStorageDevice",
     "VZXHCIControllerConfiguration",
-] }
-objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = [
-    "std",
-    "objc2-core-foundation",
-    "objc2-quartz-core",
-    "NSApplication",
-    "NSCursor",
-    "NSTouch",
-    "NSEvent",
-    "NSGraphics",
-    "NSGraphicsContext",
-    "NSResponder",
-    "NSRunningApplication",
-    "NSScreen",
-    "NSView",
-    "NSWindow",
 ] }
 objc2-core-foundation = { version = "0.3", optional = true, default-features = false, features = [
     "std",

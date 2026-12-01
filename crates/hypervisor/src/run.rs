@@ -16,6 +16,7 @@ use hypervisor_core::plan::{self, Running, Saved, Stamp};
 use hypervisor_core::protocol::{self, ToGuest, ToHost};
 use vz::{Connection, Machine, Screens, Serial, Start, Stopped};
 
+use crate::clipboard::Clipboard;
 use crate::console::Console;
 use crate::control::{self, Request};
 use crate::forward::{self, Forward, Listen};
@@ -134,6 +135,8 @@ struct Guest {
     refused: Option<String>,
     /// After a mount timed out, when the next may start.
     backoff: Option<Instant>,
+    /// The guest session's clipboard; none outside the login session.
+    clipboard: Option<Clipboard>,
     ticked: SystemTime,
     started: Instant,
     /// The guest's input devices, which the windows write into; connected once they answer.
@@ -374,6 +377,10 @@ fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
     });
     let mut guest = Guest {
         path: path.to_owned(),
+        clipboard: Clipboard::new(&home).or_else(|| {
+            eprintln!("no pasteboard outside the login session: the clipboard is off");
+            None
+        }),
         home,
         host,
         machine,
@@ -542,6 +549,10 @@ impl Guest {
         {
             eprintln!("connected the guest's input devices");
             *link.lock().unwrap() = Some(connection);
+        }
+
+        if let Some(clipboard) = &mut self.clipboard {
+            clipboard.connect(&self.machine);
         }
 
         // The home follows the configuration, once the guest answers.

@@ -1,5 +1,5 @@
-# The guest module: what a NixOS guest of the hypervisor runs. sshd, the agent and the home export
-# each listen on virtio-vsock, where the hypervisor dials them.
+# The guest module: what a NixOS guest of the hypervisor runs. sshd, the agent, the input agent, the
+# session agent and the home export each listen on virtio-vsock, where the hypervisor dials them.
 #
 # Any guest service is reached from the Mac the same way: a socket unit listening on a vsock port,
 # and a `[[forward]]` in the configuration (`guest = <port>`, `listen = "<address>:<port>"`) whose
@@ -139,6 +139,26 @@ in
           ExecStart = "${lib.getExe agent} input";
           StandardInput = "socket";
           StandardOutput = "journal";
+          StandardError = "journal";
+        };
+      };
+
+      # The session agent on vsock port 1026 while a user's graphical session runs: one
+      # `hypervisor-agent session` per connection, as that user, carrying the session's clipboard
+      # through the compositor's ext-data-control-v1.
+      systemd.user.sockets.hypervisor-session = {
+        description = "Hypervisor session agent on vsock";
+        partOf = [ "graphical-session.target" ];
+        wantedBy = [ "graphical-session.target" ];
+        listenStreams = [ "vsock::1026" ];
+        socketConfig.Accept = true;
+      };
+      systemd.user.services."hypervisor-session@" = {
+        description = "Hypervisor session agent";
+        serviceConfig = {
+          ExecStart = "${lib.getExe agent} session";
+          StandardInput = "socket";
+          StandardOutput = "socket";
           StandardError = "journal";
         };
       };

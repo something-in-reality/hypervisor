@@ -12,3 +12,6 @@ hypervisor-core.workspace = true
 serde_json.workspace = true
 rustix = { version = "1", features = ["time"] }
 evdev = "0.13"
+clap.workspace = true
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }

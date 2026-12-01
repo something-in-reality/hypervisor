@@ -1,21 +1,45 @@
-//! `hypervisor-agent`: the guest side of `hypervisor_core::protocol`.
+//! `hypervisor-agent`: the guest side of `hypervisor_core::protocol`; with `input`, the window's
+//! keyboard and trackpad, and with `session`, the guest side of `hypervisor_core::clipboard`.
 //!
 //! systemd starts one agent per vsock connection with the connection as standard input and
 //! output. Each line read is a `ToGuest`, answered by one `ToHost` line; the agent exits at the
-//! end of its input. `hypervisor-agent input` instead replays input events (`input`).
+//! end of its input.
 
 use std::io::{self, BufRead, Write};
 
+use clap::Parser;
 use hypervisor_core::memory::GuestMemory;
 use hypervisor_core::protocol::{ToGuest, ToHost};
 use rustix::time::{ClockId, Timespec, clock_settime};
 
 mod input;
+mod session;
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Replay the window's keyboard and trackpad events on uinput devices (vsock port 1025).
+    Input,
+    /// Carry the clipboard of the user's Wayland session (vsock port 1026).
+    Session,
+}
 
 fn main() -> io::Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("input") {
-        return input::run();
+    match Cli::parse().command {
+        Some(Command::Input) => input::run(),
+        Some(Command::Session) => session::run(),
+        None => system(),
     }
+}
+
+/// Answers the hypervisor's requests (vsock port 1024).
+fn system() -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let reply = match serde_json::from_str(&line?) {
