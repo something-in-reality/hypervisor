@@ -87,18 +87,24 @@ only as the first guest, used for parity in C1.
 
   Reaching the guest never uses a network address.
 - **Memory.** The machine has exactly the configured `memory`; the balloon only takes memory
-  away. Measured on VZ (2026-12-01): the balloon negotiates deflate-on-OOM, so what it holds stays
-  in the guest's `MemTotal` and shows as used, and the guest can take it back under pressure. A
-  ceiling at the Mac's maximum with the balloon holding the difference therefore gives a guest
-  whose tools see 18 GiB with 16 GiB used and whose limit is not enforced, so that design is
-  dropped. The balloon has three uses, all live (`targetVirtualMachineMemorySize`, set every 2 s
-  because a target set before the guest's driver is up is not kept; 1 GiB moves in about 5 s):
-  - returning memory the guest used and freed: once 1 GiB of it has built up, the target drops
-    to the guest's use plus 1 GiB until the balloon has taken the free pages, then rises again;
-  - giving way under pressure on the Mac: the target is what the guest cannot free plus 1 GiB;
-  - a limit below the machine's size: a lowered `memory`, or the two-guest rule (R3.3).
+  away. Measured on VZ (E§H):
+  - the balloon negotiates deflate-on-OOM, so what it holds stays in the guest's `MemTotal` and
+    shows as used, and the guest can take it back under pressure. A ceiling at the Mac's maximum
+    with the balloon holding the difference gives a guest whose tools see 18 GiB with 16 GiB used
+    and whose limit is not enforced, so that design is dropped;
+  - what the stock balloon takes stays in the machine's footprint on the Mac (36 MiB came back
+    of 776 MiB). So it does not return memory, and R3.2 and R3.4 are not met with it.
 
-  Raising `memory` above the size the machine started with applies at restart.
+  The balloon's target (`targetVirtualMachineMemorySize`, set every 2 s because a target set
+  before the guest's driver is up is not kept; 1 GiB moves in about 5 s) is therefore only the
+  guest's limit: its `memory`, lowered live in the file or by the two-guest rule (R3.3), which
+  keeps the guest from touching more. Raising `memory` above the size the machine started with
+  applies at restart.
+
+  Returning freed memory and giving way under pressure need a balloon whose pages the hypervisor
+  releases itself: a custom virtio balloon over `VZGuestMemoryMapping` (E-mem, "Deferred"). Its
+  policy is written and tested (`memory::Controller`: reclaim once 1 GiB of freed memory has built
+  up; under pressure, what the guest cannot free plus 1 GiB) and is not wired until then.
 - **Stopping saves the machine state when it can be restored, and otherwise shuts down cleanly.** VZ
   refuses to restore into different hardware (verified, E§C). So hardware changes apply at restart,
   and everything else survives hypervisor upgrades and Mac reboots.
@@ -295,7 +301,7 @@ VZ exposes only `CPUCount`, so macOS places the virtual CPUs on performance and 
 
 | Crate | Interface | Runs on |
 |---|---|---|
-| `core` | `Config::parse`; `Config::hardware() -> Hardware` (`Eq`, what saved state depends on); the derivations (MAC, tag, `memory::effective`); `plan(Option<&Running>, &Config, &Host, &[Peer]) -> Plan`, `Plan: Display` (R8.2); `memory::Controller::target`, evaluated every 2 s; `protocol::{ToGuest, ToHost}` as JSON lines | Linux and Mac |
+| `core` | `Config::parse`; `Config::hardware() -> Hardware` (`Eq`, what saved state depends on); the derivations (MAC, tag, `memory::effective`); `plan(Option<&Running>, &Config, &Host, &[Peer]) -> Plan`, `Plan: Display` (R8.2); `memory::Controller::target` (not wired, see "Memory"); `protocol::{ToGuest, ToHost}` as JSON lines | Linux and Mac |
 | `vz` | `Machine::{start, save, request_stop, stop, set_memory, connect}` over objc2-virtualization; `host()`, `pressure()` | Mac |
 | `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick), `plan`, `console`, `connect`; the control socket, the loopback forward for SMB, the home mount, the console | Mac (its modules but `run` are tested on Linux) |
 | `agent` | The guest side of `protocol`: memory figures and the clock | Linux |
@@ -367,7 +373,10 @@ its checks.
   listener, both derived; no other forward is needed until LAN ports (C10).
 - **Live shares (R8.3's share, R10)**: C1 keeps belmont's one device per share so `dev` boots
   unchanged; C8 replaces them with one device and makes shares live.
-- **E-mem**: it needs a custom balloon device; the stock balloon with the reclaim above meets R3.2.
+- **Returning memory to the Mac (R3.2, R3.4, E-mem)**: measured not met by the stock balloon. The
+  custom balloon is the first custom virtio device, so it comes with the `devices` crate and the
+  macOS 27 bindings, before the display work. Until then a guest keeps what it has touched, as
+  under vfkit.
 - **Raising `memory` live**: no hot-add, and a balloon held under a higher ceiling is not a limit
   (see "Memory"); it applies at restart, which saved state makes cheap for everything but the size.
 - **`hypervisor.log`**: standard error is the log; launchd names the file.

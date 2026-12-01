@@ -284,6 +284,12 @@ certificate.
   hinting or reporting). With a 16 GiB balloon under an 18 GiB machine, `MemTotal` stayed
   18,356,104 kB, `free` showed 16,892 MiB used, and `/proc/meminfo` had `Balloon: 16777216 kB`.
   So the balloon's pages count as used, and the guest may take them back under memory pressure.
+- **What the stock balloon takes stays in the machine's footprint.** In a 2 GiB guest that had
+  touched all of its memory, a 776 MiB balloon lowered the VM process's physical footprint by
+  36 MiB in 60 s (Mac at pressure level 2), and a 616 MiB balloon by nothing in two minutes (level
+  1; `footprint` showed 1,709 MB dirty and 0 B reclaimable, `vmmap` 1.6 GiB of it compressed).
+- **The Mac sits at memory pressure level 2** (`kern.memorystatus_vm_pressure_level`) with about
+  7 GiB in the compressor while the owner's 12 GiB guest runs under vfkit.
 - **A balloon target set before the guest's driver is up is not kept.** Set once at start,
   `Balloon:` stayed 0 for 195 s; set again later, the balloon reached 15 GiB within 30 s. It
   moves about 1 GiB in 5 s, and the guest stays responsive throughout.
