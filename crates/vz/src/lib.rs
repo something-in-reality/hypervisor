@@ -18,7 +18,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
 use objc2_foundation::{
-    NSArray, NSData, NSError, NSFileHandle, NSObject, NSObjectProtocol, NSString, NSURL,
+    NSActivityOptions, NSArray, NSData, NSError, NSFileHandle, NSObject, NSObjectProtocol,
+    NSProcessInfo, NSString, NSURL,
 };
 use objc2_virtualization::*;
 
@@ -108,6 +109,9 @@ pub struct Machine {
 struct Objects {
     machine: Retained<VZVirtualMachine>,
     _delegate: Retained<Delegate>,
+    /// Keeps the Mac from idle sleep while the machine exists (`pmset -g assertions` lists
+    /// `PreventUserIdleSystemSleep`).
+    _awake: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
 
 /// A value that is only touched on the machine's serial queue.
@@ -199,9 +203,14 @@ impl Machine {
                 )
             };
             unsafe { machine.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+            let awake = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+                NSActivityOptions::IdleSystemSleepDisabled,
+                &NSString::from_str("a guest runs"),
+            );
             let _ = sender.send(OnQueue(Objects {
                 machine,
                 _delegate: delegate,
+                _awake: awake,
             }));
         });
         let objects = receiver.recv().map_err(|_| unanswered("create"))?;
