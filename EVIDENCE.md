@@ -370,6 +370,23 @@ the guest's initrd and systemd. `dev`'s own boot under the hypervisor (`systemd-
 rest of the 38 s from stop to answering is the stop: with nested virtualization a stop cannot save
 (§H), so it is the guest's own shutdown followed by this cold boot, where a restore takes 1 to 2 s.
 
+The disk climb: virtio-blk, `cached`, `full`, measured with check 66's jobs (medians of three
+rounds, the Mac's own cell first in each round, then the guest before and after the change, the
+change made live in the guest through sysfs; one harness run per round), the build of branch
+`disk`, main's scratch image (built before the SSD rule: the rounds set `queue/rotational` and
+`queue/scheduler` first), load average 2.6 to 4.0. Baseline (check 66 itself, so `mq-deadline`
+and rotational): guest sequential write 6,918 MiB/s,
+read 8,827 MiB/s, random 4k read 31,200 IOPS, fsync 177/s, fdatasync 330/s; Mac 2,775, 2,775,
+11,953, 331.
+1. Scheduler `mq-deadline` instead of `none` (both not rotational): write 5,565 → 7,420 (ranges
+   5,446 to 6,826 and 6,095 to 7,529 overlap), read 1.03×, random 0.98×, fsync 157 → 152,
+   fdatasync 332 → 331; dropped. R9.4's `none` stays.
+2. Rotational 1 instead of 0 (scheduler `none`): new file 0.77×, write 0.74×, read 0.98×, random
+   0.98×, fsync 174 → 153, fdatasync 331 → 331; dropped.
+The climb stops after these two. What is left is the flush: fdatasync runs at the Mac's
+`F_FULLFSYNC` rate in every run (factor 1.00), and fsync at half of it, so no queue or scheduler
+setting moves it.
+
 ## J. The GPU spike (C2), 2026-12-02
 
 A custom virtio-gpu (`crates/devices` `gpu`, `crates/vz` `gpu`) over libkrun's rutabaga_gfx and the
@@ -546,9 +563,9 @@ owner's guest and other agents' builds (load average about 20).
   stop at a moment of writes loses what a `kill -9` loses.
 - **A full guest file system** (check 62): `echo: write error: No space left on device`; ssh logs
   in in 0.35 s and the state stays `running`; after deleting, writes succeed.
-- **Flushes and modes** (check 63, the SDK's `VZDiskImageSynchronizationMode` wording in SPEC):
-  4k writes with fsync each 136/s in the guest under `full`, against 287 `F_FULLFSYNC`/s on the
-  Mac; sequential write 892 MiB/s (256 MiB, direct).
+- **Flushes** (caching `automatic`, synchronization `full`): 4k writes with fsync each 136/s in the
+  guest against 287 `F_FULLFSYNC`/s on the Mac; sequential write 892 MiB/s (256 MiB, direct). The
+  modes are compared in §O.
 - **Discard reaches the file** (check 64): virtio-blk shows discard granularity 512 B, maximum
   8 GiB; `du -k` of `disk.raw` 2,453,260 before, 3,436,300 after writing 1 GiB, 1,615,880 within
   0.03 s of `fstrim -v /` (6.3 GiB trimmed, the image's own unused blocks included).
@@ -604,3 +621,93 @@ jobs.
 - **vfkit 0.6.3 `--nested`**, the same image and jobs (no serial job): 175,847 exits, init at
   4.60 s (inner 0.32), sha256 2.54 s, syscalls 0.14 s, TCG 6.40 s and 2.89 s: the same as under
   the hypervisor, so the cost is Apple's nested virtualization with Linux's nVHE KVM, not ours.
+
+## O. The disk matrix, measured 2026-12-02
+
+Scratch guests (2 GiB, 8 GiB disk) on the owner's Mac, holding the Mac lock, with `dev` running
+(load average 5 to 9.5). fio 3.42 in the guest and on the Mac (`nixpkgs#fio`, built with
+`fcntl(F_FULLFSYNC)` for its fsync), on the same APFS volume: direct I/O (`O_DIRECT` in the
+guest, `F_NOCACHE` on the Mac), psync, queue depth 1, a 1 GiB file. Columns: a new file's
+sequential write (after `fstrim`, so the Mac allocates too), sequential write and read in 1 MiB
+blocks (MiB/s), random 4k read (IOPS), 4k writes with fsync each (/s). Each cell is the median of
+three rounds; the rounds ran every cell in turn, the Mac's first. The factor is the guest's median
+over the Mac's.
+
+| cell | new | write | read | random 4k read | 4k write + fsync |
+|---|---|---|---|---|---|
+| Mac | 2,868 | 3,424 | 1,771 | 10,647 | 283 |
+| virtio-blk, automatic, full | 729 | 298 (0.09) | 879 (0.50) | 9,833 (0.92) | 207 (0.73), two rounds |
+| virtio-blk, automatic, fsync | 343 | 339 (0.10) | 984 (0.56) | 10,764 (1.01) | 12,460 (44) |
+| virtio-blk, automatic, none | 2,102 | 839 (0.25) | 998 (0.56) | 8,311 (0.78) | 13,054 (46) |
+| **virtio-blk, cached, full** | 2,797 | 3,531 (1.03) | 8,393 (4.74) | 41,340 (3.88) | 164 (0.58) |
+| virtio-blk, cached, fsync | 3,737 | 3,953 (1.15) | 8,192 (4.63) | 31,075 (2.92) | 11,957 (42) |
+| virtio-blk, cached, none | 7,366 | 7,585 (2.22) | 7,699 (4.35) | 32,836 (3.08) | 16,673 (59) |
+| virtio-blk, uncached, full | 391 | 302 (0.09) | 872 (0.49) | 9,935 (0.93) | 197 (0.70) |
+| virtio-blk, uncached, fsync | 309 | 345 (0.10) | 916 (0.52) | 9,366 (0.88) | 13,243 (47) |
+| virtio-blk, uncached, none | 346 | 1,678 (0.49) | 1,085 (0.61) | 8,802 (0.83) | 12,035 (43) |
+| NVMe, automatic, full | 340 | 301 (0.09) | 878 (0.50) | 9,247 (0.87) | 328 (1.16) |
+| NVMe, automatic, fsync | 298 | 300 (0.09) | 913 (0.52) | 10,668 (1.00) | 14,008 (50) |
+| NVMe, automatic, none | 294 | 295 (0.09) | 913 (0.52) | 10,039 (0.94) | 12,798 (45) |
+| NVMe, cached, full | 3,160 | 4,591 (1.34) | 7,529 (4.25) | 31,333 (2.94) | 273 (0.96) |
+| NVMe, cached, fsync | 4,530 | 4,551 (1.33) | 7,013 (3.96) | 32,761 (3.08) | 13,857 (49) |
+| NVMe, cached, none | 6,564 | 8,126 (2.37) | 8,393 (4.74) | 34,342 (3.23) | 16,221 (57) |
+| NVMe, uncached, full | 296 | 302 (0.09) | 801 (0.45) | 9,087 (0.85) | 324 (1.14) |
+| NVMe, uncached, fsync | 298 | 296 (0.09) | 882 (0.50) | 11,009 (1.03) | 14,605 (52) |
+| NVMe, uncached, none | 291 | 298 (0.09) | 947 (0.53) | 9,417 (0.88) | 14,486 (51) |
+
+With the build that ships it (no seam, check 66, load 3.3, the image's disk still rotational
+with `mq-deadline`), virtio-blk, `cached`, `full`
+against the Mac: write 6,918 against 2,775 MiB/s (2.49), read 8,827 against 2,775 (3.18), random
+4k read 31,200 against 11,953 IOPS (2.61), fsync 177 against 331/s (0.53), fdatasync 330/s
+(1.00 of the Mac's `F_FULLFSYNC`). Three further runs gave fsync factors of 0.47, 0.53 and 0.58.
+
+The spread is wide, the Mac's own included (its write ranged from 531 to 4,266 MiB/s and its
+fsync from 180 to 331/s over the three rounds); the guest's cells moved with it.
+
+- **`fsync` and `none` drop flushes.** In every caching mode and on both devices they reach 9,000
+  to 17,000 guest fsyncs/s, 40 to 60 times the Mac's full-sync rate: a flush there does not reach
+  the SSD.
+- **`automatic` behaves as `uncached`.** Without the Mac's page cache, a 1 MiB write takes 3.3 ms
+  (300 MiB/s, a tenth of the Mac) and a 1 MiB read 1.1 ms; random 4k reads match the Mac. With
+  `cached`, writes and the reads that follow them run from the Mac's memory.
+- **A flush under `full`**: 4k overwrites of a written file in the guest, the Mac's rate
+  measured right after each (perl, `F_FULLFSYNC` after each 4 KiB write), load 3 to 4.
+
+| disk | fdatasync each (/s) | `O_DSYNC` each (/s) | random 4k read, queue depth 32 | Mac `F_FULLFSYNC` (/s) |
+|---|---|---|---|---|
+| virtio-blk, cached | 350 | 337 | 400,912 | 287 |
+| virtio-blk, uncached | 585 | 597 | 69,629 | 324 |
+| NVMe, cached | 331 | 31,726 | 85,958 | 328 |
+| NVMe, uncached | 600 | 28,343 | 68,506 | 332 |
+
+  A guest fdatasync (one flush) runs at the Mac's `F_FULLFSYNC` rate under `cached`. The guest's
+  NVMe has a volatile write cache and FUA (`queue/fua` 1); Linux writes an `O_DSYNC` overwrite as
+  one FUA write, which completes at 30,000/s, a hundred times the Mac's full-sync rate, so FUA is
+  not durable there, and ext4 writes its journal's commit block with FUA. virtio-blk has no FUA
+  (`queue/fua` 0): an `O_DSYNC` write is a write and a flush, and ext4's fsync is two flushes
+  (164/s against fdatasync's 350/s). This is why NVMe's fsync rate is above the Mac's.
+- **The Mac's sync calls** (perl, 4 KiB overwrites in a 1 MiB file, 5 s each, two runs):
+  buffered write + `F_FULLFSYNC` 271 and 250/s; `F_NOCACHE` write + `F_FULLFSYNC` 297 and 138/s;
+  `F_FULLFSYNC` alone with nothing written 695,325 and 246,506/s (APFS skips a clean file);
+  `F_NOCACHE` write + `F_BARRIERFSYNC` 3,826 and 339/s.
+- **The guests' queues.** virtio-blk: one queue, 256 requests, `max_sectors_kb` 4096, 254
+  segments, read-ahead 8 MiB, discard up to 8 GiB in 512 B units. NVMe: eight queues, 127
+  requests, read-ahead 128 KiB, discard up to 2 TiB.
+- **Saved state across the change.** A save taken under virtio-blk `automatic` restores under
+  `cached` (same boot ID); a save restores into NVMe never (the start boots cold).
+- **Discard costs nothing measurable** (virtio-blk, cached; three runs each with the root
+  remounted `nodiscard` and `discard`, load 4.3 to 4.6): removing 20,000 4 KiB files and `sync`
+  0.09 to 0.10 s either way, removing 1 GiB and `sync` 0.02 to 0.03 s either way; with `discard`
+  the image's `du` falls at once (80 MB, then 1 GiB), without it at the next fstrim (0.01 to
+  0.04 s). On a 200 GiB root: fstrim 0.116 s first after boot, 0.053 s again, 0.063 s after
+  deleting 1 GiB.
+- **The I/O error under `uncached` and `none`.** Seen twice by an earlier run of the matrix (load
+  about 20): `fio: io_u error on file /root/fio: Input/output error: write offset=986710016,
+  buflen=1048576`, the device failing a 1 MiB write of a new file; once the guest stopped answering
+  afterwards. Not seen in ten runs since (six on virtio-blk, four on NVMe, load 3.9 to 9.5), and
+  neither the VM process's nor the kernel's unified log has a disk message for that hour. The
+  device returns an error when the Mac's write fails, and a new file in the guest needs the Mac's
+  free space; whether the volume was full then is not known. The mode is not used.
+- **A custom virtio-blk is not built.** `cached` meets every target but fsync, and fsync stops at
+  two full syncs per ext4 commit on any device without a durable FUA; a device of our own doing
+  `pwrite` and `F_FULLFSYNC` would do the same two syncs.

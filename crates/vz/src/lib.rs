@@ -279,30 +279,9 @@ mod delegate {
 }
 use delegate::Delegate;
 
-/// The disk's device and modes: whether it is NVMe rather than virtio-blk, its caching and its
-/// synchronization. The default is virtio-blk, `automatic`, `full`; `HYPERVISOR_TEST_DISK`, as
-/// `<virtio|nvme>,<automatic|cached|uncached>,<full|fsync|none>`, replaces it for the harness's
-/// disk matrix; its caching and synchronization apply to attached disk images too.
-fn disk_modes() -> (bool, VZDiskImageCachingMode, VZDiskImageSynchronizationMode) {
-    let test = std::env::var("HYPERVISOR_TEST_DISK").unwrap_or_default();
-    let mut words = test.split(',');
-    let nvme = words.next() == Some("nvme");
-    let caching = match words.next() {
-        Some("cached") => VZDiskImageCachingMode::Cached,
-        Some("uncached") => VZDiskImageCachingMode::Uncached,
-        _ => VZDiskImageCachingMode::Automatic,
-    };
-    let synchronization = match words.next() {
-        Some("fsync") => VZDiskImageSynchronizationMode::Fsync,
-        Some("none") => VZDiskImageSynchronizationMode::None,
-        _ => VZDiskImageSynchronizationMode::Full,
-    };
-    (nvme, caching, synchronization)
-}
-
 impl Machine {
-    /// Builds the machine from `hardware` and starts it: EFI boot loader, the disk
-    /// (`disk_modes`), NAT with the MAC, the serial console, entropy, the memory balloon, one
+    /// Builds the machine from `hardware` and starts it: EFI boot loader, virtio-blk on the disk
+    /// (`disk`), NAT with the MAC, the serial console, entropy, the memory balloon, one
     /// virtio-fs device per share and one for Rosetta, the vsock device, an XHCI controller for
     /// `attach`, and the sound streams. The
     /// machine identifier is read from `machine_identifier`, created when missing. `stopped` is
@@ -664,21 +643,11 @@ fn configuration(
         loader.setVariableStore(Some(&store));
         configuration.setBootLoader(Some(&loader));
 
-        let attachment = disk(&hardware.disk, false)?;
-        let device = if disk_modes().0 {
-            VZNVMExpressControllerDeviceConfiguration::initWithAttachment(
-                VZNVMExpressControllerDeviceConfiguration::alloc(),
-                &attachment,
-            )
-            .into_super()
-        } else {
-            VZVirtioBlockDeviceConfiguration::initWithAttachment(
-                VZVirtioBlockDeviceConfiguration::alloc(),
-                &attachment,
-            )
-            .into_super()
-        };
-        configuration.setStorageDevices(&NSArray::from_retained_slice(&[device]));
+        let block = VZVirtioBlockDeviceConfiguration::initWithAttachment(
+            VZVirtioBlockDeviceConfiguration::alloc(),
+            &disk(&hardware.disk, false)?.into_super(),
+        );
+        configuration.setStorageDevices(&NSArray::from_retained_slice(&[block.into_super()]));
         configuration.setUsbControllers(&NSArray::from_retained_slice(&[
             VZXHCIControllerConfiguration::new().into_super(),
         ]));
@@ -829,21 +798,21 @@ pub fn display<T: Send + 'static>(
     })
 }
 
-/// A disk image's attachment, with `disk_modes`'s caching and synchronization.
+/// A disk image's attachment: caching `cached` (the Mac's page cache holds the image's data) and
+/// synchronization `full` (a guest flush reaches the Mac's permanent storage).
 #[expect(unsafe_code, reason = "an initialiser without preconditions")]
 fn disk(
     path: &Path,
     read_only: bool,
 ) -> Result<Retained<VZDiskImageStorageDeviceAttachment>, Error> {
     let url = url(path)?;
-    let (_, caching, synchronization) = disk_modes();
     unsafe {
         VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_cachingMode_synchronizationMode_error(
             VZDiskImageStorageDeviceAttachment::alloc(),
             &url,
             read_only,
-            caching,
-            synchronization,
+            VZDiskImageCachingMode::Cached,
+            VZDiskImageSynchronizationMode::Full,
         )
     }
     .map_err(|error| framework("disk", &error))

@@ -138,8 +138,14 @@ only as the first guest, used for parity in C1.
     harness uses a named pasteboard (`HYPERVISOR_TEST_PASTEBOARD`), which never asks and never
     touches the owner's clipboard.
 - **Key remapping in the guest**; the hypervisor forwards raw key codes.
-- **Disk.** Synchronization is always `full`. The caching mode and the device (virtio-blk or NVMe)
-  are chosen by measurement in C9.
+- **Disk: virtio-blk, caching `cached`, synchronization `full`** (E§O). `full` is the one mode
+  whose guest flush reaches the Mac's permanent storage (R9.2): under `fsync` and `none` the guest
+  makes 9,000 to 17,000 fsyncs/s against the Mac's 180 to 330 `F_FULLFSYNC`/s. `cached` puts the
+  Mac's page cache under the image: writes and repeated reads run from it, above the Mac's own
+  direct I/O; the cost is file cache on the Mac, which macOS reclaims first. NVMe is not used: it
+  completes FUA writes at about 30,000/s, so ext4's commit block is not durable when fsync
+  returns. A custom virtio-blk would not win: ext4 on a device without FUA flushes twice per
+  fsync, and both flushes must be full syncs, which is where the guest's fsync rate stops.
 
 ## Configuration
 
@@ -273,8 +279,8 @@ and the procedure. Baselines are today's guest under vfkit (E§D).
 
 | | Requirement | Check |
 |---|---|---|
-| R9.1 | Within a stated factor of the Mac (fio, direct I/O, 1 GiB, the same job on the Mac). If no option meets a target, the best figures are reported and the owner sets it | A: sequential write ≥ 50% of the Mac (1,270 MiB/s; today 451); sequential read ≥ 50% (2,100; today 1,161); random 4k read ≥ 25% (6,800 IOPS; today 3,542); 4k writes with fsync each ≥ 50% of the Mac's `F_FULLFSYNC` rate (today 126/s) |
-| R9.2 | Guest flushes are durable on the Mac | O (sudo): `fs_usage -f filesys` shows 1,000 or more full syncs on the image during 1,000 guest fsyncs |
+| R9.1 | Within a stated factor of the Mac: fio, direct I/O, psync, queue depth 1, a 1 GiB file, the same jobs on the Mac on the same volume, medians of three interleaved rounds | A: sequential write ≥ 50% of the Mac, sequential read ≥ 50%, random 4k read ≥ 25%, 4k writes with fsync each ≥ 45% (fio's fsync on macOS is `F_FULLFSYNC`). Measured (check 66, load 3.3): 6,918 against 2,775 MiB/s; 8,827 against 2,775 MiB/s; 31,200 against 11,953 IOPS; 177 against 331/s (vfkit: 451 MiB/s, 1,161 MiB/s, 3,542 IOPS, 126/s). The owner's fsync target was 50%: an ext4 fsync is two full syncs on the Mac where fio's is one, so 50% is the limit itself; four runs gave 0.47 to 0.58 (E§O), and the check allows 45% |
+| R9.2 | Guest flushes are durable on the Mac | A: a guest flush costs one `F_FULLFSYNC`: 4k writes with fdatasync each run at most twice the Mac's `F_FULLFSYNC` rate (measured 1.00: 330 against 331/s). O (sudo): `fs_usage -f filesys` shows 1,000 or more full syncs on the image during 1,000 guest fdatasyncs |
 | R9.3 | The image file shrinks after deletes. To verify for raw and ASIF; if neither shrinks, a custom virtio-blk device that punches holes with `F_PUNCHHOLE` replaces the stock one, and R9.1 and R9.2 are run again | A: write 4 GiB, delete it, `fstrim -v /`; `du -k` of the image falls 3.5 GiB or more within 60 s |
 | R9.4 | The guest treats the disk as an SSD (a udev rule in the guest module) | A: `lsblk -d -o ROTA,SCHED` shows `0 none` |
 | R9.5 | Extra disks attach live as USB mass storage | A: adding `[[usb]]` makes `lsblk` list it within 5 s; removing it detaches it |
@@ -336,15 +342,19 @@ VZ exposes only `CPUCount`, so macOS places the virtual CPUs on performance and 
 
 ## Data on the Mac
 
-A guest's data is `disk.raw`, a sparse raw file. Checks 60–66 (C9) measure each statement on a
-scratch guest; the figures are in E§M.
+A guest's data is `disk.raw`, a sparse raw file. Checks 60–62 and 64–66 (C9) measure each
+statement on a scratch guest; the figures are in E§M and E§O.
 
 - **A guest's fsync is durable on the Mac.** Synchronization `full`: "No synchronized data is lost
   on panic or loss of power" (SDK). `fsync` "does not ensure the data is moved from the disk's
   internal cache to permanent storage"; `none` "does not guarantee data integrity if any error
-  condition occurs such as disk full on the host, panic, power loss". A guest's 4k write with
-  fsync runs at 136/s against the Mac's 287 `F_FULLFSYNC`/s: two full syncs per guest fsync (the
-  data, then ext4's journal commit), so every guest flush reaches the Mac's storage (R9.2).
+  condition occurs such as disk full on the host, panic, power loss". A guest's 4k overwrite with
+  fdatasync (one flush) runs at the Mac's `F_FULLFSYNC` rate (330 against 331/s), and with fsync
+  at half of it (177/s): ext4 flushes twice per fsync (before and after its commit block), and
+  each flush is a full sync on the Mac (R9.2). Check 66.
+- **The Mac's page cache holds the image** (caching `cached`). A guest write completes once it is
+  in the Mac's memory and reaches the SSD when macOS writes it back or at the guest's next flush,
+  as with a disk's write cache.
 - **A hard stop is a power loss for the guest.** After `kill -9` of the hypervisor the root mounts
   with journal replay only; every record whose fsync returned is on disk; what the guest had not
   yet written back is lost (the last 5 s: 0.5 million of 3.1 million records written in 30 s

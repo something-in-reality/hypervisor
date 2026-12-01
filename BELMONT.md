@@ -8,6 +8,9 @@
 > clone of `dev`'s disk to its login prompt.
 >
 > Interface changes since the first draft, newest first:
+> - 2026-12-02 06:00: no interface change. The disk runs with caching `cached` (the Mac's page
+>   cache under `disk.raw`; synchronization stays `full`, so a guest flush still reaches the SSD);
+>   a running guest's save restores across the change.
 > - 2026-12-02 04:40: the guest module adds a notification server for each user's session bus
 >   (`org.freedesktop.Notifications`, D-Bus activated as the user unit `hypervisor-notifications`);
 >   the hypervisor shows what it receives as Mac notifications. A guest that also runs mako or dunst
