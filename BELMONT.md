@@ -1,6 +1,6 @@
 # What belmont keeps and deletes
 
-> **Pin: `PINCOMMIT` on `main`** (2026-12-01 23:55 AEDT), or any later commit of `main` unless a
+> **Pin: `286bc03` on `main`** (2026-12-01 23:55 AEDT), or any later commit of `main` unless a
 > dated line here says the interface changed. The repository has no remote: pin it as
 > `git+file:///home/dyl/code/hypervisor?rev=<commit>` (on the Mac the same tree is
 > `/Users/dyl/code/hypervisor`). The harness's checks for reach, home, shares, saved state, live
