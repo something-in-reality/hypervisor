@@ -22,5 +22,9 @@
     wayland-utils
     grim
     wlr-randr
+    # libinput debug-events and evtest show what the window's input becomes.
+    libinput
+    evtest
+    wev
   ];
 }
