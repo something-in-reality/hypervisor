@@ -365,3 +365,46 @@ the guest's initrd and systemd. `dev`'s own boot under the hypervisor (`systemd-
 `network-online.target`, which belmont's daemon waits for. Both are `dev`'s configuration. The
 rest of the 38 s from stop to answering is the stop: with nested virtualization a stop cannot save
 (§H), so it is the guest's own shutdown followed by this cold boot, where a restore takes 1 to 2 s.
+
+## J. The GPU spike (C2), 2026-12-02
+
+A custom virtio-gpu (`crates/devices` `gpu`, `crates/vz` `gpu`) over libkrun's rutabaga_gfx and the
+krunkit fork of virglrenderer (0.10.4d, Venus only), on the Mac's GPU through Mesa 26.2.6's
+KosmicKrisp, in a 2 GiB scratch guest (Linux 7.3.1, Mesa 26.2.6). Debug build. Checks in
+`checks/gpu`, run `673cb4`.
+
+- **The host stack.** `vulkaninfo --summary`, headless: KosmicKrisp names `Apple M3 Pro`
+  (`DRIVER_ID_MESA_KOSMICKRISP`, API 1.4.354, conformance 1.4.3.2); MoltenVK 1.4.2 names
+  `Apple M3 Pro` (API 1.4.363). Both come from nixpkgs' binary cache; only virglrenderer is
+  built, relinked from MoltenVK to the Vulkan loader (`nix/gpu-host.nix`).
+- **Only the krunkit stack runs Venus on macOS.** Upstream virglrenderer 1.3.0 exports blobs only
+  as file descriptors; the fork exports host-visible Vulkan memory as a host pointer
+  (`virgl_renderer_resource_get_map_ptr`), which the device maps with
+  `VZVirtioSharedMemoryRegion -mapMemory:atOffset:size:` (a host pointer, 16 KiB aligned). vtest
+  carries no host pointer, so `virgl_test_server` cannot serve Venus on the Mac.
+- **`mapMemory:` accepts KosmicKrisp's Metal-backed memory:** no map failed in any run.
+- **16 KiB pages.** Linux 7.2 and later read the device's `blob_alignment`
+  (`VIRTIO_GPU_F_BLOB_ALIGNMENT`), and Mesa 26 rounds blobs to it; the device offers 16 KiB.
+  Linux 6.18 has neither, and would place 4 KiB blobs the Mac cannot map.
+- **In the guest** `vulkaninfo --summary` names `Virtio-GPU Venus (Apple M3 Pro)`.
+- **vkmark, offscreen (`--winsys headless`) at 3024×1964, frames per second:**
+
+  | scene | Venus on KosmicKrisp | lavapipe (software, 9 vCPUs) |
+  |---|---|---|
+  | cube | 758 | 391 |
+  | shading (phong) | 715 | 121 |
+  | texture | 716 | 77 |
+  | effect2d (edge) | 879 | 66 |
+
+  At 1920×1080: cube 1633 and phong 1579 through Venus, cube 1209 on lavapipe.
+- **A frame:** amber rendered a 1920×1080 gradient offscreen through Venus; the PNG matched.
+- **The scanout:** the guest's 3024×1964 console, copied from its guest pages into host memory
+  per flush, 2.3 ms mean and 5.5 ms longest per full frame (23.7 MB), and captured as a PNG.
+- **Limits found.**
+  - A machine with a custom device that does not support save and restore cannot be saved:
+    `saveMachineStateToURL:` raises; `Machine::save` refuses it first.
+  - The macOS renderer offers no dma-buf: Venus in the guest exposes no
+    `VK_EXT_external_memory_dma_buf`, so the guest's compositor and Vulkan WSI present by CPU
+    copies, and GL clients use zink only offscreen.
+  - VZ 27's custom device reports no writes to its configuration space, so virtio-input's
+    `select`/`subsel` protocol cannot be served: input goes over vsock to uinput in the guest.

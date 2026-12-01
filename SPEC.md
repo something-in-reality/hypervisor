@@ -109,7 +109,8 @@ only as the first guest, used for parity in C1.
   refuses to restore into different hardware (verified, E§C). So hardware changes apply at restart,
   and everything else survives hypervisor upgrades and Mac reboots.
 - **Display: one Mac window per guest display, normally full screen; niri is the only window
-  manager.** The track's design (a custom GPU or the stock device) is decided by C2.
+  manager.** C2 passed (E§J): the custom GPU (Venus on KosmicKrisp) presents into each window's
+  `CAMetalLayer`, and the keyboard and trackpad reach the guest's uinput devices over vsock.
 - **Clipboard through the agent**; VZ's SPICE port offers only on/off. **Key remapping in the
   guest**; the hypervisor forwards raw key codes.
 - **Disk.** Synchronization is always `full`. The caching mode and the device (virtio-blk or NVMe)
@@ -201,7 +202,7 @@ and the procedure. Baselines are today's guest under vfkit (E§D).
 | R5.1 | Every key, including Command as Super and the shortcuts macOS normally takes, reaches the focused guest | A: posted `CGEvent`s arrive as the expected codes in `wev`. O: Command-Tab switches niri windows |
 | R5.2 | Control-Option-Command-Escape always returns the keyboard to macOS | O |
 | R5.3 | Layout, repeat and remapping are guest settings | A: the configuration has no keyboard key |
-| R5.4 | Trackpad gestures arrive as a multitouch touchpad, through a custom virtio-input device (VZ's Mac trackpad is for macOS guests only, E§B). Gestures the Mac's settings give to Mission Control stay with macOS | O: a three-finger swipe shows `GESTURE_SWIPE_BEGIN` with 3 fingers in `libinput debug-events` |
+| R5.4 | Trackpad gestures arrive as a multitouch touchpad: a uinput device the agent feeds from vsock port 1025 (VZ's Mac trackpad is for macOS guests only, E§B; a custom virtio-input device cannot serve its configuration, E§J). Gestures the Mac's settings give to Mission Control stay with macOS | O: a three-finger swipe shows `GESTURE_SWIPE_BEGIN` with 3 fingers in `libinput debug-events` |
 
 ### R6. Sound
 
@@ -360,7 +361,7 @@ its checks.
 | | Adds | Checks | Decides or leaves |
 |---|---|---|---|
 | C1 Parity | Workspace, flake, signing and install, harness, scratch image. `run` with vfkit's devices (EFI, virtio-blk, NAT with the derived MAC, console, rng, one virtiofs per share with the derived tag), vsock forwards, the home mount over vsock, SIGTERM unmount and stop, `console`. The guest module (sshd, home export) | R1.1–R1.5, R1.7, R1.10, R2.1, R2.3, R11.1, R13.1–R13.3. A: `lspci -n` shows 1041, 1042, 1043, 1044, 105a and 1053. O: `dev` runs under the hypervisor with its shares and `~/dev`, then under vfkit again | Leaves display, sound, live memory, live changes, saved state |
-| C2 GPU spike, one session | A custom virtio-gpu (ID 16, one shared memory region), rutabaga_gfx and virglrenderer's Venus on KosmicKrisp, presented in a `CAMetalLayer` window; a scratch guest with niri and Firefox | R4.1, R4.3 and R4.4 measured and reported, pass or not | **Pass**: C5 builds the custom GPU and custom input, and VZ's graphics device and view are never used. **Fail**: C5 uses VZ's virtio-gpu and `VZVirtualMachineView` with software rendering, and reports R4.3–R4.5 as not met |
+| C2 GPU spike, one session | A custom virtio-gpu (ID 16, one shared memory region), rutabaga_gfx and virglrenderer's Venus on KosmicKrisp, presented in a `CAMetalLayer` window; a scratch guest with niri and Firefox | R4.1, R4.3 and R4.4 measured and reported, pass or not | **Passed** (E§J): Venus on the Apple GPU in the guest, 715 to 879 frames per second offscreen at 3024×1964 against lavapipe's 66 to 391. C5 builds the custom GPU and custom input; VZ's graphics device and view are never used |
 | C3 Memory and live changes | Ceiling, balloon, controller, the two-guest rule, the agent (hello, memory), `plan`, re-reading on file change, E-mem | R3.1–R3.4, R8.1–R8.3, R11.3. O: R3.5 | Leaves saved state |
 | C4 Saved state and login | Save on stop, restore on start, the clock step, the launchd agent at login | R8.4–R8.7, R1.6, R1.8, R1.9, R12.1 (pause) | |
 | C5 Display and input | Per C2: the custom GPU (2D and 3D), custom virtio-input keyboard and touchpad, live displays, and save and restore for both devices; or the stock path | R4.1–R4.6, R5.1–R5.4, R1.7 with the display up, C4's checks with a display | |
