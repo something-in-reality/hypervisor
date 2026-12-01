@@ -1,7 +1,7 @@
 #!/bin/bash
 # requirement: R13.5
 # needs: A
-# threshold: reports, in a guest with nested_virtualization = true (image from nix/scratch-nested.nix), a minimal inner VM's boot and its CPU, syscall and disk timings under KVM and under TCG, the KVM exits, and the same jobs in the guest itself with nested virtualization on and off
+# threshold: reports, in a guest with nested_virtualization = true (image from nix/scratch-nested.nix), a minimal inner VM's boot and its CPU, sleep, syscall and disk timings under KVM and under TCG, idle and with the guest's CPUs busy, with huge pages, the KVM exits, and the guest's own jobs with nested virtualization on and off
 # checkpoint: C9
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -36,4 +36,14 @@ for variant in '-smp 1' '-smp 4'; do
   # shellcheck disable=SC2086 # a variant is several arguments
   echo "inner kvm $variant: $(guest inner-bench kvm $variant)"
 done
+# The guest's CPUs busy, as in a guest that builds while its VMs boot.
+guest 'systemd-run --unit=load stress-ng --cpu 0 --timeout 600 >/dev/null'
+echo "inner kvm -smp 4, guest busy: $(guest inner-bench kvm -smp 4)"
+echo "inner tcg -smp 4, guest busy: $(guest inner-bench tcg -smp 4)"
+guest 'systemctl stop load'
+echo "transparent huge pages: $(guest cat /sys/kernel/mm/transparent_hugepage/enabled)"
+guest 'echo always >/sys/kernel/mm/transparent_hugepage/enabled'
+echo "inner kvm, transparent huge pages always: $(guest inner-bench kvm)"
+guest 'echo madvise >/sys/kernel/mm/transparent_hugepage/enabled; echo 300 >/proc/sys/vm/nr_hugepages'
+echo "inner kvm, hugetlbfs 2 MiB: $(guest inner-bench kvm -object memory-backend-memfd,id=m,size=512M,hugetlb=on,hugetlbsize=2097152 -machine memory-backend=m)"
 measured "$(echo "$kvm" | tr '\n' ' ')"

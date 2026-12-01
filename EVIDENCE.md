@@ -558,3 +558,49 @@ owner's guest and other agents' builds (load average about 20).
   snapshots of `/`; `/tmp` excluded. Time Machine copies a changed file whole, and an excluded
   file still sits in the volume's local snapshots (eclecticlight.co, "Time Machine 15: Large
   files including VMs", 2020). The Mac's data volume had 68 GiB free.
+
+## N. KVM inside a guest (nested virtualization), measured 2026-12-02
+
+Check 68 on a scratch guest (9 vCPUs, 2 GiB) with `nested_virtualization = true` and the image
+variant `nix/scratch-nested.nix`, holding the Mac lock (no other scratch guest; `dev` running
+belmont's release gate, Mac load average 15 to 18). The inner VM: `-machine virt -accel
+kvm -cpu host -smp 2 -m 512` (QEMU 11.1), the scratch guest's own kernel booted directly with a busybox
+initrd, virtio-blk (`cache=none`) and a virtio console. Times in seconds, by the inner clock for the
+jobs.
+
+- **What the guest sees.** GICv3 (QEMU's `gic-version=2` is refused: "KVM does not support GICv2
+  emulation"), the arch timer at 24 MHz, every CPU started at EL2, `kvm [1]: Hyp nVHE mode
+  initialized successfully`, with 568 coarse and 664 fine-grained NV trap handlers.
+  `VZGenericPlatformConfiguration` offers only `nestedVirtualizationSupported` and
+  `nestedVirtualizationEnabled`.
+
+| inner VM | to init (wall; inner uptime) | 80 kB to the serial port | 80 kB to virtio-console | 512 MiB sha256 | 500k 1-byte `dd` | 256 MiB write / read, direct |
+|---|---|---|---|---|---|---|
+| KVM | 5.14; 0.40 | 9.30 | 0.22 | 2.81 | 0.14 | 0.64 / 0.74 |
+| KVM, `-smp 1` | 4.79; 0.56 | 8.54 | 0.17 | 2.27 | 0.13 | 0.76 / 0.79 |
+| KVM, `-smp 4` | 4.53; 0.41 | 8.29 | 0.16 | 2.71 | 0.15 | 3.16 / 1.36 |
+| KVM, transparent huge pages `always` | 4.55; 0.44 | 8.31 | 0.20 | 2.72 | 0.14 | 0.47 / 0.47 |
+| KVM, hugetlbfs 2 MiB | 4.27; 0.39 | 8.28 | 0.20 | 2.52 | 0.14 | 1.06 / 0.33 |
+| TCG | 3.18; 2.10 | 0.19 | 0.34 | 6.60 | 3.30 | 0.93 / 0.96 |
+| KVM `-smp 4`, the guest's 9 CPUs busy (`stress-ng --cpu 0`) | 7.91; 1.35 | 11.81 | 1.04 | 18.50 | 0.23 | 4.14 / 3.51 |
+| TCG `-smp 4`, the guest busy | 8.01; 5.48 | 0.62 | 5.41 | 70.43 | 5.90 | 4.37 / 4.60 |
+
+- **Exits per KVM run** (the guest's `/sys/kernel/debug/kvm` totals, sampled while the inner VM
+  ran): 349,223, of which 168,107 MMIO exits to QEMU (the serial job: two per character),
+  11,543 WFI, 3,134 MMIO handled in the kernel, 67 HVC. Without the serial job: 175,802, of which
+  1,363 to QEMU and 10,034 WFI. Huge pages change neither the count nor the times, so stage-2
+  faults are not what costs. The rest of the exits are not classified: a `kvm_exit` histogram
+  trigger in tracefs made the scratch guest reboot.
+- **An exit to QEMU costs about 50 µs** (80 kB in 9.3 s for 168,000 exits), against about 1 µs
+  per character under TCG. A NixOS test node forwards its journal at `debug` level to the serial
+  port (`test-instrumentation.nix`: `ForwardToConsole`, `MaxLevelConsole = "debug"`,
+  `boot.consoleLogLevel = 7`), so its boot is paced by this cost.
+- **QEMU spends about 4 s before the inner kernel starts** under KVM (wall time to init less the
+  inner uptime), 1 s under TCG.
+- **The guest itself** with nested virtualization off and on, four runs (512 MiB `sha256sum`,
+  1,000 forks, ssh round trip; 500k 1-byte `dd` 0.13 to 0.19 throughout): off 1.36 to 2.12,
+  0.42 to 1.19, 0.094 to 0.163; on 1.36 to 2.65, 0.47 to 1.62, 0.098 to 0.198. On was slower by
+  a quarter in the one run with the Mac at its busiest and equal or faster in the other three.
+- **vfkit 0.6.3 `--nested`**, the same image and jobs (no serial job): 175,847 exits, init at
+  4.60 s (inner 0.32), sha256 2.54 s, syscalls 0.14 s, TCG 6.40 s and 2.89 s: the same as under
+  the hypervisor, so the cost is Apple's nested virtualization with Linux's nVHE KVM, not ours.
