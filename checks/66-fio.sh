@@ -44,7 +44,9 @@ for _ in $(seq "${ROUNDS:-3}"); do
   on=guest fio=fio file=/root/fio cell guest
 done
 
-# Each column's median and range over the rounds, per cell; then the factors.
+# Each column's median and range over the rounds, per cell; then the factors. The fsync bound is
+# 45%: an ext4 fsync on virtio-blk (no FUA) is two full syncs on the Mac, fio's fsync there one,
+# so half the Mac's rate is the ceiling.
 awk '
   function stat(col,   n, i, j, v, t) {
     n = split(values[name, col], v, " ")
