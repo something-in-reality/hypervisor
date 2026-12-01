@@ -8,6 +8,12 @@
 > clone of `dev`'s disk to its login prompt.
 >
 > Interface changes since the first draft, newest first:
+> - 2026-12-02 04:15: no interface change, two facts for `home = true`. (1) The mount needs the
+>   macOS permission "access files on a network volume", asked once at the first mount under the
+>   app's identity (granted on this Mac for the installed app). (2) Until it is granted the mount
+>   is cut off after 10 s, logged once, and retried after 60 s and then every 5 minutes; the guest
+>   runs meanwhile and SIGTERM is answered. Before this (the commit belmont pins, `41832b0`) a
+>   pending prompt blocks the hypervisor's loop: move the pin to `main` at the next apply.
 > - 2026-12-02 03:35: new table `[[forward]]` (`guest = <vsock port>`, `listen = "<address>:<port>"`,
 >   live): a TCP listener on the Mac whose connections reach a guest service listening on that
 >   vsock port (a socket unit with `ListenStream=vsock::<port>`; the guest module's header has the
