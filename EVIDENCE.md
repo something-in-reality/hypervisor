@@ -397,6 +397,12 @@ KosmicKrisp, in a 2 GiB scratch guest (Linux 7.3.1, Mesa 26.2.6). Debug build. C
   | effect2d (edge) | 879 | 66 |
 
   At 1920×1080: cube 1633 and phong 1579 through Venus, cube 1209 on lavapipe.
+- **MoltenVK through the Vulkan loader does not serve Venus** (run `827d8b`): the guest's Venus
+  driver gets `VK_ERROR_INCOMPATIBLE_DRIVER` from `vkCreateInstance` and `vulkaninfo` lists only
+  llvmpipe. MoltenVK is a portability driver, which the loader hides from an instance created
+  without `VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR`; the krunkit fork links MoltenVK
+  directly instead. The fallback is that build of the fork, not a loader setting; KosmicKrisp,
+  conformant, needs neither.
 - **A frame:** amber rendered a 1920×1080 gradient offscreen through Venus; the PNG matched.
 - **The scanout:** the guest's 3024×1964 console, copied from its guest pages into host memory
   per flush, 2.3 ms mean and 5.5 ms longest per full frame (23.7 MB), and captured as a PNG.
