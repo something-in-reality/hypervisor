@@ -8,7 +8,7 @@
 
 size=${HYPERVISOR_GPU:-1920x1080}
 connector=$(guest "modetest -M virtio_gpu -c" | awk '/connected/ && $3 == "connected" { print $1; exit }')
-flips=$(guest "timeout -s INT 12 modetest -M virtio_gpu -s $connector:$size -v 2>&1 || true" &
+flips=$(guest "timeout -s INT 12 stdbuf -oL modetest -M virtio_gpu -s $connector:$size -v 2>&1 || true" &
   sleep 6
   if [ -n "${HYPERVISOR_GPU_CAPTURE:-}" ]; then touch "$HYPERVISOR_GPU_CAPTURE/capture"; fi
   wait)
