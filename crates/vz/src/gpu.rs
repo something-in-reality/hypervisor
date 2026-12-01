@@ -217,6 +217,7 @@ impl GpuDevice {
     fn resize(&self, size: (u32, u32)) {
         let ivars = self.ivars();
         let config = ivars.gpu.borrow_mut().resize(size);
+        eprintln!("gpu: display {}x{}", size.0, size.1);
         let Some(device) = &*ivars.device.borrow() else {
             return;
         };
