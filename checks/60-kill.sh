@@ -7,8 +7,7 @@
 . "$(dirname "$0")/lib.sh"
 
 # Two writers append numbered records, one fsyncing each record before printing its number, one
-# not; each number printed has reached the Mac. After 10 s the hypervisor is killed and started
-# again.
+# not; the Mac keeps every number printed. After 30 s the hypervisor is killed and started again.
 guest 'rm -f /root/synced /root/unsynced; touch /root/synced /root/unsynced; sync'
 # shellcheck disable=SC2016 # the guest's shell expands
 $GUEST 'i=0; while :; do echo $i >>/root/synced; sync /root/synced; echo $i; i=$((i+1)); done' \
@@ -18,24 +17,25 @@ synced=$!
 $GUEST 'i=0; while :; do echo $i >>/root/unsynced; echo $i; i=$((i+1)); done' \
   </dev/null >"$RUN/unsynced.acked" 2>/dev/null &
 unsynced=$!
-sleep 10
+sleep 30
 kill -9 "$(cat "$RUN/pid")"
 wait_for 10 test -s "$RUN/status"
 kill "$synced" "$unsynced" 2>/dev/null || true
 wait "$synced" "$unsynced" 2>/dev/null || true
 start
 
-# The last number the Mac received from each writer, and what the guest's file holds: its record
-# count, the records out of sequence, and its last record.
+# The last number the Mac received from each writer, and what the guest's file holds: the records
+# out of sequence, the last record, and the lines that are not records (a crash can leave a file's
+# tail as NUL bytes).
 acked() { awk 'END { print $1 + 0 }' "$RUN/$1.acked"; }
-held() { guest "awk 'NR - 1 != \$1 { bad++ } END { print NR, bad + 0, \$1 + 0 }' /root/$1"; }
-read -r s_count s_bad s_last <<<"$(held synced)"
-read -r u_count _ u_last <<<"$(held unsynced)"
+held() { guest "awk '/^[0-9]+\$/ { bad += \$1 != n; n = \$1 + 1; last = \$1; next } { other++ } END { print bad + 0, last + 0, other + 0 }' /root/$1"; }
+read -r s_bad s_last s_other <<<"$(held synced)"
+read -r _ u_last u_other <<<"$(held unsynced)"
 s_acked=$(acked synced)
 u_acked=$(acked unsynced)
 
 lines=$(guest "journalctl -b -o cat | grep -iE 'fsck|EXT4-fs|FAT-fs|recover' || true")
 printf '%s\n' "$lines"
 repairs=$(printf '%s\n' "$lines" | grep -ciE 'modified|fix|repair|corrupt|error|dirty' || true)
-measured "fsynced: acked $s_acked, held $s_count ($s_bad out of sequence); not fsynced: acked $u_acked, held $u_count, lost $((u_acked - u_last)); $repairs file-system lines naming a repair"
-[ "$s_bad" -eq 0 ] && [ "$s_last" -ge "$s_acked" ] && [ "$repairs" -eq 0 ]
+measured "fsynced: acked $s_acked, last held $s_last, $s_bad out of sequence, $s_other other lines; not fsynced: acked $u_acked, last held $u_last ($((u_acked - u_last)) lost), $u_other other lines; $repairs file-system lines naming a repair"
+[ "$s_bad" -eq 0 ] && [ "$s_other" -eq 0 ] && [ "$s_last" -ge "$s_acked" ] && [ "$repairs" -eq 0 ]

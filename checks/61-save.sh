@@ -18,7 +18,7 @@ synced=$!
 $GUEST 'i=0; while :; do echo $i >>/root/unsynced; echo $i; i=$((i+1)); done' \
   </dev/null >"$RUN/unsynced.acked" 2>/dev/null &
 unsynced=$!
-sleep 10
+sleep 30
 stop
 saved=no
 if [ -e "$DIR/machine.vzsave" ]; then saved=yes; fi
@@ -30,14 +30,14 @@ booted=no
 if [ "$(boot_id)" != "$id" ]; then booted=yes; fi
 
 acked() { awk 'END { print $1 + 0 }' "$RUN/$1.acked"; }
-held() { guest "awk 'NR - 1 != \$1 { bad++ } END { print NR, bad + 0, \$1 + 0 }' /root/$1"; }
-read -r s_count s_bad s_last <<<"$(held synced)"
-read -r u_count _ u_last <<<"$(held unsynced)"
+held() { guest "awk '/^[0-9]+\$/ { bad += \$1 != n; n = \$1 + 1; last = \$1; next } { other++ } END { print bad + 0, last + 0, other + 0 }' /root/$1"; }
+read -r s_bad s_last s_other <<<"$(held synced)"
+read -r _ u_last u_other <<<"$(held unsynced)"
 s_acked=$(acked synced)
 u_acked=$(acked unsynced)
 
 lines=$(guest "journalctl -b -o cat | grep -iE 'fsck|EXT4-fs|FAT-fs|recover' || true")
 printf '%s\n' "$lines"
 repairs=$(printf '%s\n' "$lines" | grep -ciE 'modified|fix|repair|corrupt|error|dirty' || true)
-measured "saved $saved, booted $booted; fsynced: acked $s_acked, held $s_count ($s_bad out of sequence); not fsynced: acked $u_acked, held $u_count, lost $((u_acked - u_last)); $repairs file-system lines naming a repair"
-[ "$saved" = yes ] && [ "$booted" = yes ] && [ "$s_bad" -eq 0 ] && [ "$s_last" -ge "$s_acked" ] && [ "$repairs" -eq 0 ]
+measured "saved $saved, booted $booted; fsynced: acked $s_acked, last held $s_last, $s_bad out of sequence, $s_other other lines; not fsynced: acked $u_acked, last held $u_last ($((u_acked - u_last)) lost), $u_other other lines; $repairs file-system lines naming a repair"
+[ "$saved" = yes ] && [ "$booted" = yes ] && [ "$s_bad" -eq 0 ] && [ "$s_other" -eq 0 ] && [ "$s_last" -ge "$s_acked" ] && [ "$repairs" -eq 0 ]

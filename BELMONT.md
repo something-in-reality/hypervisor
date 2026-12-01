@@ -1,14 +1,17 @@
 # What belmont keeps and deletes
 
-> **Pin: `ce03afe` on `main`** (2026-12-01 23:15 AEDT), or any later commit of `main` unless a
+> **Pin: `PINCOMMIT` on `main`** (2026-12-01 23:55 AEDT), or any later commit of `main` unless a
 > dated line here says the interface changed. The repository has no remote: pin it as
 > `git+file:///home/dyl/code/hypervisor?rev=<commit>` (on the Mac the same tree is
-> `/Users/dyl/code/hypervisor`). At that commit `nix build .#hypervisor .#hypervisor-install` was
-> built on the Mac, the installed app booted a clone of `dev`'s disk to its login prompt, and the
-> harness's checks for reach, home, shares, saved state and live changes pass (the log has the
-> output).
+> `/Users/dyl/code/hypervisor`). The harness's checks for reach, home, shares, saved state, live
+> changes and `/dev/kvm` pass on the Mac (the log has the output), and the installed app booted a
+> clone of `dev`'s disk to its login prompt.
 >
 > Interface changes since the first draft, newest first:
+> - 2026-12-01 23:55: new key `nested_virtualization = true` (default false) gives the guest
+>   `/dev/kvm`. **A guest with it is never saved**: on stop it is shut down (up to 90 s) and the
+>   next start is a cold boot, because Virtualization.framework restores such a machine into a
+>   guest that does not run. `dev` needs it for KVM, so `dev` keeps today's stop behaviour.
 > - 2026-12-01 23:10: install is one command, `hypervisor-install` (no `identity` subcommand, no
 >   `--key`/`--cert`); it creates the identity when missing.
 > - 2026-12-01 22:30: `home` is a boolean on the Mac; the guest module's option is
@@ -58,6 +61,7 @@ The binary every command below names is
    memory = "12GiB"                              # the machine's memory; default the Mac's less 2 GiB
    home = true                                   # mount the guest's home at ~/<name>; default false
    sound = { output = true, input = true }       # default both false; input asks for the microphone
+   nested_virtualization = true                  # /dev/kvm in the guest; default false; no saved state with it
 
    [[share]]                                     # one per shared folder; `read_only = true` optional
    path = "/Users/dyl/code"
@@ -85,6 +89,9 @@ The binary every command below names is
    gives the guest sshd on vsock port 22 (the system's sshd configuration and host keys, so the
    guest's users need the Mac's ssh key in `authorizedKeys`), the agent on vsock 1024 and the SMB
    export on vsock 445, as the share named for `networking.hostName`, which must equal `name`.
+   The sshd is the unit `hypervisor-ssh@` behind `hypervisor-ssh.socket` (`Accept=yes`, the
+   connection on standard input); overriding its `ExecStart` with another `sshd -i` is a supported
+   use, and the module can take the command as an option instead if that reads better: ask.
 4. **ssh on the Mac**, in place of the relay:
 
    ```

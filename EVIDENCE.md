@@ -303,6 +303,10 @@ certificate.
   each connection.
 - **ssh connection time:** 0.06 to 0.10 s through `hypervisor connect`; 0.14 s from the guest to
   itself over loopback. The time is OpenSSH's own handshake and session setup.
+- **Nested virtualization and saved state do not combine.** With `nestedVirtualizationEnabled` the
+  guest has `/dev/kvm` (`kvm [1]: Hyp nVHE mode initialized successfully`). Saving and restoring
+  such a machine both report success, but the restored guest answers neither ssh nor the agent
+  within 120 s (four of four attempts). An ssh round trip also took 0.16 s instead of 0.04 s.
 - **Saved state:** a 2 GiB guest saves in 2 to 11 s (247 MB file) and a new process restores it;
   the agent answers 2.9 s after the start from saved state and 8.3 s after a cold boot.
 - **Linux `splice` between a socket and a pipe can stall** (`std::io::copy` on Linux): the console

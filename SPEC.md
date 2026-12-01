@@ -125,13 +125,14 @@ memory = "16GiB"             # default the Mac's memory less the reserve. Loweri
                              # above the size the machine started with is at restart.
 sound = { output = true, input = true }   # default both false. At restart.
 home = true                  # mount the guest's home at ~/<name>; the guest names the user. Live.
+nested_virtualization = true # /dev/kvm in the guest; default false. At restart. No saved state with it.
 
 [[share]]                    # a Mac directory, one virtiofs device under belmont's tag. At restart.
 path = "/Users/dyl/Downloads"
 read_only = false
 ```
 
-Unknown keys are refused. `displays`, `rosetta`, `nested_virtualization`, `camera`, `[[forward]]` and
+Unknown keys are refused. `displays`, `rosetta`, `camera`, `[[forward]]` and
 `[[usb]]` arrive with their checkpoints ("Deferred").
 
 The directory holds:
@@ -279,7 +280,7 @@ VZ exposes only `CPUCount`, so macOS places the virtual CPUs on performance and 
 | R13.2 | Single-thread work within 15% of the Mac | A: `openssl speed -evp sha256` at 8192-byte blocks: the guest takes at most 1.15 times the Mac's time (a pipe from `/dev/zero` measures `head` and the pipe: 1.3 times there, with the hashing itself equal) |
 | R13.3 | Work on all of the guest's cores within 15% of the Mac at the same thread count; a shortfall is reported, since no API can change it | A: `openssl speed -multi <nproc> sha256` at least 85% of the Mac's with the same `<nproc>` |
 | R13.4 | x86-64 binaries run through Rosetta | A: `nix run nixpkgs#legacyPackages.x86_64-linux.hello` prints `Hello, world!` |
-| R13.5 | KVM works in the guest (`isNestedVirtualizationSupported` is true here) | A: a minimal `nixosTest` passes with KVM |
+| R13.5 | KVM works in the guest with `nested_virtualization = true` (`isNestedVirtualizationSupported` is true here). Such a guest is shut down on stop, never saved: measured, its saved state restores into a guest that does not run (E§H) | A: `/dev/kvm` exists; after stop there is no saved state and the next start boots. A minimal `nixosTest` with KVM is belmont's gate |
 | R13.6 | The Mac's camera is a video device in the guest: AVFoundation, frames over vsock, `v4l2loopback` | A: `ffmpeg -f v4l2 -i /dev/video0 -frames:v 1 x.jpg` gives 1280×720. O: the camera light is on only while it is read |
 
 ### Not done, with the reason

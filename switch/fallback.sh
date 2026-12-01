@@ -17,11 +17,17 @@
 #            store path /nix/var/nix/profiles/system resolved to when this script started.
 # Commands see PREVIOUS in their environment.
 #
+# When the guest answers again (by itself or after the restore), the command in AFTER_UP, if set,
+# is run with `sh -c`, every 10 s until it succeeds, at most AFTER_UP_TRIES times (default 12);
+# each exit status is logged. /run/current-system/sw/bin is on PATH, so it can run `belmont`.
+#
 # It detaches from the terminal and session (setsid) and logs to
 # ~/Library/Logs/hypervisor-fallback-<name>.log, unless FOREGROUND=1. LOG, PROFILE, WAIT_STOP,
 # LIMIT (seconds, default <minutes> * 60), POLL, WATCHDOG, SETTLE and BACK override the paths and
 # times. bash 3.2, macOS tools only.
 set -eu
+PATH=/run/current-system/sw/bin:$PATH
+export PATH
 
 if [ $# -ne 2 ] && [ $# -ne 5 ]; then
   echo "usage: fallback.sh <guest name> <minutes> [<answers command> <stop command> <restore command>]" >&2
@@ -123,6 +129,21 @@ poll() {
   return 1
 }
 
+# Runs the AFTER_UP command until it succeeds, at most AFTER_UP_TRIES times.
+after_up() {
+  local try status
+  [ -n "${AFTER_UP:-}" ] || return 0
+  try=1
+  while [ "$try" -le "${AFTER_UP_TRIES:-12}" ]; do
+    status=0
+    (cd /tmp && sh -c "$AFTER_UP") </dev/null || status=$?
+    log "after-up command exited $status (try $try)"
+    [ "$status" -ne 0 ] || return 0
+    try=$((try + 1))
+    sleep 10
+  done
+}
+
 log "watching \`$name\` (pid $$): answers \`$answers\`, stop \`$stop\`, restore \`$restore\`, previous generation $PREVIOUS, limit $LIMIT s"
 
 start=$(date +%s)
@@ -137,6 +158,7 @@ log "guest stopped answering after $(($(date +%s) - start)) s"
 
 if seconds=$(poll "$LIMIT"); then
   log "guest answers after $seconds s"
+  after_up
   exit 0
 fi
 
@@ -151,6 +173,7 @@ sh -c "$restore" </dev/null || status=$?
 log "restore command exited $status"
 if seconds=$(poll "$BACK"); then
   log "guest came back after $seconds s"
+  after_up
 else
   log "guest did not come back within $BACK s"
 fi
