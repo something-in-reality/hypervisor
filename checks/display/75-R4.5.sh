@@ -10,7 +10,7 @@ stop
 configure displays 2
 start
 wait_for 60 guest "ls /run/user/1000/niri.*.sock" >/dev/null 2>&1 || true
-sleep 8
+sleep 20
 outputs=$(guest "NIRI_SOCKET=\$(ls /run/user/1000/niri.*.sock | head -1) runuser -u scratch -- niri msg outputs 2>&1" || true)
 echo "$outputs"
 grep -E "^(gpu|display) " "$RUN/hypervisor.log" | tail -8 || true
