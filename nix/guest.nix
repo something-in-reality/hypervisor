@@ -109,6 +109,25 @@ in
           [ -e $binfmt/rosetta ] || printf '%s\n' '${rosettaBinfmt}' > $binfmt/register
         '';
       };
+
+      # The window's keyboard and trackpad on vsock port 1025: one `hypervisor-agent input` per
+      # connection, whose uinput keyboard and touchpad last as long as the connection.
+      boot.kernelModules = [ "uinput" ];
+      systemd.sockets.hypervisor-input = {
+        description = "Hypervisor input on vsock";
+        wantedBy = [ "sockets.target" ];
+        listenStreams = [ "vsock::1025" ];
+        socketConfig.Accept = true;
+      };
+      systemd.services."hypervisor-input@" = {
+        description = "Hypervisor input";
+        serviceConfig = {
+          ExecStart = "${lib.getExe agent} input";
+          StandardInput = "socket";
+          StandardOutput = "journal";
+          StandardError = "journal";
+        };
+      };
     }
 
     (lib.mkIf (user != null) {

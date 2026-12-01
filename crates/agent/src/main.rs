@@ -2,7 +2,7 @@
 //!
 //! systemd starts one agent per vsock connection with the connection as standard input and
 //! output. Each line read is a `ToGuest`, answered by one `ToHost` line; the agent exits at the
-//! end of its input.
+//! end of its input. `hypervisor-agent input` instead replays input events (`input`).
 
 use std::io::{self, BufRead, Write};
 
@@ -10,7 +10,12 @@ use hypervisor_core::memory::GuestMemory;
 use hypervisor_core::protocol::{ToGuest, ToHost};
 use rustix::time::{ClockId, Timespec, clock_settime};
 
+mod input;
+
 fn main() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("input") {
+        return input::run();
+    }
     let mut stdout = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let reply = match serde_json::from_str(&line?) {

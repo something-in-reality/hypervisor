@@ -30,3 +30,77 @@ pub enum ToHost {
         message: String,
     },
 }
+
+/// The input port in the guest: the hypervisor writes `InputEvent`s, which the agent replays on
+/// its uinput keyboard and touchpad.
+pub const INPUT_PORT: u32 = 1025;
+
+/// The touchpad's size in units, 100 per mm: a MacBook Pro 14-inch's trackpad.
+pub const TOUCHPAD: (u32, u32) = (15_000, 9_800);
+
+/// The guest's input devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Device {
+    Keyboard,
+    Touchpad,
+}
+
+/// An evdev event (`linux/input-event-codes.h`) for one of the guest's input devices; 12 bytes
+/// on the wire, little-endian: device, type, code, zero, value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputEvent {
+    pub device: Device,
+    pub kind: u16,
+    pub code: u16,
+    pub value: i32,
+}
+
+impl InputEvent {
+    pub const SIZE: usize = 12;
+
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        let device: u16 = match self.device {
+            Device::Keyboard => 0,
+            Device::Touchpad => 1,
+        };
+        bytes[0..2].copy_from_slice(&device.to_le_bytes());
+        bytes[2..4].copy_from_slice(&self.kind.to_le_bytes());
+        bytes[4..6].copy_from_slice(&self.code.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.value.to_le_bytes());
+        bytes
+    }
+
+    /// The event in `bytes`; `None` for an unknown device.
+    pub fn decode(bytes: &[u8; Self::SIZE]) -> Option<InputEvent> {
+        let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        let device = match u16_at(0) {
+            0 => Device::Keyboard,
+            1 => Device::Touchpad,
+            _ => return None,
+        };
+        Some(InputEvent {
+            device,
+            kind: u16_at(2),
+            code: u16_at(4),
+            value: i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_events_round_trip() {
+        let event = InputEvent {
+            device: Device::Touchpad,
+            kind: 3,
+            code: 0x35,
+            value: -1,
+        };
+        assert_eq!(InputEvent::decode(&event.encode()), Some(event));
+        assert_eq!(InputEvent::decode(&[9; 12]), None);
+    }
+}

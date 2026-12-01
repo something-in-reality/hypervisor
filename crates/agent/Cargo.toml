@@ -11,3 +11,4 @@ workspace = true
 hypervisor-core.workspace = true
 serde_json.workspace = true
 rustix = { version = "1", features = ["time"] }
+evdev = "0.13"
