@@ -1,18 +1,21 @@
 //! `hypervisor-agent`: the guest side of `hypervisor_core::protocol`; with `input`, the window's
-//! keyboard and trackpad, and with `session`, the guest side of `hypervisor_core::clipboard`.
+//! keyboard and trackpad; with `session`, the guest side of `hypervisor_core::clipboard`; with
+//! `notifications`, the guest's notification server.
 //!
 //! systemd starts one agent per vsock connection with the connection as standard input and
 //! output. Each line read is a `ToGuest`, answered by one `ToHost` line; the agent exits at the
 //! end of its input.
 
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 
 use clap::Parser;
 use hypervisor_core::memory::GuestMemory;
-use hypervisor_core::protocol::{BatteryStatus, Power, ToGuest, ToHost};
+use hypervisor_core::protocol::{BatteryStatus, NOTIFICATIONS, Power, ToGuest, ToHost};
 use rustix::time::{ClockId, Timespec, clock_settime};
 
 mod input;
+mod notifications;
 mod session;
 
 #[derive(Parser)]
@@ -28,12 +31,16 @@ enum Command {
     Input,
     /// Carry the clipboard of the user's Wayland session (vsock port 1026).
     Session,
+    /// Own `org.freedesktop.Notifications` on the user's session bus and leave each notification
+    /// for the hypervisor.
+    Notifications,
 }
 
 fn main() -> io::Result<()> {
     match Cli::parse().command {
         Some(Command::Input) => input::run(),
         Some(Command::Session) => session::run(),
+        Some(Command::Notifications) => notifications::serve().map_err(io::Error::other),
         None => system(),
     }
 }
@@ -72,6 +79,9 @@ fn handle(request: ToGuest) -> Result<ToHost, String> {
                 .map_err(|error| format!("cannot set `CLOCK_REALTIME`: {error}"))?;
             Ok(ToHost::Done)
         }
+        ToGuest::Notifications => notifications::collect(Path::new(NOTIFICATIONS))
+            .map(ToHost::Notifications)
+            .map_err(|error| format!("cannot collect `{NOTIFICATIONS}`: {error}")),
         ToGuest::Power(power) => {
             for (name, value) in test_power(&power) {
                 let path = format!("/sys/module/test_power/parameters/{name}");

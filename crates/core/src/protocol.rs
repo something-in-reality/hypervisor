@@ -22,7 +22,22 @@ pub enum ToGuest {
     Power(Power),
     /// Writes the guest's dirty data to its disks (`sync(2)`), before its machine state is saved.
     Sync,
+    /// Asks for the notifications posted in the guest since the last ask.
+    Notifications,
 }
+
+/// A notification posted in the guest through `org.freedesktop.Notifications`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notification {
+    /// The posting application's name.
+    pub app: String,
+    pub summary: String,
+    pub body: String,
+}
+
+/// The directory in the guest where the notification server leaves each notification, one JSON
+/// file each, for the agent to collect.
+pub const NOTIFICATIONS: &str = "/run/hypervisor/notifications";
 
 /// The Mac's power source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +69,7 @@ pub enum BatteryStatus {
 #[serde(rename_all = "snake_case")]
 pub enum ToHost {
     Memory(GuestMemory),
+    Notifications(Vec<Notification>),
     /// The request was carried out.
     Done,
     Error {

@@ -477,7 +477,7 @@ impl Guest {
     /// One exchange with the agent, connecting first when there is no connection; it answers the
     /// guest's memory figures. A new connection, and a wall clock that ran ahead of the ticks as
     /// after the Mac slept, step the guest's clock; a new connection, and a change of the Mac's
-    /// power, set the guest's.
+    /// power, set the guest's. The guest's notifications are shown on the Mac.
     fn exchange(&mut self) -> Option<memory::GuestMemory> {
         let now = SystemTime::now();
         let slept = now
@@ -503,6 +503,15 @@ impl Guest {
                     eprintln!("power not set in the guest: {message}");
                 }
                 agent.power = Some(power);
+            }
+            if let ToHost::Notifications(notifications) = agent.ask(&ToGuest::Notifications)? {
+                for notification in &notifications {
+                    eprintln!("notification from `{}`", notification.app);
+                    // Scratch guests' notifications are logged only: the permission is the owner's.
+                    if std::env::var_os("HYPERVISOR_TEST_NO_NOTIFICATIONS").is_none() {
+                        vz::notify(notification);
+                    }
+                }
             }
             agent.ask(&ToGuest::Memory)
         })();

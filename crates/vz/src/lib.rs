@@ -52,6 +52,9 @@ use objc2_io_kit::{
 };
 use objc2_virtualization::*;
 
+mod notify;
+pub use notify::notify;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// A Virtualization.framework error, with the operation that raised it.

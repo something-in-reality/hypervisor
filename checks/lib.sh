@@ -8,6 +8,9 @@
 set -eEuo pipefail
 trap 'echo "failed: $BASH_COMMAND (line $LINENO)" >&2' ERR
 
+# Scratch guests' notifications are logged, never shown: the permission prompt is the owner's.
+export HYPERVISOR_TEST_NO_NOTIFICATIONS=1
+
 # Prints `measured: <value>`, the line hypervisor-test reports.
 measured() {
   echo "measured: $*"

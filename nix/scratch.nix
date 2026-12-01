@@ -189,6 +189,7 @@ in
     procps
     socat
     wl-clipboard
+    libnotify
     # aplay, without PipeWire's ALSA plugin.
     (alsa-utils.override { withPipewireLib = false; })
     # GNU hello built for x86_64-linux, which runs through Rosetta.

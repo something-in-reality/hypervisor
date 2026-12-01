@@ -114,6 +114,27 @@ in
         };
       };
 
+      # The notification server on each user's session bus: `hypervisor-agent notifications`
+      # owns `org.freedesktop.Notifications` (D-Bus activated) and leaves each notification in
+      # /run/hypervisor/notifications, where the agent collects it for the Mac.
+      systemd.tmpfiles.rules = [ "d /run/hypervisor/notifications 1733 root root -" ];
+      services.dbus.packages = [
+        (pkgs.writeTextDir "share/dbus-1/services/org.freedesktop.Notifications.service" ''
+          [D-BUS Service]
+          Name=org.freedesktop.Notifications
+          Exec=${lib.getExe agent} notifications
+          SystemdService=hypervisor-notifications.service
+        '')
+      ];
+      systemd.user.services.hypervisor-notifications = {
+        description = "Notifications shown on the Mac";
+        serviceConfig = {
+          Type = "dbus";
+          BusName = "org.freedesktop.Notifications";
+          ExecStart = "${lib.getExe agent} notifications";
+        };
+      };
+
       # Rosetta, when the hypervisor shares it (`rosetta = true`): the runtime mounted at
       # /run/rosetta and registered with binfmt_misc, which is mounted first when no other entry
       # has mounted it. Without the share the unit is skipped.

@@ -8,6 +8,11 @@
 > clone of `dev`'s disk to its login prompt.
 >
 > Interface changes since the first draft, newest first:
+> - 2026-12-02 04:40: the guest module adds a notification server for each user's session bus
+>   (`org.freedesktop.Notifications`, D-Bus activated as the user unit `hypervisor-notifications`);
+>   the hypervisor shows what it receives as Mac notifications. A guest that also runs mako or dunst
+>   has two owners for that name and should drop one. The first notification makes macOS ask
+>   whether Hypervisor may show notifications: the owner's click, once per identity.
 > - 2026-12-02 04:35: no interface change: the guest module loads `test_power`, and the agent sets
 >   its battery (`test_battery`) and adapter (`test_ac`) to the Mac's, so the guest's desktop shows
 >   the Mac's battery.

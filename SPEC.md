@@ -304,7 +304,7 @@ and the procedure. Baselines are today's guest under vfkit (E§D).
 | R12.1 | The clock is right after sleep, resume and restore: the hypervisor sends its wall clock and the agent steps the clock | A: after a 120 s pause, within 100 ms of the Mac within 5 s. O: right after five minutes with the lid closed |
 | R12.2 | The guest sees the Mac's battery, through the `test_power` module's parameters | A: `test_battery/capacity` matches `pmset -g batt` ±1 within 60 s; `ac_online` follows the power source |
 | R12.3 | The Mac does not idle-sleep while the guest is busy (load above 1, or a systemd inhibitor) | A: `pmset -g assertions` lists `PreventUserIdleSystemSleep` from the hypervisor during `stress-ng --cpu 4`, and not 60 s after |
-| R12.4 | Guest notifications appear as Mac notifications; the agent is `org.freedesktop.Notifications` | O: `notify-send hi` shows a Mac banner |
+| R12.4 | Guest notifications appear as Mac notifications; the agent is `org.freedesktop.Notifications` | A: `notify-send` in the guest reaches the hypervisor within 5 s (scratch guests log it and never ask macOS). O: `notify-send hi` shows a Mac banner once the owner has allowed Hypervisor's notifications at the first prompt |
 
 ### R13. CPU, Rosetta, nested virtualization, camera
 
@@ -380,9 +380,9 @@ scratch guest; the figures are in E§M.
 | Crate | Interface | Runs on |
 |---|---|---|
 | `core` | `Config::parse`; `clipboard::{connect, Peer}`, the clipboard's connection, for both sides; `Config::hardware() -> Hardware` (`Eq`, what saved state depends on); the derivations (MAC, tag, `memory::effective`); `plan(Option<&Running>, &Config, &Host, &[Peer]) -> Plan`, `Plan: Display` (R8.2); `memory::Controller::target` (not wired, see "Memory"); `protocol::{ToGuest, ToHost}` as JSON lines | Linux and Mac |
-| `vz` | `Machine::{start, save, request_stop, stop, set_memory, connect, attach, detach}` over objc2-virtualization; `host()`, `pressure()`, `power()` (IOKit's power sources); `pasteboard::Pasteboard` over objc2-app-kit | Mac |
+| `vz` | `Machine::{start, save, request_stop, stop, set_memory, connect, attach, detach}` over objc2-virtualization; `host()`, `pressure()`, `power()` (IOKit's power sources), `notify()` (`UNUserNotificationCenter`); `pasteboard::Pasteboard` over objc2-app-kit | Mac |
 | `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick), `plan`, `console`, `connect`; the control socket, the loopback forward for SMB, the home mount, the console, the clipboard | Mac (its modules but `run` and `clipboard` are tested on Linux) |
-| `agent` | The guest side of `protocol`: memory figures, the clock and the power supplies; `session`, the guest side of `clipboard` | Linux |
+| `agent` | The guest side of `protocol`: memory figures, the clock, the power supplies and notifications; `notifications`, the guest's notification server; `session`, the guest side of `clipboard` | Linux |
 | `harness` | The `hypervisor-test` binary | Mac |
 
 Custom virtio devices (`devices`) arrive with the display checkpoints. Unsafe code lives only in
@@ -422,6 +422,9 @@ so `rg 'expect\(unsafe_code'` is the review list.
     as the share named for the guest's host name, for the user in its one option, `hypervisor.home`;
   - kernel modules (the vsock transport, virtiofs, the balloon, `virtio_snd`, and `test_power`,
     whose battery and adapter the agent sets to the Mac's);
+  - the notification server: `hypervisor-agent notifications`, D-Bus activated as the user unit
+    `hypervisor-notifications`, leaving each notification in `/run/hypervisor/notifications` for
+    the agent;
   - Rosetta when the hypervisor shares it: the virtiofs tag `rosetta` mounted at `/run/rosetta`
     and registered with binfmt_misc (a unit skipped when the tag is absent);
   - with their checkpoints: share mounts, the SSD udev rule, `fstrim`.
