@@ -428,6 +428,21 @@ define_class!(
             self.resized(notification);
         }
 
+        #[unsafe(method(windowDidEnterFullScreen:))]
+        fn window_did_enter_full_screen(&self, _notification: &NSNotification) {
+            eprintln!("display {} entered full screen", self.ivars().index);
+        }
+
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn window_did_exit_full_screen(&self, _notification: &NSNotification) {
+            eprintln!("display {} left full screen", self.ivars().index);
+        }
+
+        #[unsafe(method(windowDidFailToEnterFullScreen:))]
+        fn window_did_fail_to_enter_full_screen(&self, _window: &NSWindow) {
+            eprintln!("display {} could not enter full screen", self.ivars().index);
+        }
+
         #[unsafe(method(windowDidChangeBackingProperties:))]
         fn window_did_change_backing_properties(&self, notification: &NSNotification) {
             self.resized(notification);
