@@ -2,6 +2,7 @@
 //! from it, the plan of a change, the balloon's target, and the messages the agent exchanges.
 
 pub mod config;
+pub mod input;
 pub mod memory;
 pub mod plan;
 pub mod protocol;

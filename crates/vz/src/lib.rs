@@ -14,6 +14,13 @@ pub use display::Screens;
 #[derive(Clone)]
 pub enum Screens {}
 
+#[cfg(not(feature = "gpu"))]
+impl Screens {
+    pub fn on_input(&self, _: impl Fn(&[hypervisor_core::protocol::InputEvent]) + Send + 'static) {
+        match *self {}
+    }
+}
+
 use std::ffi::CStr;
 use std::fs;
 use std::io;

@@ -1,5 +1,7 @@
 //! One Mac window per guest display. AppKit runs on the main thread; each window's view is a
-//! `CAMetalLayer` that the GPU device presents the guest's scanout into from its own queue.
+//! `CAMetalLayer` that the GPU device presents the guest's scanout into from its own queue, and
+//! takes the keyboard and the trackpad's touches for the guest's input devices.
+//! Control-Option-Command-Escape releases them to macOS until the window is clicked.
 #![expect(
     unsafe_code,
     reason = "AppKit, Core Animation and Metal calls whose preconditions are their types; Metal \
@@ -7,19 +9,24 @@
               allows, and AppKit objects only on the main thread"
 )]
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
+use hypervisor_core::input::{self, Phase, Touch, Touchpad};
+use hypervisor_core::protocol::InputEvent;
 use hypervisor_devices::gpu::Frame;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent,
-    NSEventModifierFlags, NSEventType, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSEvent,
+    NSEventModifierFlags, NSEventType, NSResponder, NSTouchPhase, NSTouchTypeMask, NSView,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString};
@@ -38,7 +45,12 @@ struct Shared {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     screens: Vec<Screen>,
+    /// Takes the windows' input events for the guest.
+    input: Mutex<Option<Input>>,
 }
+
+/// Takes input events for the guest.
+type Input = Box<dyn Fn(&[InputEvent]) + Send>;
 
 #[expect(
     unsafe_code,
@@ -107,6 +119,17 @@ impl Screens {
     /// Calls `resized` with the new size in pixels whenever display `index`'s window changes it.
     pub fn on_resize(&self, index: usize, resized: impl Fn((u32, u32)) + Send + 'static) {
         *self.0.screens[index].resized.lock().unwrap() = Some(Box::new(resized));
+    }
+
+    /// Sends the windows' keyboard and trackpad events to `input`.
+    pub fn on_input(&self, input: impl Fn(&[InputEvent]) + Send + 'static) {
+        *self.0.input.lock().unwrap() = Some(Box::new(input));
+    }
+
+    fn input(&self, events: &[InputEvent]) {
+        if let Some(input) = &*self.0.input.lock().unwrap() {
+            input(events);
+        }
     }
 
     /// Shows `frame` on display `index` at the next refresh; waits while every drawable is in
@@ -219,9 +242,6 @@ pub fn run<T: Send + 'static>(
         layer.setFramebufferOnly(false);
         layer.setOpaque(true);
         layer.setContentsScale(window.backingScaleFactor());
-        let view = window.contentView().expect("a window's content view");
-        view.setWantsLayer(true);
-        view.setLayer(Some(&layer));
         screens.push(Screen {
             layer,
             size: Mutex::new(pixels(&window)),
@@ -235,7 +255,17 @@ pub fn run<T: Send + 'static>(
         device,
         queue,
         screens,
+        input: Mutex::new(None),
     }));
+    for (window, screen) in windows.iter().zip(&shared.0.screens) {
+        let view = InputView::new(mtm, shared.clone());
+        view.setWantsLayer(true);
+        view.setLayer(Some(&screen.layer));
+        view.setAllowedTouchTypes(NSTouchTypeMask::Indirect);
+        window.setContentView(Some(&view));
+        window.makeFirstResponder(Some(&view));
+    }
+    NSCursor::hide();
     let delegates: Vec<_> = windows
         .iter()
         .enumerate()
@@ -280,6 +310,7 @@ pub fn run<T: Send + 'static>(
         window.setDelegate(None);
         window.close();
     }
+    NSCursor::unhide();
     drop(delegates);
     worker.join().expect("the guest's thread")
 }
@@ -341,6 +372,215 @@ impl WindowDelegate {
             && let Some(resized) = &*screen.resized.lock().unwrap()
         {
             resized(size);
+        }
+    }
+}
+
+pub(crate) struct ViewIvars {
+    screens: Screens,
+    touchpad: RefCell<Touchpad>,
+    /// Whether the keyboard and trackpad go to the guest.
+    captured: Cell<bool>,
+    /// The keys held down, released when Command is: macOS sends no key up for a key pressed
+    /// with Command.
+    held: RefCell<HashSet<u16>>,
+}
+
+/// The modifier keys' device-dependent flags in `NSEvent.modifierFlags`, by Mac key code.
+const MODIFIERS: [(u16, usize); 8] = [
+    (0x3b, 0x0001), // Control
+    (0x38, 0x0002), // Shift
+    (0x3c, 0x0004), // right Shift
+    (0x37, 0x0008), // Command
+    (0x36, 0x0010), // right Command
+    (0x3a, 0x0020), // Option
+    (0x3d, 0x0040), // right Option
+    (0x3e, 0x2000), // right Control
+];
+
+define_class!(
+    /// A display window's view: the layer the scanout is presented into, and the keyboard and
+    /// trackpad.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ViewIvars]
+    struct InputView;
+
+    impl InputView {
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            self.pressed(event);
+        }
+
+        #[unsafe(method(keyUp:))]
+        fn key_up(&self, event: &NSEvent) {
+            self.key(event.keyCode(), false);
+        }
+
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            let taken = self.ivars().captured.get() && event.r#type() == NSEventType::KeyDown;
+            if taken {
+                self.pressed(event);
+            }
+            taken
+        }
+
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, event: &NSEvent) {
+            let code = event.keyCode();
+            if code == 0x39 {
+                // Caps Lock reports each toggle.
+                self.key(code, true);
+                self.key(code, false);
+                return;
+            }
+            let Some((_, mask)) = MODIFIERS.iter().find(|(key, _)| *key == code) else {
+                return;
+            };
+            let down = event.modifierFlags().0 & mask != 0;
+            if !down && matches!(code, 0x36 | 0x37) {
+                let held: Vec<u16> = self.ivars().held.borrow().iter().copied().collect();
+                for key in held {
+                    self.key(key, false);
+                }
+            }
+            self.key(code, down);
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {
+            if !self.ivars().captured.replace(true) {
+                NSCursor::hide();
+                return;
+            }
+            self.send(&Touchpad::click(true));
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            self.send(&Touchpad::click(false));
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, _event: &NSEvent) {
+            self.send(&Touchpad::click(true));
+        }
+
+        #[unsafe(method(rightMouseUp:))]
+        fn right_mouse_up(&self, _event: &NSEvent) {
+            self.send(&Touchpad::click(false));
+        }
+
+        #[unsafe(method(touchesBeganWithEvent:))]
+        fn touches_began(&self, event: &NSEvent) {
+            self.touches(event);
+        }
+
+        #[unsafe(method(touchesMovedWithEvent:))]
+        fn touches_moved(&self, event: &NSEvent) {
+            self.touches(event);
+        }
+
+        #[unsafe(method(touchesEndedWithEvent:))]
+        fn touches_ended(&self, event: &NSEvent) {
+            self.touches(event);
+        }
+
+        #[unsafe(method(touchesCancelledWithEvent:))]
+        fn touches_cancelled(&self, event: &NSEvent) {
+            self.touches(event);
+        }
+    }
+);
+
+impl InputView {
+    fn new(mtm: MainThreadMarker, screens: Screens) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(ViewIvars {
+            screens,
+            touchpad: RefCell::default(),
+            captured: Cell::new(true),
+            held: RefCell::default(),
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    /// A key pressed: Control-Option-Command-Escape releases the keyboard and trackpad, any other
+    /// goes to the guest; macOS's repeats do not, the guest repeats keys itself.
+    fn pressed(&self, event: &NSEvent) {
+        let chord = NSEventModifierFlags::Control
+            | NSEventModifierFlags::Option
+            | NSEventModifierFlags::Command;
+        if event.keyCode() == 0x35 && event.modifierFlags().contains(chord) {
+            self.release();
+        } else if !event.isARepeat() {
+            self.key(event.keyCode(), true);
+        }
+    }
+
+    /// Sends `events` while the keyboard and trackpad are captured.
+    fn send(&self, events: &[InputEvent]) {
+        if self.ivars().captured.get() {
+            self.ivars().screens.input(events);
+        }
+    }
+
+    fn key(&self, mac: u16, down: bool) {
+        let Some(code) = input::key(mac) else {
+            return;
+        };
+        let mut held = self.ivars().held.borrow_mut();
+        if down {
+            held.insert(mac);
+        } else {
+            held.remove(&mac);
+        }
+        drop(held);
+        self.send(&input::press(code, down));
+    }
+
+    fn touches(&self, event: &NSEvent) {
+        let touches = event.touchesMatchingPhase_inView(NSTouchPhase::Any, Some(self));
+        let touches: Vec<Touch> = touches
+            .iter()
+            .map(|touch| {
+                let identity: usize = unsafe { msg_send![&*touch.identity(), hash] };
+                let phase = if touch.phase().intersects(NSTouchPhase::Touching) {
+                    Phase::Touching
+                } else {
+                    Phase::Ended
+                };
+                let position = touch.normalizedPosition();
+                Touch {
+                    identity: identity as u64,
+                    phase,
+                    x: position.x,
+                    y: position.y,
+                }
+            })
+            .collect();
+        let events = self.ivars().touchpad.borrow_mut().update(&touches);
+        self.send(&events);
+    }
+
+    /// Returns the keyboard and trackpad to macOS: every held key released, the window out of
+    /// full screen and the cursor shown.
+    fn release(&self) {
+        let held: Vec<u16> = self.ivars().held.borrow().iter().copied().collect();
+        for key in held {
+            self.key(key, false);
+        }
+        self.ivars().captured.set(false);
+        NSCursor::unhide();
+        if let Some(window) = self.window()
+            && window.styleMask().contains(NSWindowStyleMask::FullScreen)
+        {
+            window.toggleFullScreen(None);
         }
     }
 }

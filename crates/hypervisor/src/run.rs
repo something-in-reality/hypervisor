@@ -14,7 +14,7 @@ use hypervisor_core::config::{self, Bytes, Config, Hardware, Host};
 use hypervisor_core::memory;
 use hypervisor_core::plan::{self, Running, Saved, Stamp};
 use hypervisor_core::protocol::{self, ToGuest, ToHost};
-use vz::{Machine, Screens, Serial, Start, Stopped};
+use vz::{Connection, Machine, Screens, Serial, Start, Stopped};
 
 use crate::console::Console;
 use crate::control::{self, Request};
@@ -125,6 +125,8 @@ struct Guest {
     refused: Option<String>,
     ticked: SystemTime,
     started: Instant,
+    /// The guest's input devices, which the windows write into; connected once they answer.
+    input: Option<Arc<Mutex<Option<Connection>>>>,
     _control: control::Control,
 }
 
@@ -243,7 +245,12 @@ fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
     let hardware = hardware(&config, &host);
     let started = Instant::now();
     let machine = Arc::new(start(
-        &config, &hardware, &reads, &writes, &sender, screens,
+        &config,
+        &hardware,
+        &reads,
+        &writes,
+        &sender,
+        screens.clone(),
     )?);
     drop((reads, writes));
     machine.set_memory(plan.memory);
@@ -304,6 +311,20 @@ fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
         .map_err(file(&config.control_socket()))?
     };
 
+    let input = screens.map(|screens| {
+        let link: Arc<Mutex<Option<Connection>>> = Arc::default();
+        let writer = link.clone();
+        screens.on_input(move |events| {
+            let bytes: Vec<u8> = events.iter().flat_map(|event| event.encode()).collect();
+            let mut connection = writer.lock().unwrap();
+            if let Some(open) = &*connection
+                && write_all(open, &bytes).is_err()
+            {
+                *connection = None;
+            }
+        });
+        link
+    });
     let mut guest = Guest {
         path: path.to_owned(),
         home,
@@ -318,6 +339,7 @@ fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
         refused: None,
         ticked: SystemTime::now(),
         started,
+        input,
         _control: control,
     };
     guest.tick();
@@ -449,6 +471,14 @@ impl Guest {
             );
         }
 
+        if let Some(link) = &self.input
+            && link.lock().unwrap().is_none()
+            && let Ok(connection) = self.machine.connect(protocol::INPUT_PORT)
+        {
+            eprintln!("connected the guest's input devices");
+            *link.lock().unwrap() = Some(connection);
+        }
+
         // The home follows the configuration, once the guest answers.
         if self.mounted.is_some() && wanted.is_none() {
             self.unmount();
@@ -538,4 +568,13 @@ impl Guest {
         }
         ExitCode::SUCCESS
     }
+}
+
+/// Writes all of `bytes` to `to`.
+fn write_all(to: &impl AsFd, mut bytes: &[u8]) -> rustix::io::Result<()> {
+    while !bytes.is_empty() {
+        let written = rustix::io::write(to, bytes)?;
+        bytes = &bytes[written..];
+    }
+    Ok(())
 }
