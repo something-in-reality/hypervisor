@@ -11,6 +11,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -19,7 +20,7 @@ use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained, MainThreadBound};
 use hypervisor_core::input::{self, Phase, Touch, Touchpad};
 use hypervisor_core::protocol::InputEvent;
-use hypervisor_devices::gpu::{Display, Frame};
+use hypervisor_devices::gpu::{Display, Frame, Pixels};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -32,9 +33,9 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGDisplayScreenSize;
 use objc2_foundation::{NSNotification, NSNumber, NSObject, NSObjectProtocol, NSString};
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLOrigin, MTLPixelFormat, MTLRegion,
-    MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLOrigin, MTLPixelFormat,
+    MTLResourceOptions, MTLSize,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
@@ -43,7 +44,6 @@ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 pub struct Screens(Arc<Shared>);
 
 struct Shared {
-    device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     screens: Vec<Screen>,
     /// Takes the windows' input events for the guest.
@@ -73,38 +73,60 @@ struct Screen {
     size: Mutex<Display>,
     /// Called with the new size when the view's size in pixels changes.
     resized: Mutex<Option<Resized>>,
-    /// Frames copied from the guest, free for the next: at most `STAGING`, each in a drawable's
-    /// command buffer until the GPU has copied it.
-    staging: Mutex<Staging>,
-    freed: Condvar,
+    /// Frames handed to the presenter and not yet copied into a drawable by the GPU, at most
+    /// `FRAMES`.
+    pending: Mutex<usize>,
+    copied: Condvar,
     /// Presents the staged frames, waiting for drawables, apart from the GPU device's queue.
     presenter: DispatchRetained<DispatchQueue>,
     presented: Arc<Mutex<Presented>>,
 }
 
 impl Screen {
-    /// Frees a staging texture for the next frame.
-    fn release(&self, texture: Texture) {
-        self.staging.lock().unwrap().free.push(texture);
-        self.freed.notify_one();
+    /// Counts a frame copied into a drawable, or dropped.
+    fn done(&self) {
+        *self.pending.lock().unwrap() -= 1;
+        self.copied.notify_one();
     }
 }
 
-/// The frames a display stages, as many as `STAGING`.
-#[derive(Default)]
-struct Staging {
-    free: Vec<Texture>,
-    allocated: usize,
+/// Frames in flight per display: one presenting while the guest draws the next.
+const FRAMES: usize = 2;
+
+/// The pixels of the guest's 2D resources, in Metal buffers the GPU copies into drawables
+/// directly.
+pub struct FrameBuffer(Retained<ProtocolObject<dyn MTLBuffer>>);
+
+#[expect(unsafe_code, reason = "Metal buffers are thread-safe")]
+unsafe impl Send for FrameBuffer {}
+
+impl Pixels for FrameBuffer {
+    fn zeroed(len: usize) -> Self {
+        let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
+        let buffer = device
+            .newBufferWithLength_options(len.max(1), MTLResourceOptions::StorageModeShared)
+            .expect("a Metal buffer");
+        let mut pixels = FrameBuffer(buffer);
+        pixels.fill(0);
+        pixels
+    }
 }
 
-/// Frames staged per display: one presenting while the next is copied from the guest.
-const STAGING: usize = 2;
+impl Deref for FrameBuffer {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // Shared storage: `contents` is `length` bytes the CPU may access while the buffer lives.
+        unsafe { std::slice::from_raw_parts(self.0.contents().as_ptr().cast(), self.0.length()) }
+    }
+}
 
-/// A Metal texture, which Metal lets any thread use.
-struct Texture(Retained<ProtocolObject<dyn MTLTexture>>);
-
-#[expect(unsafe_code, reason = "Metal textures are thread-safe")]
-unsafe impl Send for Texture {}
+impl DerefMut for FrameBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        unsafe {
+            std::slice::from_raw_parts_mut(self.0.contents().as_ptr().cast(), self.0.length())
+        }
+    }
+}
 
 /// Presented frames, from the drawables' `presentedTime`, reported every 5 s.
 #[derive(Default)]
@@ -161,88 +183,55 @@ impl Screens {
         }
     }
 
-    /// Shows `frame` on display `index` at the next refresh. The frame is copied before this
-    /// returns; while `STAGING` frames wait for drawables, this waits, which paces the guest to
+    /// Shows `frame` on display `index` at the next refresh: the GPU copies it from its buffer
+    /// into a drawable. While `FRAMES` frames wait for that, this waits, which paces the guest to
     /// the display.
-    pub fn present(&self, index: usize, frame: Frame<'_>) {
+    pub fn present(&self, index: usize, frame: Frame<'_, FrameBuffer>) {
         let screen = &self.0.screens[index];
         let (width, height) = (frame.width as usize, frame.height as usize);
         if frame.pixels.len() < width * height * 4 {
             return;
         }
-        let Some(texture) = self.staged(index, width, height) else {
-            return;
-        };
-        let region = MTLRegion {
-            origin: MTLOrigin { x: 0, y: 0, z: 0 },
-            size: MTLSize {
-                width,
-                height,
-                depth: 1,
-            },
-        };
-        unsafe {
-            texture.0.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                region,
-                0,
-                NonNull::new_unchecked(frame.pixels.as_ptr().cast_mut().cast()),
-                width * 4,
-            )
-        };
+        let mut pending = screen.pending.lock().unwrap();
+        while *pending >= FRAMES {
+            pending = screen.copied.wait(pending).unwrap();
+        }
+        *pending += 1;
+        drop(pending);
+        let buffer = FrameBuffer(frame.pixels.0.clone());
         let screens = self.clone();
         screen
             .presenter
-            .exec_async(move || screens.show(index, texture));
+            .exec_async(move || screens.show(index, buffer, width, height));
     }
 
-    /// A free staging texture of `width` by `height` for display `index`, waiting for one while
-    /// all are in use.
-    fn staged(&self, index: usize, width: usize, height: usize) -> Option<Texture> {
-        let screen = &self.0.screens[index];
-        let mut staging = screen.staging.lock().unwrap();
-        loop {
-            if let Some(texture) = staging.free.pop() {
-                if texture.0.width() == width && texture.0.height() == height {
-                    return Some(texture);
-                }
-                staging.allocated -= 1;
-                continue;
-            }
-            if staging.allocated < STAGING {
-                let descriptor = unsafe {
-                    MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                        MTLPixelFormat::BGRA8Unorm,
-                        width,
-                        height,
-                        false,
-                    )
-                };
-                descriptor.setStorageMode(MTLStorageMode::Shared);
-                descriptor.setUsage(MTLTextureUsage::ShaderRead);
-                let texture = self.0.device.newTextureWithDescriptor(&descriptor)?;
-                staging.allocated += 1;
-                return Some(Texture(texture));
-            }
-            staging = screen.freed.wait(staging).unwrap();
-        }
-    }
-
-    /// Copies `texture` into display `index`'s next drawable and presents it; the texture is
-    /// free again once the GPU has copied it.
-    fn show(&self, index: usize, texture: Texture) {
+    /// Copies the frame in `buffer` into display `index`'s next drawable and presents it.
+    fn show(&self, index: usize, buffer: FrameBuffer, width: usize, height: usize) {
         let screen = &self.0.screens[index];
         screen.layer.setDrawableSize(CGSize {
-            width: texture.0.width() as f64,
-            height: texture.0.height() as f64,
+            width: width as f64,
+            height: height as f64,
         });
         let commands = self.0.queue.commandBuffer();
         let (Some(drawable), Some(commands)) = (screen.layer.nextDrawable(), commands) else {
-            return screen.release(texture);
+            return screen.done();
         };
         let Some(blit) = commands.blitCommandEncoder() else {
-            return screen.release(texture);
+            return screen.done();
         };
-        unsafe { blit.copyFromTexture_toTexture(&texture.0, &drawable.texture()) };
+        unsafe {
+            blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                &buffer.0,
+                0,
+                width * 4,
+                width * height * 4,
+                MTLSize { width, height, depth: 1 },
+                &drawable.texture(),
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+            )
+        };
         blit.endEncoding();
         let presented = Arc::clone(&screen.presented);
         let shown = RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
@@ -252,15 +241,13 @@ impl Screens {
         let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
         unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&shown)) };
         let screens = self.clone();
-        let texture = Mutex::new(Some(texture));
         let copied = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-            if let Some(texture) = texture.lock().unwrap().take() {
-                screens.0.screens[index].release(texture);
-            }
+            screens.0.screens[index].done();
         });
         unsafe { commands.addCompletedHandler(RcBlock::as_ptr(&copied)) };
         commands.presentDrawable(drawable);
         commands.commit();
+        drop(buffer);
     }
 }
 
@@ -304,15 +291,14 @@ pub fn run<T: Send + 'static>(
             layer,
             size: Mutex::new(display(&window)),
             resized: Mutex::new(None),
-            staging: Mutex::default(),
-            freed: Condvar::new(),
+            pending: Mutex::new(0),
+            copied: Condvar::new(),
             presenter: DispatchQueue::new("hypervisor.present", DispatchQueueAttr::SERIAL),
             presented: Arc::default(),
         });
         windows.push(window);
     }
     let shared = Screens(Arc::new(Shared {
-        device,
         queue,
         screens,
         input: Mutex::new(None),

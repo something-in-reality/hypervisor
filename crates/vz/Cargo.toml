@@ -128,6 +128,7 @@ objc2-metal = { version = "0.3", optional = true, default-features = false, feat
     "objc2-core-foundation",
     "MTLAllocation",
     "MTLBlitCommandEncoder",
+    "MTLBuffer",
     "MTLCommandBuffer",
     "MTLCommandEncoder",
     "MTLCommandQueue",

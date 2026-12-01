@@ -26,6 +26,7 @@ use objc2::{AllocAnyThread, DefinedClass, Message, define_class, msg_send};
 use objc2_foundation::{NSArray, NSData, NSError, NSObject, NSObjectProtocol};
 
 use crate::custom::*;
+use crate::display::FrameBuffer;
 use crate::{Error, OnQueue, Screens};
 
 /// The host-visible region's size: the guest's mapped Vulkan memory at once.
@@ -40,7 +41,7 @@ type Pending = Arc<OnQueue<RefCell<Fences<(Retained<VZVirtioQueueElement>, Vec<u
 pub(crate) struct Ivars {
     queue: DispatchRetained<DispatchQueue>,
     config: Vec<u8>,
-    gpu: RefCell<Gpu>,
+    gpu: RefCell<Gpu<FrameBuffer>>,
     pending: Pending,
     device: RefCell<Option<Retained<VZCustomVirtioDevice>>>,
     mappings: RefCell<Vec<Mapping>>,
@@ -187,7 +188,7 @@ impl GpuDevice {
         };
         let present = {
             let screens = screens.clone();
-            move |frame: Frame<'_>| {
+            move |frame: Frame<'_, FrameBuffer>| {
                 if let Some(screens) = &screens {
                     screens.present(0, frame);
                 }

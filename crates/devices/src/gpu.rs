@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::ops::DerefMut;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -91,12 +92,24 @@ pub struct Reply {
     pub wait: Wait,
 }
 
+/// Memory for a 2D resource's pixels, which the host may show without copying it.
+pub trait Pixels: DerefMut<Target = [u8]> + 'static {
+    /// `len` zeroed bytes.
+    fn zeroed(len: usize) -> Self;
+}
+
+impl Pixels for Vec<u8> {
+    fn zeroed(len: usize) -> Self {
+        vec![0; len]
+    }
+}
+
 /// A 2D resource: 4 bytes per pixel, and the guest pages backing it.
-struct Image {
+struct Image<P> {
     width: u32,
     height: u32,
     format: u32,
-    pixels: Vec<u8>,
+    pixels: P,
     backing: Vec<mem_entry>,
 }
 
@@ -109,11 +122,11 @@ pub struct Display {
 
 /// A frame of the scanout: 4 bytes per pixel, rows `width * 4` bytes apart, in the virtio-gpu
 /// `format` the guest chose.
-pub struct Frame<'a> {
+pub struct Frame<'a, P> {
     pub width: u32,
     pub height: u32,
     pub format: u32,
-    pub pixels: &'a [u8],
+    pub pixels: &'a P,
 }
 
 /// Flush counts and transfer times of the scanout, reported every 5 s.
@@ -125,10 +138,13 @@ struct Stats {
     transfer_max: Duration,
 }
 
-pub struct Gpu {
+/// Shows a flushed frame of the scanout.
+type Present<P> = Box<dyn FnMut(Frame<'_, P>)>;
+
+pub struct Gpu<P: Pixels = Vec<u8>> {
     rutabaga: Rutabaga,
     display: Display,
-    images: HashMap<u32, Image>,
+    images: HashMap<u32, Image<P>>,
     /// Blob resources: their size, and their offset in the host-visible region while mapped.
     blobs: HashMap<u32, (u64, Option<u64>)>,
     scanout: u32,
@@ -137,22 +153,22 @@ pub struct Gpu {
     /// `<capture>/scanout.png` and the file removed.
     capture: Option<PathBuf>,
     /// Shows each flushed frame of the scanout.
-    present: Box<dyn FnMut(Frame<'_>)>,
+    present: Present<P>,
 }
 
 /// The host's page size: the alignment of blob sizes and offsets in the host-visible region.
 const PAGE: u64 = 16 << 10;
 
-impl Gpu {
+impl<P: Pixels> Gpu<P> {
     /// A device with one scanout of `display` and the Venus capset. `present` shows each
     /// flushed frame of the scanout; `fence` is called, from the renderer's threads, for each
     /// signalled fence.
     pub fn new(
         display: Display,
         capture: Option<PathBuf>,
-        present: impl FnMut(Frame<'_>) + 'static,
+        present: impl FnMut(Frame<'_, P>) + 'static,
         fence: impl Fn(Fence) + Send + Sync + 'static,
-    ) -> Result<Gpu, Error> {
+    ) -> Result<Gpu<P>, Error> {
         let handler = RutabagaFenceHandler::new(move |f: RutabagaFence| {
             let ring = if f.flags & FLAG_INFO_RING_IDX != 0 {
                 Ring::Context {
@@ -332,7 +348,7 @@ impl Gpu {
                         width: c.width,
                         height: c.height,
                         format: c.format,
-                        pixels: vec![0; size],
+                        pixels: P::zeroed(size),
                         backing: Vec::new(),
                     },
                 );
@@ -630,8 +646,8 @@ fn iovecs(entries: &[mem_entry], memory: &dyn GuestMemory) -> Result<Vec<Rutabag
 }
 
 /// Copies the transfer's rectangle from the image's backing into its pixels.
-fn transfer(
-    image: &mut Image,
+fn transfer<P: Pixels>(
+    image: &mut Image<P>,
     c: &transfer_to_host_2d,
     memory: &dyn GuestMemory,
 ) -> Result<(), u32> {
@@ -689,7 +705,7 @@ fn gather(
 }
 
 /// Writes the image as an RGBA PNG.
-fn png(image: &Image, path: &Path) -> Result<(), Error> {
+fn png<P: Pixels>(image: &Image<P>, path: &Path) -> Result<(), Error> {
     let file = fs::File::create(path).map_err(|source| Error::File {
         path: path.to_owned(),
         source,
