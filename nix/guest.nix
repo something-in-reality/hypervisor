@@ -60,6 +60,11 @@ in
         "uinput"
       ];
 
+      # The disk is an SSD: not rotational, and no I/O scheduler.
+      services.udev.extraRules = ''
+        ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="vd[a-z]|nvme[0-9]*n[0-9]*", ATTR{queue/rotational}="0", ATTR{queue/scheduler}="none"
+      '';
+
       # The system's sshd, its configuration and its host keys serve the vsock sessions.
       services.openssh.enable = lib.mkDefault true;
 
