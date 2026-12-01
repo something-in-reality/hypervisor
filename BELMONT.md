@@ -1,6 +1,6 @@
 # What belmont keeps and deletes
 
-> **Pin: `286bc03` on `main`** (2026-12-01 23:55 AEDT), or any later commit of `main` unless a
+> **Pin: `41832b0` on `main`** (2026-12-02 00:20 AEDT), or any later commit of `main` unless a
 > dated line here says the interface changed. The repository has no remote: pin it as
 > `git+file:///home/dyl/code/hypervisor?rev=<commit>` (on the Mac the same tree is
 > `/Users/dyl/code/hypervisor`). The harness's checks for reach, home, shares, saved state, live
@@ -8,6 +8,11 @@
 > clone of `dev`'s disk to its login prompt.
 >
 > Interface changes since the first draft, newest first:
+> - 2026-12-02 00:20: no interface change; the hypervisor now holds an idle-sleep assertion while
+>   a guest runs, and was exercised as a launchd agent in `gui/<uid>` (start, restart under
+>   KeepAlive after `kill -9`, `bootout`). `launchctl bootout` returns before the job has exited
+>   (it is saving or shutting the guest down): wait for the label to disappear before reusing the
+>   disk.
 > - 2026-12-01 23:55: new key `nested_virtualization = true` (default false) gives the guest
 >   `/dev/kvm`. **A guest with it is never saved**: on stop it is shut down (up to 90 s) and the
 >   next start is a cold boot, because Virtualization.framework restores such a machine into a
