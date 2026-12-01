@@ -104,13 +104,56 @@ impl Pixels for Vec<u8> {
     }
 }
 
+/// The guest pages backing a 2D resource, with each one's offset in the resource.
+#[derive(Default)]
+struct Backing {
+    entries: Vec<mem_entry>,
+    starts: Vec<usize>,
+}
+
+impl Backing {
+    fn new(entries: Vec<mem_entry>) -> Self {
+        let starts = entries
+            .iter()
+            .scan(0, |start, entry| {
+                let this = *start;
+                *start += entry.length as usize;
+                Some(this)
+            })
+            .collect();
+        Backing { entries, starts }
+    }
+
+    /// Reads `into.len()` bytes at `offset` in the resource.
+    fn read(&self, offset: usize, into: &mut [u8], memory: &dyn GuestMemory) -> bool {
+        let first = self.starts.partition_point(|&start| start <= offset);
+        let Some(first) = first.checked_sub(1) else {
+            return into.is_empty();
+        };
+        let mut done = 0;
+        let mut skip = offset - self.starts[first];
+        for entry in &self.entries[first..] {
+            let take = (entry.length as usize - skip).min(into.len() - done);
+            if !memory.read(entry.addr + skip as u64, &mut into[done..done + take]) {
+                return false;
+            }
+            done += take;
+            skip = 0;
+            if done == into.len() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// A 2D resource: 4 bytes per pixel, and the guest pages backing it.
 struct Image<P> {
     width: u32,
     height: u32,
     format: u32,
     pixels: P,
-    backing: Vec<mem_entry>,
+    backing: Backing,
 }
 
 /// The scanout's size in pixels, and its panel's in millimetres.
@@ -355,7 +398,7 @@ impl<P: Pixels> Gpu<P> {
                         height: c.height,
                         format: c.format,
                         pixels: P::zeroed(size),
-                        backing: Vec::new(),
+                        backing: Backing::default(),
                     },
                 );
                 nodata()
@@ -410,7 +453,7 @@ impl<P: Pixels> Gpu<P> {
                 let (c, rest) = parse::<resource_attach_backing>(body)?;
                 let entries = entries(rest, c.nr_entries)?;
                 if let Some(image) = self.images.get_mut(&c.resource_id) {
-                    image.backing = entries;
+                    image.backing = Backing::new(entries);
                 } else {
                     let iovecs = iovecs(&entries, memory)?;
                     self.rutabaga
@@ -422,7 +465,7 @@ impl<P: Pixels> Gpu<P> {
             CMD_RESOURCE_DETACH_BACKING => {
                 let (c, _) = parse::<resource_id>(body)?;
                 if let Some(image) = self.images.get_mut(&c.resource_id) {
-                    image.backing.clear();
+                    image.backing = Backing::default();
                 } else {
                     self.rutabaga
                         .detach_backing(c.resource_id)
@@ -677,43 +720,14 @@ fn transfer<P: Pixels>(
     for line in 0..height {
         let from = c.offset as usize + line * stride;
         let to = (y + line) * stride + x * 4;
-        if !gather(
-            &image.backing,
-            from,
-            &mut image.pixels[to..to + row],
-            memory,
-        ) {
+        if !image
+            .backing
+            .read(from, &mut image.pixels[to..to + row], memory)
+        {
             return Err(RESP_ERR_INVALID_PARAMETER);
         }
     }
     Ok(())
-}
-
-/// Reads `into.len()` bytes at `offset` in the scatter list `backing`.
-fn gather(
-    backing: &[mem_entry],
-    mut offset: usize,
-    into: &mut [u8],
-    memory: &dyn GuestMemory,
-) -> bool {
-    let mut done = 0;
-    for entry in backing {
-        let length = entry.length as usize;
-        if offset >= length {
-            offset -= length;
-            continue;
-        }
-        let take = (length - offset).min(into.len() - done);
-        if !memory.read(entry.addr + offset as u64, &mut into[done..done + take]) {
-            return false;
-        }
-        done += take;
-        offset = 0;
-        if done == into.len() {
-            return true;
-        }
-    }
-    done == into.len()
 }
 
 /// Writes the image as an RGBA PNG.
@@ -746,6 +760,39 @@ fn png<P: Pixels>(image: &Image<P>, path: &Path) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Guest RAM of `size` bytes at address 0, byte `i` holding `i as u8`.
+    struct Ram(Vec<u8>);
+
+    impl GuestMemory for Ram {
+        fn host(&self, _address: u64, _len: usize) -> Option<*mut u8> {
+            None
+        }
+        fn read(&self, address: u64, into: &mut [u8]) -> bool {
+            let start = address as usize;
+            let Some(from) = self.0.get(start..start + into.len()) else {
+                return false;
+            };
+            into.copy_from_slice(from);
+            true
+        }
+    }
+
+    #[test]
+    fn backing_reads_across_pages() {
+        let ram = Ram((0..=255).cycle().take(64).collect());
+        let entry = |addr, length| mem_entry {
+            addr,
+            length,
+            padding: 0,
+        };
+        // The resource's 12 bytes: RAM 40..44, 8..12, 20..24.
+        let backing = Backing::new(vec![entry(40, 4), entry(8, 4), entry(20, 4)]);
+        let mut into = [0; 6];
+        assert!(backing.read(3, &mut into, &ram));
+        assert_eq!(into, [43, 8, 9, 10, 11, 20]);
+        assert!(!backing.read(10, &mut into, &ram));
+    }
 
     #[test]
     fn a_fence_completes_its_ring_up_to_its_id() {
