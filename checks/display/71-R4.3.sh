@@ -10,8 +10,8 @@ guest "NIRI_SOCKET=\$(ls /run/user/1000/niri.*.sock | head -1) runuser -u scratc
 sleep 12
 if [ -n "${HYPERVISOR_GPU_CAPTURE:-}" ]; then touch "$HYPERVISOR_GPU_CAPTURE/capture"; fi
 sleep 6
-presented=$(grep '^display 0: ' "$RUN/hypervisor.log" | tail -1)
-device=$(grep '^gpu: ' "$RUN/hypervisor.log" | tail -1)
+presented=$(grep "^display 0: " "$RUN/hypervisor.log" | tail -1 || true)
+device=$(grep "^gpu: " "$RUN/hypervisor.log" | tail -1 || true)
 echo "$presented"; echo "$device"
 measured "${presented:-no presented frames}; ${device:-}"
 rate=$(echo "$presented" | sed -n 's/.*(\([0-9]*\)\.[0-9]*\/s).*/\1/p')

@@ -8,6 +8,6 @@
 
 size=$(sed -n "s/^gpu: display \([0-9]*x[0-9]*\),.*/\1/p" "$RUN/hypervisor.log" | tail -1)
 niri() { guest "NIRI_SOCKET=\$(ls /run/user/1000/niri.*.sock | head -1) runuser -u scratch -- niri msg outputs" 2>/dev/null; }
-seen=$(niri | grep -o 'Current mode: [0-9]*x[0-9]*' | head -1)
+seen=$(niri | grep -o 'Current mode: [0-9]*x[0-9]*' | head -1 || true)
 measured "window ${size:-not resized}; niri ${seen:-no output}"
 [ -n "$size" ] && [ "${seen#Current mode: }" = "$size" ]

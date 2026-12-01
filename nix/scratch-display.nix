@@ -4,7 +4,17 @@
 {
   imports = [ ./scratch-gpu.nix ];
 
-  programs.niri.enable = true;
+  # niri renders with llvmpipe: the guest has Vulkan (Venus) but no GL on the GPU, as the Mac's
+  # renderer exports no dma-buf (EVIDENCE §J), and niri otherwise refuses software EGL.
+  programs.niri = {
+    enable = true;
+    package = pkgs.niri.overrideAttrs (old: {
+      postPatch = (old.postPatch or "") + ''
+        substituteInPlace src/backend/tty.rs \
+          --replace-fail '!egl_device.is_software(),' 'true,'
+      '';
+    });
+  };
   # Firefox's GL through zink on Venus: the renderer has no GL of its own (Venus only).
   programs.firefox = {
     enable = true;

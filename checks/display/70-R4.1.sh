@@ -13,6 +13,6 @@ wait_for 60 guest "test -S \$(ls /run/user/1000/niri.*.sock 2>/dev/null | head -
 modes=$(guest "cat /sys/class/drm/card*-Virtual-1/modes 2>/dev/null | head -1")
 outputs=$(guest "NIRI_SOCKET=\$(ls /run/user/1000/niri.*.sock | head -1) runuser -u scratch -- niri msg outputs 2>&1" || true)
 echo "$outputs"
-grep -E '^(gpu|display) ' "$RUN/hypervisor.log" | tail -4
+grep -E "^(gpu|display) " "$RUN/hypervisor.log" | tail -4 || true
 measured "guest mode ${modes:-none}; niri: $(echo "$outputs" | grep -m1 -E 'Current mode|Logical size' | sed 's/^ *//')"
 [ -n "$modes" ]

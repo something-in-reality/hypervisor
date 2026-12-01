@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use block2::RcBlock;
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, MainThreadBound};
 use hypervisor_core::input::{self, Phase, Touch, Touchpad};
 use hypervisor_core::protocol::InputEvent;
 use hypervisor_devices::gpu::{Display, Frame};
@@ -26,7 +26,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSEvent,
     NSEventModifierFlags, NSEventType, NSResponder, NSTouchPhase, NSTouchTypeMask, NSView,
-    NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGDisplayScreenSize;
@@ -273,13 +273,21 @@ pub fn run<T: Send + 'static>(
         .map(|(index, window)| {
             let delegate = WindowDelegate::new(mtm, shared.clone(), index);
             window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
             window.center();
             window.makeKeyAndOrderFront(None);
-            window.toggleFullScreen(None);
             delegate
         })
         .collect();
     app.activate();
+    // Full screen once the run loop runs: the transition needs it.
+    let full = MainThreadBound::new(windows.clone(), mtm);
+    DispatchQueue::main().exec_async(move || {
+        let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
+        for window in full.get(mtm) {
+            window.toggleFullScreen(None);
+        }
+    });
 
     let screens = shared.clone();
     let worker = thread::spawn(move || {

@@ -224,7 +224,10 @@ impl Gpu {
         let ok = |type_| reply(type_, &hdr).as_bytes().to_vec();
         let mut reply = match answer {
             Ok(reply) => reply,
-            Err(type_) => return now(ok(type_)),
+            Err(type_) => {
+                eprintln!("gpu: command {:#06x} failed: {type_:#06x}", hdr.type_);
+                return now(ok(type_));
+            }
         };
         if hdr.flags & FLAG_FENCE != 0
             && hdr.flags & FLAG_INFO_RING_IDX != 0
