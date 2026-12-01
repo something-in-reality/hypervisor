@@ -57,6 +57,7 @@ ssh reaches the guest's own sshd over virtio-vsock:
 Host work
   ProxyCommand ~/Applications/Hypervisor.app/Contents/MacOS/hypervisor connect ~/work.toml
   Ciphers aes128-gcm@openssh.com
+  ServerAliveInterval 15
 ```
 
 The machine has the Mac's cores less two and exactly its `memory`; a memory balloon returns what
