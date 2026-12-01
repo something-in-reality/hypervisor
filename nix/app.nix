@@ -41,30 +41,30 @@ in
 {
   inherit package;
 
-  # `install --key <pem> --cert <pem> [--destination <dir>]` copies the bundle to
-  # `<dir>/Hypervisor.app` (default ~/Applications) and signs it with that identity, without the
-  # hardened runtime, so its designated requirement names the certificate (SPEC R2.1, R2.3).
-  # `install identity <dir>` writes a new self-signed code-signing identity to `<dir>/key.pem` and
-  # `<dir>/cert.pem`.
+  # `install [--identity <dir>] [--destination <dir>]` places the bundle at
+  # `<destination>/Hypervisor.app` (default ~/Applications) signed with the identity in `<dir>`
+  # (default ~/Library/Application Support/hypervisor/identity: `key.pem` and `cert.pem`, a
+  # self-signed code-signing certificate created there when missing). Without the hardened
+  # runtime and with the one entitlement, so the designated requirement names the certificate
+  # (SPEC R2.1, R2.3) and is the same for every build signed with it. It asks nothing, and does
+  # nothing when this build is already installed.
   install = pkgs.writeShellApplication {
-    name = "install";
+    name = "hypervisor-install";
     runtimeInputs = [ pkgs.rcodesign ];
     text = ''
-      usage() {
-        echo "usage: install --key <pem> --cert <pem> [--destination <dir>]" >&2
-        echo "       install identity <dir>" >&2
-        exit 2
-      }
+      identity="$HOME/Library/Application Support/hypervisor/identity"
+      destination="$HOME/Applications"
+      while [ $# -gt 0 ]; do
+        case $1 in
+          --identity) identity=''${2:?}; shift 2 ;;
+          --destination) destination=''${2:?}; shift 2 ;;
+          *) echo "usage: hypervisor-install [--identity <dir>] [--destination <dir>]" >&2; exit 2 ;;
+        esac
+      done
 
-      if [ "''${1:-}" = identity ]; then
-        [ $# -eq 2 ] || usage
-        directory=$2
-        if [ -e "$directory/key.pem" ]; then
-          echo "install: \`$directory/key.pem\` exists" >&2
-          exit 1
-        fi
+      if [ ! -e "$identity/key.pem" ]; then
         umask 077
-        mkdir -p "$directory"
+        mkdir -p "$identity"
         work=$(mktemp -d)
         trap 'rm -rf "$work"' EXIT
         # Valid for ten years; the key is written to a file only.
@@ -72,38 +72,33 @@ in
           --person-name Hypervisor \
           --validity-days 3650 \
           --pem-filename "$work/identity" >/dev/null
-        mv "$work/identity.key" "$directory/key.pem"
-        mv "$work/identity.crt" "$directory/cert.pem"
-        chmod 0600 "$directory/key.pem"
-        chmod 0644 "$directory/cert.pem"
-        echo "$directory/cert.pem"
-        exit 0
+        mv "$work/identity.key" "$identity/key.pem"
+        mv "$work/identity.crt" "$identity/cert.pem"
+        chmod 0600 "$identity/key.pem"
+        echo "created the signing identity in $identity"
       fi
 
-      key=""
-      cert=""
-      destination="$HOME/Applications"
-      while [ $# -gt 0 ]; do
-        case $1 in
-          --key) key=''${2:?}; shift 2 ;;
-          --cert) cert=''${2:?}; shift 2 ;;
-          --destination) destination=''${2:?}; shift 2 ;;
-          *) usage ;;
-        esac
-      done
-      [ -n "$key" ] && [ -n "$cert" ] || usage
-
       app=$destination/Hypervisor.app
+      source=$app/Contents/Resources/source
+      if [ "$(cat "$source" 2>/dev/null)" = ${package} ] && /usr/bin/codesign --verify "$app" 2>/dev/null; then
+        echo "$app"
+        exit 0
+      fi
+      umask 022
       mkdir -p "$destination"
-      rm -rf "$app"
-      cp -R ${package}/Applications/Hypervisor.app "$app"
-      chmod -R u+w "$app"
+      rm -rf "$app.new"
+      cp -R ${package}/Applications/Hypervisor.app "$app.new"
+      chmod -R u+w "$app.new"
+      mkdir -p "$app.new/Contents/Resources"
+      echo ${package} >"$app.new/Contents/Resources/source"
       rcodesign sign \
-        --pem-file "$key" \
-        --pem-file "$cert" \
+        --pem-file "$identity/key.pem" \
+        --pem-file "$identity/cert.pem" \
         --entitlements-xml-file ${entitlements} \
         --timestamp-url none \
-        "$app"
+        "$app.new" >/dev/null 2>&1
+      rm -rf "$app"
+      mv "$app.new" "$app"
       echo "$app"
     '';
   };

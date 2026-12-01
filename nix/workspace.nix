@@ -45,6 +45,7 @@ in
     lib.optionalAttrs hostPlatform.isDarwin {
       default = app.package;
       hypervisor = app.package;
+      hypervisor-install = app.install;
       hypervisor-test = binary "hypervisor-test";
     }
     // lib.optionalAttrs hostPlatform.isLinux {
