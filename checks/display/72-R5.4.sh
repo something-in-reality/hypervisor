@@ -8,7 +8,7 @@
 
 # One InputEvent: device (0 keyboard, 1 touchpad), type, code, value; 12 bytes little-endian.
 ev() {
-  python3 -c 'import struct,sys; sys.stdout.buffer.write(struct.pack("<HHHHi", *map(int, sys.argv[1:])))' "$@"
+  perl -e 'print pack("vvvvl<", @ARGV)' "$@"
 }
 frame() { # x of three fingers at slots 0..2, y fixed
   for slot in 0 1 2; do
