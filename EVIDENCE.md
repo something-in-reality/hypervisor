@@ -409,8 +409,13 @@ KosmicKrisp, in a 2 GiB scratch guest (Linux 7.3.1, Mesa 26.2.6). Debug build. C
 - **Limits found.**
   - A machine with a custom device that does not support save and restore cannot be saved:
     `saveMachineStateToURL:` raises; `Machine::save` refuses it first.
-  - The macOS renderer offers no dma-buf: Venus in the guest exposes no
-    `VK_EXT_external_memory_dma_buf`, so the guest's compositor and Vulkan WSI present by CPU
-    copies, and GL clients use zink only offscreen.
+  - The macOS renderer offers no dma-buf: Venus in the guest exposes neither
+    `VK_KHR_external_memory_fd` nor `VK_EXT_external_memory_dma_buf`. So Vulkan WSI presents by
+    CPU copies into shared memory, zink (GL over Vulkan) refuses to start ("KHR_external_memory_fd
+    required"; `eglinfo` falls back to llvmpipe, run `9a9c3d`), and the GPU has no GL for niri or
+    Firefox. niri refuses software EGL ("software EGL renderers are skipped") and needs that
+    check removed to run at all, on this device or VZ's. GL on the GPU needs the renderer to
+    export host-visible memory as guest dma-bufs and import them by host pointer
+    (`VK_EXT_external_memory_host`, which KosmicKrisp has): a change to the fork.
   - VZ 27's custom device reports no writes to its configuration space, so virtio-input's
     `select`/`subsel` protocol cannot be served: input goes over vsock to uinput in the guest.
