@@ -21,5 +21,5 @@ v0=$(cpu "$vm")
 sleep 60
 h1=$(cpu "$hypervisor")
 v1=$(cpu "$vm")
-guest "top -b -n 1 -w 160 | sed -n 1,12p"
+guest "top -b -n 1 -w 160 | sed -n 1,12p" || true
 measured "load $(guest "cut -d' ' -f1-3 /proc/loadavg"); hypervisor $(calc "($h1 - $h0) / 60 * 100")% of a core, VM process $(calc "($v1 - $v0) / 60 * 100")% of a core"

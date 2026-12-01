@@ -311,3 +311,44 @@ certificate.
   the agent answers 2.9 s after the start from saved state and 8.3 s after a cold boot.
 - **Linux `splice` between a socket and a pipe can stall** (`std::io::copy` on Linux): the console
   copies with read and write.
+
+## I. Hill-climbing, 2026-12-02
+
+Each round is one change, measured with the harness's checkpoint `M` (`70-boot`, `71-ssh`,
+`72-idle`) on the Mac, the build before and the build after run alternately (ABAB), debug builds,
+the scratch image built from main at 00:59. The Mac was shared with `dev` and four other agents'
+builds and guests: load average 8 to 22. A round is kept only if it wins on every sample; a climb
+stops after two rounds that bring nothing.
+
+Baseline (main 4ca9bf4, 6 runs):
+- run to first ssh, cold: 6.6 to 8.2 s (13.6 s once at load 21). The guest's own account
+  (`systemd-analyze`): firmware 0.08 to 0.34 s, loader 0.22 to 0.92 s, kernel 0.14 to 0.30 s, initrd
+  2.8 to 6.1 s, then 2.6 s of userspace to `sysinit.target`, after which the vsock ssh socket
+  listens. The agent answers 6.2 to 8.5 s after the start.
+- run to first ssh from saved state: 0.9 to 1.9 s; twice under load the restored guest stalled
+  (24.6 s, and 66.8 s before the agent answered), and an ssh started during the stall waited for
+  its banner indefinitely (the harness's ssh now gives up after 10 s and retries).
+- stop with save: 2.1 to 11.7 s, of which the home's unmount is at most 0.1 s and pause plus save
+  the rest; the save is 148 to 160 MiB for a 2 GiB guest.
+- ssh connection and `true`: median 0.06 to 0.18 s (0.40 s at load 18).
+- idle, home unmounted, 60 s: hypervisor 0.02 to 0.03% of a core; VM process 0.9 to 1.5%. With the
+  home mounted, two samples of 60 s showed the hypervisor at 5 to 6.5% and the VM process at 29 to
+  110% while the guest's load stayed at 0.1: something on the Mac read the mounted home.
+
+Rounds (change; before; after; kept or dropped):
+1. Idle: the balloon target set only while the agent has not answered, on each connection's first
+   answer and on a change, instead of on every tick; VM process idle 0.82 and 1.48% of a core
+   before, 0.77 and 0.90% after, hypervisor 0.02 to 0.05% both; dropped (within the spread).
+   The idle climb stops here: the hypervisor's own idle share is at most 0.05% of a core, and the
+   VM process's 1% is the guest's own timers.
+
+What the hypervisor controls of a cold start. Of the scratch guest's 6.6 to 8.2 s to ssh, the
+hypervisor's part is the machine's creation and the firmware (0.08 to 0.34 s) and the disk reads of
+the loader (0.22 to 0.92 s, the kernel and initrd through the firmware's virtio-blk); the rest is
+the guest's initrd and systemd. `dev`'s own boot under the hypervisor (`systemd-analyze` read in
+`dev`): firmware 0.09 s + loader 5.16 s + kernel 0.22 s + initrd 3.83 s + userspace 7.27 s =
+16.6 s to `multi-user.target`. Of the loader's 5.16 s, 5 s is systemd-boot's menu timeout
+(`boot.loader.timeout`, NixOS's default); of userspace, 4.4 s is `dhcpcd.service` before
+`network-online.target`, which belmont's daemon waits for. Both are `dev`'s configuration. The
+rest of the 38 s from stop to answering is the stop: with nested virtualization a stop cannot save
+(§H), so it is the guest's own shutdown followed by this cold boot, where a restore takes 1 to 2 s.
