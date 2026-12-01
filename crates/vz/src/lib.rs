@@ -36,13 +36,19 @@ use std::time::Duration;
 use block2::{DynBlock, RcBlock};
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use hypervisor_core::config::{Hardware, Host, ROSETTA_TAG};
+use hypervisor_core::protocol::{Battery, BatteryStatus, Power};
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
+use objc2_core_foundation::{CFBoolean, CFNumber, CFString, CFType};
 use objc2_foundation::{
     NSActivityOptions, NSArray, NSData, NSError, NSFileHandle, NSObject, NSObjectProtocol,
     NSProcessInfo, NSString, NSURL,
+};
+use objc2_io_kit::{
+    IOPSCopyPowerSourcesInfo, IOPSCopyPowerSourcesList, IOPSGetPowerSourceDescription,
+    IOPSGetProvidingPowerSourceType,
 };
 use objc2_virtualization::*;
 
@@ -105,6 +111,52 @@ fn request_microphone() {
 /// 2 warning, 4 critical; 1 when the sysctl fails.
 pub fn pressure() -> u32 {
     sysctl::<libc::c_int>(c"kern.memorystatus_vm_pressure_level").map_or(1, |level| level as u32)
+}
+
+/// The Mac's power source and internal battery, from IOKit's power sources.
+#[expect(
+    unsafe_code,
+    reason = "IOKit power source calls given the snapshot and the sources it lists; the \
+              descriptions are dictionaries of strings to property list values"
+)]
+pub fn power() -> Power {
+    let Some(info) = IOPSCopyPowerSourcesInfo() else {
+        return Power {
+            ac: true,
+            battery: None,
+        };
+    };
+    let ac = unsafe { IOPSGetProvidingPowerSourceType(Some(&info)) }
+        .is_some_and(|source| source.to_string() == "AC Power");
+    let sources = unsafe { IOPSCopyPowerSourcesList(Some(&info)) };
+    let battery = sources
+        .iter()
+        .flat_map(|sources| unsafe { sources.cast_unchecked::<CFType>() }.iter())
+        .find_map(|source| {
+            let description = unsafe { IOPSGetPowerSourceDescription(Some(&info), Some(&source)) }?;
+            let description = unsafe { description.cast_unchecked::<CFString, CFType>() };
+            let value = |key: &'static str| description.get(&CFString::from_static_str(key));
+            let number = |key| value(key)?.downcast_ref::<CFNumber>()?.as_i64();
+            let flag = |key| {
+                value(key)
+                    .and_then(|value| value.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
+                    .unwrap_or(false)
+            };
+            let kind = value("Type")?;
+            (kind.downcast_ref::<CFString>()?.to_string() == "InternalBattery").then_some(())?;
+            let capacity = number("Current Capacity")? * 100 / number("Max Capacity")?.max(1);
+            let status = match (flag("Is Charging"), ac, flag("Is Charged")) {
+                (true, _, _) => BatteryStatus::Charging,
+                (false, false, _) => BatteryStatus::Discharging,
+                (false, true, true) => BatteryStatus::Full,
+                (false, true, false) => BatteryStatus::NotCharging,
+            };
+            Some(Battery {
+                capacity: capacity.clamp(0, 100) as u8,
+                status,
+            })
+        });
+    Power { ac, battery }
 }
 
 /// Reads a sysctl whose value is a `T`.

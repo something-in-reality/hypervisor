@@ -339,9 +339,9 @@ VZ exposes only `CPUCount`, so macOS places the virtual CPUs on performance and 
 | Crate | Interface | Runs on |
 |---|---|---|
 | `core` | `Config::parse`; `clipboard::{connect, Peer}`, the clipboard's connection, for both sides; `Config::hardware() -> Hardware` (`Eq`, what saved state depends on); the derivations (MAC, tag, `memory::effective`); `plan(Option<&Running>, &Config, &Host, &[Peer]) -> Plan`, `Plan: Display` (R8.2); `memory::Controller::target` (not wired, see "Memory"); `protocol::{ToGuest, ToHost}` as JSON lines | Linux and Mac |
-| `vz` | `Machine::{start, save, request_stop, stop, set_memory, connect, attach, detach}` over objc2-virtualization; `host()`, `pressure()`; `pasteboard::Pasteboard` over objc2-app-kit | Mac |
+| `vz` | `Machine::{start, save, request_stop, stop, set_memory, connect, attach, detach}` over objc2-virtualization; `host()`, `pressure()`, `power()` (IOKit's power sources); `pasteboard::Pasteboard` over objc2-app-kit | Mac |
 | `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick), `plan`, `console`, `connect`; the control socket, the loopback forward for SMB, the home mount, the console, the clipboard | Mac (its modules but `run` and `clipboard` are tested on Linux) |
-| `agent` | The guest side of `protocol`: memory figures and the clock; `session`, the guest side of `clipboard` | Linux |
+| `agent` | The guest side of `protocol`: memory figures, the clock and the power supplies; `session`, the guest side of `clipboard` | Linux |
 | `harness` | The `hypervisor-test` binary | Mac |
 
 Custom virtio devices (`devices`) arrive with the display checkpoints. Unsafe code lives only in
@@ -379,7 +379,8 @@ so `rg 'expect\(unsafe_code'` is the review list.
   - sshd on vsock port 22 (a socket unit of its own, `sshd -i` per connection);
   - the home export (smbd on 127.0.0.1:445 behind `systemd-socket-proxyd` on vsock port 445, E§G),
     as the share named for the guest's host name, for the user in its one option, `hypervisor.home`;
-  - kernel modules (the vsock transport, virtiofs, the balloon, `virtio_snd`);
+  - kernel modules (the vsock transport, virtiofs, the balloon, `virtio_snd`, and `test_power`,
+    whose battery and adapter the agent sets to the Mac's);
   - Rosetta when the hypervisor shares it: the virtiofs tag `rosetta` mounted at `/run/rosetta`
     and registered with binfmt_misc (a unit skipped when the tag is absent);
   - with their checkpoints: share mounts, the SSD udev rule, `fstrim`.

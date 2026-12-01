@@ -8,6 +8,9 @@
 > clone of `dev`'s disk to its login prompt.
 >
 > Interface changes since the first draft, newest first:
+> - 2026-12-02 04:35: no interface change: the guest module loads `test_power`, and the agent sets
+>   its battery (`test_battery`) and adapter (`test_ac`) to the Mac's, so the guest's desktop shows
+>   the Mac's battery.
 > - 2026-12-02 04:25: no change for belmont. The guest module adds a systemd *user* socket,
 >   `hypervisor-session.socket` (vsock port 1026, part of `graphical-session.target`), that carries
 >   the clipboard of the user's Wayland session, and the kernel parameter

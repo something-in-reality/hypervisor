@@ -26,7 +26,6 @@ gpu = [
     "objc2-app-kit/NSScreen",
     "objc2-app-kit/NSView",
     "objc2-app-kit/NSWindow",
-    "dep:objc2-core-foundation",
     "dep:objc2-core-graphics",
     "dep:objc2-metal",
     "dep:objc2-quartz-core",
@@ -67,6 +66,15 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSString",
     "NSURL",
 ] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFCGTypes",
+    "CFArray",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2-io-kit = { version = "0.3", default-features = false, features = ["std", "ps"] }
 objc2-virtualization = { version = "0.3", default-features = false, features = [
     "block2",
     "dispatch2",
@@ -126,10 +134,6 @@ objc2-virtualization = { version = "0.3", default-features = false, features = [
     "VZUSBMassStorageDeviceConfiguration",
     "VZStorageDevice",
     "VZXHCIControllerConfiguration",
-] }
-objc2-core-foundation = { version = "0.3", optional = true, default-features = false, features = [
-    "std",
-    "CFCGTypes",
 ] }
 objc2-core-graphics = { version = "0.3", optional = true, default-features = false, features = [
     "std",

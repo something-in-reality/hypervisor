@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hypervisor_core::config::{self, Bytes, Config, Hardware, Host};
 use hypervisor_core::memory;
 use hypervisor_core::plan::{self, Running, Saved, Stamp};
-use hypervisor_core::protocol::{self, ToGuest, ToHost};
+use hypervisor_core::protocol::{self, Power, ToGuest, ToHost};
 use vz::{Connection, Machine, Screens, Serial, Start, Stopped};
 
 use crate::clipboard::Clipboard;
@@ -81,6 +81,8 @@ struct Agent {
     writer: File,
     /// Whether the guest's clock was stepped over this connection.
     stepped: bool,
+    /// The power last sent over this connection.
+    power: Option<Power>,
     _connection: vz::Connection,
 }
 
@@ -98,6 +100,7 @@ impl Agent {
             reader: BufReader::new(writer.try_clone()?),
             writer,
             stepped: false,
+            power: None,
             _connection: connection,
         })
     }
@@ -459,10 +462,11 @@ impl Guest {
         }
     }
 
-    /// One exchange with the agent, connecting first when there is no connection. A new
-    /// connection, and a wall clock that ran ahead of the ticks as after the Mac slept, step the
-    /// guest's clock.
-    fn memory(&mut self) -> Option<memory::GuestMemory> {
+    /// One exchange with the agent, connecting first when there is no connection; it answers the
+    /// guest's memory figures. A new connection, and a wall clock that ran ahead of the ticks as
+    /// after the Mac slept, step the guest's clock; a new connection, and a change of the Mac's
+    /// power, set the guest's.
+    fn exchange(&mut self) -> Option<memory::GuestMemory> {
         let now = SystemTime::now();
         let slept = now
             .duration_since(self.ticked)
@@ -480,6 +484,13 @@ impl Guest {
                     .as_nanos() as u64;
                 agent.ask(&ToGuest::Clock { realtime_ns })?;
                 agent.stepped = true;
+            }
+            let power = vz::power();
+            if agent.power != Some(power) {
+                if let ToHost::Error { message } = agent.ask(&ToGuest::Power(power))? {
+                    eprintln!("power not set in the guest: {message}");
+                }
+                agent.power = Some(power);
             }
             agent.ask(&ToGuest::Memory)
         })();
@@ -520,7 +531,7 @@ impl Guest {
         self.attach(&usb);
 
         let connected = self.agent.is_some();
-        let guest = self.memory();
+        let guest = self.exchange();
         if guest.is_some() && !connected {
             eprintln!(
                 "the agent answered {:.1} s after the start",

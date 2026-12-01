@@ -9,7 +9,7 @@ use std::io::{self, BufRead, Write};
 
 use clap::Parser;
 use hypervisor_core::memory::GuestMemory;
-use hypervisor_core::protocol::{ToGuest, ToHost};
+use hypervisor_core::protocol::{BatteryStatus, Power, ToGuest, ToHost};
 use rustix::time::{ClockId, Timespec, clock_settime};
 
 mod input;
@@ -72,7 +72,38 @@ fn handle(request: ToGuest) -> Result<ToHost, String> {
                 .map_err(|error| format!("cannot set `CLOCK_REALTIME`: {error}"))?;
             Ok(ToHost::Done)
         }
+        ToGuest::Power(power) => {
+            for (name, value) in test_power(&power) {
+                let path = format!("/sys/module/test_power/parameters/{name}");
+                std::fs::write(&path, value)
+                    .map_err(|error| format!("cannot write `{path}`: {error}"))?;
+            }
+            Ok(ToHost::Done)
+        }
     }
+}
+
+/// The `test_power` module's parameters for `power`.
+fn test_power(power: &Power) -> Vec<(&'static str, String)> {
+    let mut parameters = vec![("ac_online", if power.ac { "on" } else { "off" }.into())];
+    match power.battery {
+        Some(battery) => parameters.extend([
+            ("battery_present", "true".into()),
+            ("battery_capacity", battery.capacity.to_string()),
+            (
+                "battery_status",
+                match battery.status {
+                    BatteryStatus::Charging => "charging",
+                    BatteryStatus::Discharging => "discharging",
+                    BatteryStatus::NotCharging => "not-charging",
+                    BatteryStatus::Full => "full",
+                }
+                .into(),
+            ),
+        ]),
+        None => parameters.push(("battery_present", "false".into())),
+    }
+    parameters
 }
 
 /// `MemTotal`, `MemFree`, `MemAvailable` and `Balloon` of `/proc/meminfo`'s text, in bytes. A
@@ -95,7 +126,40 @@ fn meminfo(text: &str) -> Result<GuestMemory, String> {
 
 #[cfg(test)]
 mod tests {
+    use hypervisor_core::protocol::Battery;
+
     use super::*;
+
+    #[test]
+    fn test_power_parameters() {
+        let power = Power {
+            ac: true,
+            battery: Some(Battery {
+                capacity: 87,
+                status: BatteryStatus::NotCharging,
+            }),
+        };
+        assert_eq!(
+            test_power(&power),
+            [
+                ("ac_online", "on".to_owned()),
+                ("battery_present", "true".to_owned()),
+                ("battery_capacity", "87".to_owned()),
+                ("battery_status", "not-charging".to_owned()),
+            ]
+        );
+        let desktop = Power {
+            ac: true,
+            battery: None,
+        };
+        assert_eq!(
+            test_power(&desktop),
+            [
+                ("ac_online", "on".to_owned()),
+                ("battery_present", "false".to_owned())
+            ]
+        );
+    }
 
     #[test]
     fn parses_meminfo() {

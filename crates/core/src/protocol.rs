@@ -18,6 +18,34 @@ pub enum ToGuest {
     Memory,
     /// Steps the guest's wall clock to the Mac's: nanoseconds since the Unix epoch.
     Clock { realtime_ns: u64 },
+    /// Sets the guest's `test_power` supplies to the Mac's power.
+    Power(Power),
+}
+
+/// The Mac's power source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Power {
+    /// Whether the Mac draws from its power adapter.
+    pub ac: bool,
+    /// The internal battery; `None`, the Mac has none.
+    pub battery: Option<Battery>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Battery {
+    /// The charge, in percent.
+    pub capacity: u8,
+    pub status: BatteryStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryStatus {
+    Charging,
+    Discharging,
+    /// On the adapter, not charging, and not full.
+    NotCharging,
+    Full,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

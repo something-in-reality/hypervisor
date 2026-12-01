@@ -53,6 +53,13 @@ in
       # start of the Mac's output device in the login session takes up to 4.3 s.
       boot.kernelParams = [ "virtio_snd.msg_timeout_ms=10000" ];
 
+      # `test_power`'s battery and AC adapter, which the agent sets to the Mac's (`test_battery`,
+      # `test_ac`); `uinput`, for the window's keyboard and trackpad (below).
+      boot.kernelModules = [
+        "test_power"
+        "uinput"
+      ];
+
       # The system's sshd, its configuration and its host keys serve the vsock sessions.
       services.openssh.enable = lib.mkDefault true;
 
@@ -126,7 +133,6 @@ in
 
       # The window's keyboard and trackpad on vsock port 1025: one `hypervisor-agent input` per
       # connection, whose uinput keyboard and touchpad last as long as the connection.
-      boot.kernelModules = [ "uinput" ];
       systemd.sockets.hypervisor-input = {
         description = "Hypervisor input on vsock";
         wantedBy = [ "sockets.target" ];
