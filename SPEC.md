@@ -114,6 +114,8 @@ only as the first guest, used for parity in C1.
 - **Display: one Mac window per guest display, normally full screen; niri is the only window
   manager.** C2 passed (E§J): the custom GPU (Venus on KosmicKrisp) presents into each window's
   `CAMetalLayer`, and the keyboard and trackpad reach the guest's uinput devices over vsock.
+  Until the renderer exports dma-bufs, niri composites with llvmpipe and only Vulkan clients
+  reach the GPU (E§J, E§K); each window covers its screen without a full-screen space.
 - **Clipboard through the agent**; VZ's SPICE port offers only on/off. **Key remapping in the
   guest**; the hypervisor forwards raw key codes.
 - **Disk.** Synchronization is always `full`. The caching mode and the device (virtio-blk or NVMe)
