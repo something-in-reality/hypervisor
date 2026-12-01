@@ -18,6 +18,8 @@ pub enum Error {
     Occupied(PathBuf),
     #[error("mount of `{point}`: {message}")]
     Mount { point: PathBuf, message: String },
+    #[error("mount of `{0}` timed out; macOS may be asking for access to network volumes")]
+    TimedOut(PathBuf),
 }
 
 /// The mount of the guest's home at a mount point on the Mac.
@@ -37,7 +39,8 @@ impl Home {
 
     /// Mounts `//guest:@127.0.0.1:<port>/<share>` at the point with `mount_smbfs -N -o
     /// nobrowse,soft` (never asking for a password), creating the point. A point that holds files
-    /// is left alone: `Error::Occupied`. A mount that takes longer than 10 s is killed and reported.
+    /// is left alone: `Error::Occupied`. A mount that takes longer than 10 s is killed:
+    /// `Error::TimedOut`.
     pub fn mount(&self, port: u16) -> Result<(), Error> {
         if occupied(&self.point) {
             return Err(Error::Occupied(self.point.clone()));
@@ -47,16 +50,19 @@ impl Home {
             message,
         };
         fs::create_dir_all(&self.point).map_err(|error| failed(error.to_string()))?;
-        let message = match run(mount_smbfs(port, &self.share, &self.point), MOUNT) {
+        let error = match run(mount_smbfs(port, &self.share, &self.point), MOUNT) {
             Ok(output) if output.status.success() => return Ok(()),
-            Ok(output) => match one_line(&String::from_utf8_lossy(&output.stderr)) {
+            Ok(output) => failed(match one_line(&String::from_utf8_lossy(&output.stderr)) {
                 line if line.is_empty() => output.status.to_string(),
                 line => line,
-            },
-            Err(error) => error.to_string(),
+            }),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                Error::TimedOut(self.point.clone())
+            }
+            Err(error) => failed(error.to_string()),
         };
         let _ = fs::remove_dir(&self.point);
-        Err(failed(message))
+        Err(error)
     }
 
     /// Unmounts the point, by force when a file is open, and removes the empty mount point. Also

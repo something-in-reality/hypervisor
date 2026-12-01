@@ -19,7 +19,7 @@ use vz::{Connection, Machine, Screens, Serial, Start, Stopped};
 use crate::console::Console;
 use crate::control::{self, Request};
 use crate::forward::{self, Forward, Listen};
-use crate::home::Home;
+use crate::home::{self, Home};
 use crate::{Error, file, read};
 
 /// How often the balloon's target is decided and the agent asked; a changed configuration file
@@ -27,6 +27,8 @@ use crate::{Error, file, read};
 const TICK: Duration = Duration::from_secs(2);
 /// How often the configuration file's stamp is compared.
 const WATCH: Duration = Duration::from_millis(250);
+/// The waits before mounting the home again after a mount timed out: the first, then every other.
+const BACKOFF: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(300)];
 /// How long a guest has to power off when asked.
 const STOP: Duration = Duration::from_secs(90);
 
@@ -128,6 +130,8 @@ struct Guest {
     mounted: Option<Home>,
     /// The last failure to mount the home, logged once.
     refused: Option<String>,
+    /// After a mount timed out, when the next may start.
+    backoff: Option<Instant>,
     ticked: SystemTime,
     started: Instant,
     /// The guest's input devices, which the windows write into; connected once they answer.
@@ -379,6 +383,7 @@ fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
         forwards: Vec::new(),
         mounted: None,
         refused: None,
+        backoff: None,
         ticked: SystemTime::now(),
         started,
         input,
@@ -435,6 +440,9 @@ impl Guest {
         } else {
             // The live properties; the rest stay as the machine runs them.
             running.config.memory = candidate.memory;
+            if running.config.home != candidate.home {
+                self.backoff = None;
+            }
             running.config.home = candidate.home;
             running.config.forwards = candidate.forwards;
         }
@@ -534,11 +542,24 @@ impl Guest {
         if self.mounted.is_some() && wanted.is_none() {
             self.unmount();
         }
-        if let (None, Some(share), true, Some(address)) =
-            (&self.mounted, wanted, guest.is_some(), self.smb.address())
-        {
+        // After a mount timed out, as when macOS waits for the owner to allow access to network
+        // volumes, the next waits 60 s, then 5 minutes each.
+        let waiting = self.backoff.is_some_and(|next| Instant::now() < next);
+        if let (None, Some(share), true, Some(address), false) = (
+            &self.mounted,
+            wanted,
+            guest.is_some(),
+            self.smb.address(),
+            waiting,
+        ) {
             let home = Home { point, share };
-            match home.mount(address.port()) {
+            let result = home.mount(address.port());
+            self.backoff = match (&result, self.backoff) {
+                (Err(home::Error::TimedOut(_)), None) => Some(Instant::now() + BACKOFF[0]),
+                (Err(home::Error::TimedOut(_)), Some(_)) => Some(Instant::now() + BACKOFF[1]),
+                _ => None,
+            };
+            match result {
                 Ok(()) => {
                     eprintln!("mounted the guest's home at `{}`", home.point.display());
                     self.mounted = Some(home);

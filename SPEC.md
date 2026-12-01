@@ -180,8 +180,8 @@ and the procedure. Baselines are today's guest under vfkit (E§D).
 
 | | Requirement | Check |
 |---|---|---|
-| R2.1 | Every release has bundle identifier `local.hypervisor` and one designated requirement naming the certificate | A: `codesign -d -r-` of builds from two commits prints identical lines with `certificate root`, not `cdhash` |
-| R2.2 | A permission granted once survives three releases: microphone, camera, folders under `~/Documents`, `~/Downloads` and `~/Desktop`, notifications, and "Paste from other apps" (to verify that macOS 27 asks) | O: grant once, install three builds, and each feature works with no new prompt |
+| R2.1 | Every release has bundle identifier `local.hypervisor` and one designated requirement naming the certificate. Scratch builds are `local.hypervisor.scratch`, so they never share the owner's permissions | A: `codesign -d -r-` of builds from two commits prints identical lines with `certificate root`, not `cdhash` |
+| R2.2 | A permission granted once survives three releases: microphone, camera, folders under `~/Documents`, `~/Downloads` and `~/Desktop`, access to network volumes (the home mount, asked at the first mount; E§H), notifications, and "Paste from other apps" (to verify that macOS 27 asks) | O: grant once, install three builds, and each feature works with no new prompt |
 | R2.3 | Only the entitlements used | A: `codesign -d --entitlements -` lists only `com.apple.security.virtualization`; the hardened runtime is off |
 
 ### R3. Memory
