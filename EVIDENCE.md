@@ -419,3 +419,22 @@ KosmicKrisp, in a 2 GiB scratch guest (Linux 7.3.1, Mesa 26.2.6). Debug build. C
     (`VK_EXT_external_memory_host`, which KosmicKrisp has): a change to the fork.
   - VZ 27's custom device reports no writes to its configuration space, so virtio-input's
     `select`/`subsel` protocol cannot be served: input goes over vsock to uinput in the guest.
+
+## K. The display and input (C5), 2026-12-02
+
+Checks in `checks/display`, the display guest `nix/scratch-display.nix` (niri), the hypervisor
+built with `--features vz/gpu`.
+
+- **Input reaches the guest over vsock.** The window's keys and trackpad touches go to vsock port
+  1025, where `hypervisor-agent input` replays them on a uinput keyboard and a uinput clickpad
+  (`hypervisor touchpad`, 150×98 mm, clickfinger). Three fingers moving across it, sent through
+  the port, reach libinput as `GESTURE_SWIPE_BEGIN` with 3 fingers, and a key as `KEY_A` (runs
+  `f7d56d`, `2a71eb`, `2f6b38`).
+- **niri on this GPU.** With no GL on the GPU (E§J) niri rejects llvmpipe ("software EGL
+  renderers are skipped") and, once allowed, looks for llvmpipe's render node on the virtio-gpu
+  render node (`NoDevice`); the display guest patches out the first and sets
+  `debug { render-drm-device "/dev/dri/card0" }`. niri names the output from the device's EDID
+  and takes its size from the window: 2560×1600, scale 1.75, on the 5K screen.
+- **The window's size reaches the guest** as a virtio-gpu display event, and niri's mode follows.
+- **This Mac has two screens:** the built-in 3024×1964 panel and an external 5K (5120×2880, the
+  main screen, 60 Hz). Display `i` goes on screen `i`.
