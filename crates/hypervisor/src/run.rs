@@ -127,6 +127,8 @@ struct Guest {
     smb: Forward,
     /// The configuration's forwards, each with its listener or why it is not listening.
     forwards: Vec<(config::Forward, Result<Forward, String>)>,
+    /// The configuration's USB disks, each attached or with why it is not.
+    usb: Vec<(config::Usb, Result<vz::UsbDisk, String>)>,
     mounted: Option<Home>,
     /// The last failure to mount the home, logged once.
     refused: Option<String>,
@@ -381,6 +383,7 @@ fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
         target: plan.memory,
         smb,
         forwards: Vec::new(),
+        usb: Vec::new(),
         mounted: None,
         refused: None,
         backoff: None,
@@ -445,6 +448,7 @@ impl Guest {
             }
             running.config.home = candidate.home;
             running.config.forwards = candidate.forwards;
+            running.config.usb = candidate.usb;
         }
     }
 
@@ -483,7 +487,7 @@ impl Guest {
 
     fn tick(&mut self) {
         self.reload();
-        let (limit, wanted, point, forwards) = {
+        let (limit, wanted, point, forwards, usb) = {
             let mut running = self.running.lock().unwrap();
             let peers = control::peers(&config::running(&self.home), &running.config.name);
             let limit = memory::effective(
@@ -502,9 +506,11 @@ impl Guest {
                 running.config.home.then(|| running.config.name.clone()),
                 running.config.home_mount(&self.home),
                 running.config.forwards.clone(),
+                running.config.usb.clone(),
             )
         };
         self.forward(&forwards);
+        self.attach(&usb);
 
         let connected = self.agent.is_some();
         let guest = self.memory();
@@ -591,6 +597,28 @@ impl Guest {
                 Ok(listener)
             },
             drop,
+        );
+    }
+
+    /// Attaches each USB disk in `wanted` and detaches the others.
+    fn attach(&mut self, wanted: &[config::Usb]) {
+        let machine = &self.machine;
+        reconcile(
+            &mut self.usb,
+            wanted,
+            |usb| {
+                let image = usb.image.display();
+                let disk = machine
+                    .attach(&usb.image, usb.read_only)
+                    .map_err(|error| format!("usb `{image}`: {error}"))?;
+                eprintln!("attached `{image}`");
+                Ok(disk)
+            },
+            |disk| {
+                if let Err(error) = machine.detach(disk) {
+                    eprintln!("{error}");
+                }
+            },
         );
     }
 

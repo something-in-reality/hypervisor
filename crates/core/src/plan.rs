@@ -254,6 +254,12 @@ pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &
             Effect::AtRestart,
         ),
         (
+            "usb",
+            list(was.usb.iter().map(|usb| path(&usb.image, usb.read_only))),
+            list(is.usb.iter().map(|usb| path(&usb.image, usb.read_only))),
+            Effect::Live,
+        ),
+        (
             "forward",
             list(was.forwards.iter().map(Forward::to_string)),
             list(is.forwards.iter().map(Forward::to_string)),
@@ -519,6 +525,17 @@ mod tests {
         );
         let plan = change("", 16, "sound = { input = true }");
         assert_eq!(plan.to_string(), "sound off -> input at restart\n");
+    }
+
+    #[test]
+    fn usb_is_live() {
+        let usb = "[[usb]]\nimage = \"/Users/dyl/extra.img\"\nread_only = true";
+        let plan = change("", 16, usb);
+        assert_eq!(
+            plan.to_string(),
+            "usb none -> /Users/dyl/extra.img:ro live\n"
+        );
+        assert!(!plan.restart());
     }
 
     #[test]

@@ -96,6 +96,13 @@ objc2-virtualization = { version = "0.3", default-features = false, features = [
     "VZVirtualMachine",
     "VZVirtualMachineConfiguration",
     "VZVirtualMachineDelegate",
+    "VZUSBController",
+    "VZUSBControllerConfiguration",
+    "VZUSBDevice",
+    "VZUSBMassStorageDevice",
+    "VZUSBMassStorageDeviceConfiguration",
+    "VZStorageDevice",
+    "VZXHCIControllerConfiguration",
 ] }
 objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = [
     "std",

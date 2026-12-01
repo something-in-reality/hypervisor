@@ -8,6 +8,8 @@
 > clone of `dev`'s disk to its login prompt.
 >
 > Interface changes since the first draft, newest first:
+> - 2026-12-02 04:20: new table `[[usb]]` (`image = "<absolute path>"`, `read_only`, live): a disk
+>   image attached to the running guest as USB mass storage, detached when it leaves the file.
 > - 2026-12-02 04:15: no interface change, two facts for `home = true`. (1) The mount needs the
 >   macOS permission "access files on a network volume", asked once at the first mount under the
 >   app's identity (granted on this Mac for the installed app). (2) Until it is granted the mount
@@ -95,6 +97,9 @@ The binary every command below names is
    [[forward]]                                   # a Mac TCP listener carried to a guest vsock port
    guest = 8080
    listen = "127.0.0.1:8080"
+
+   [[usb]]                                       # a disk image as USB mass storage; `read_only` optional
+   image = "/Users/dyl/extra.img"
    ```
 
    The machine gets the Mac's cores less two, the MAC `02` + sha256(name)[0..5], and one virtiofs

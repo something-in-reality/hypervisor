@@ -99,6 +99,15 @@ impl Share {
     }
 }
 
+/// A disk image the guest has as a USB mass storage device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Usb {
+    pub image: PathBuf,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
 /// A listener on the Mac whose connections are carried to a guest vsock port.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -165,6 +174,8 @@ struct File {
     share: Vec<Share>,
     #[serde(default)]
     forward: Vec<Forward>,
+    #[serde(default)]
+    usb: Vec<Usb>,
 }
 
 /// One guest, as its TOML file states it. Unknown keys are refused.
@@ -195,6 +206,9 @@ pub struct Config {
     /// TOML key `forward`.
     #[serde(default)]
     pub forwards: Vec<Forward>,
+    /// TOML key `usb`, attached in this order.
+    #[serde(default)]
+    pub usb: Vec<Usb>,
 }
 
 /// The Mac's limits, as Virtualization.framework and sysctl report them.
@@ -255,6 +269,7 @@ impl Config {
         });
         if let Some(path) = std::iter::once(&directory)
             .chain(file.share.iter().map(|share| &share.path))
+            .chain(file.usb.iter().map(|usb| &usb.image))
             .find(|path| !path.is_absolute())
         {
             return Err(Error::Relative(path.clone()));
@@ -271,6 +286,7 @@ impl Config {
             displays: file.displays,
             shares: file.share,
             forwards: file.forward,
+            usb: file.usb,
         })
     }
 
@@ -370,6 +386,7 @@ mod tests {
                 displays: 0,
                 shares: vec![],
                 forwards: vec![],
+                usb: vec![],
             }
         );
     }
@@ -614,5 +631,23 @@ mod tests {
             let text = format!("name = \"dev\"\n{text}");
             assert!(matches!(parse(&text), Err(Error::Toml(_))), "{text}");
         }
+    }
+
+    #[test]
+    fn usb() {
+        let config =
+            parse("name = \"dev\"\n[[usb]]\nimage = \"/Users/dyl/extra.img\"\nread_only = true")
+                .unwrap();
+        assert_eq!(
+            config.usb,
+            [Usb {
+                image: "/Users/dyl/extra.img".into(),
+                read_only: true
+            }]
+        );
+        assert!(matches!(
+            parse("name = \"dev\"\n[[usb]]\nimage = \"extra.img\""),
+            Err(Error::Relative(path)) if path == Path::new("extra.img")
+        ));
     }
 }

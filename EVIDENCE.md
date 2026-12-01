@@ -324,6 +324,10 @@ certificate.
   does not prompt, and it mounted in 1 s. Each command of the home mount now has a deadline
   (`mount_smbfs` 10 s, `mount` and `umount` 5 s) and is killed when it misses it;
   `mount_smbfs -N` never asks for a password.
+- **USB mass storage and saved state combine.** With a `VZXHCIControllerConfiguration` in the
+  configuration and a disk image attached at run time (`attachDevice:`), the machine saves and a
+  new process restores it with the disk still attached (`lsblk` shows it as `usb`); attaching shows
+  the disk in the guest in 3 to 5 s, detaching removes it in under 1 s.
 
 ## I. Hill-climbing, 2026-12-02
 

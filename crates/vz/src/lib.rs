@@ -201,8 +201,8 @@ use delegate::Delegate;
 impl Machine {
     /// Builds the machine from `hardware` and starts it: EFI boot loader, virtio-blk on the disk
     /// (synchronization `full`), NAT with the MAC, the serial console, entropy, the memory
-    /// balloon, one virtio-fs device per share and one for Rosetta, the vsock device, and the
-    /// sound streams. The
+    /// balloon, one virtio-fs device per share and one for Rosetta, the vsock device, an XHCI
+    /// controller for `attach`, and the sound streams. The
     /// machine identifier is read from `machine_identifier`, created when missing. `stopped` is
     /// called once, from another thread, if the machine stops by itself.
     #[expect(unsafe_code, reason = "VZVirtualMachine calls on its own queue")]
@@ -338,6 +338,54 @@ impl Machine {
         });
     }
 
+    /// Attaches the disk image at `image` to the USB controller as a mass storage device.
+    #[expect(
+        unsafe_code,
+        reason = "configuration objects built before use; VZUSBController calls on the machine's queue"
+    )]
+    pub fn attach(&self, image: &Path, read_only: bool) -> Result<UsbDisk, Error> {
+        let attachment = disk(image, read_only)?;
+        let device = unsafe {
+            let configuration = VZUSBMassStorageDeviceConfiguration::initWithAttachment(
+                VZUSBMassStorageDeviceConfiguration::alloc(),
+                &attachment,
+            );
+            VZUSBMassStorageDevice::initWithConfiguration(
+                VZUSBMassStorageDevice::alloc(),
+                &configuration,
+            )
+        };
+        let attached = OnQueue(device.clone());
+        self.complete("attach usb disk", move |vm, handler| {
+            let device = attached.into_inner();
+            if let Some(controller) = unsafe { vm.usbControllers() }.firstObject() {
+                unsafe {
+                    controller
+                        .attachDevice_completionHandler(ProtocolObject::from_ref(&*device), handler)
+                }
+            }
+        })?;
+        Ok(UsbDisk {
+            device: ManuallyDrop::new(OnQueue(device)),
+            queue: self.queue.clone(),
+        })
+    }
+
+    /// Detaches a disk `attach` attached.
+    #[expect(unsafe_code, reason = "VZUSBController calls on the machine's queue")]
+    pub fn detach(&self, disk: UsbDisk) -> Result<(), Error> {
+        let device = OnQueue(disk.device.0.clone());
+        self.complete("detach usb disk", move |vm, handler| {
+            let device = device.into_inner();
+            if let Some(controller) = unsafe { vm.usbControllers() }.firstObject() {
+                unsafe {
+                    controller
+                        .detachDevice_completionHandler(ProtocolObject::from_ref(&*device), handler)
+                }
+            }
+        })
+    }
+
     /// Connects to a vsock port in the guest, waiting at most 5 s for the guest to answer.
     #[expect(
         unsafe_code,
@@ -447,6 +495,21 @@ impl Drop for Connection {
     }
 }
 
+/// A disk image attached as a USB mass storage device. Dropping it leaves it attached.
+pub struct UsbDisk {
+    queue: DispatchRetained<DispatchQueue>,
+    /// Released on `queue` when dropped.
+    device: ManuallyDrop<OnQueue<Retained<VZUSBMassStorageDevice>>>,
+}
+
+impl Drop for UsbDisk {
+    #[expect(unsafe_code, reason = "`device` is not used after this")]
+    fn drop(&mut self) {
+        let device = unsafe { ManuallyDrop::take(&mut self.device) };
+        self.queue.exec_async(move || drop(device));
+    }
+}
+
 impl Drop for Machine {
     #[expect(unsafe_code, reason = "`objects` is not used after this")]
     fn drop(&mut self) {
@@ -495,20 +558,15 @@ fn configuration(
         loader.setVariableStore(Some(&store));
         configuration.setBootLoader(Some(&loader));
 
-        let disk_url = url(&hardware.disk)?;
-        let disk = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_cachingMode_synchronizationMode_error(
-            VZDiskImageStorageDeviceAttachment::alloc(),
-            &disk_url,
-            false,
-            VZDiskImageCachingMode::Automatic,
-            VZDiskImageSynchronizationMode::Full,
-        )
-        .map_err(|error| framework("disk", &error))?;
+        let attachment = disk(&hardware.disk, false)?;
         let block = VZVirtioBlockDeviceConfiguration::initWithAttachment(
             VZVirtioBlockDeviceConfiguration::alloc(),
-            &disk,
+            &attachment,
         );
         configuration.setStorageDevices(&NSArray::from_retained_slice(&[block.into_super()]));
+        configuration.setUsbControllers(&NSArray::from_retained_slice(&[
+            VZXHCIControllerConfiguration::new().into_super(),
+        ]));
 
         if let Some(address) = hardware.mac {
             let mac = VZMACAddress::initWithString(
@@ -654,6 +712,25 @@ pub fn display<T: Send + 'static>(
         operation: "display",
         message: "this build has no displays; build with the `gpu` feature".into(),
     })
+}
+
+/// A disk image's attachment: caching automatic, synchronization `full`.
+#[expect(unsafe_code, reason = "an initialiser without preconditions")]
+fn disk(
+    path: &Path,
+    read_only: bool,
+) -> Result<Retained<VZDiskImageStorageDeviceAttachment>, Error> {
+    let url = url(path)?;
+    unsafe {
+        VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_cachingMode_synchronizationMode_error(
+            VZDiskImageStorageDeviceAttachment::alloc(),
+            &url,
+            read_only,
+            VZDiskImageCachingMode::Automatic,
+            VZDiskImageSynchronizationMode::Full,
+        )
+    }
+    .map_err(|error| framework("disk", &error))
 }
 
 /// The machine identifier stored at `path`, created and stored when the file is missing.

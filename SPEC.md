@@ -143,10 +143,13 @@ read_only = false
 [[forward]]                  # a TCP listener on the Mac carried to a guest vsock port. Live.
 guest = 8080
 listen = "127.0.0.1:8080"    # "<address>:<port>"; the Mac's LAN address reaches it from the LAN
+
+[[usb]]                      # a disk image attached as USB mass storage (XHCI). Live.
+image = "/path/to/extra.img"
+read_only = false
 ```
 
-Unknown keys are refused. `camera` and `[[usb]]` arrive with their checkpoints
-("Deferred").
+Unknown keys are refused. `camera` arrives with its checkpoint ("Deferred").
 
 The directory holds:
 - `disk.raw`, `efi-variables`, `machine-identifier`;
@@ -316,7 +319,7 @@ VZ exposes only `CPUCount`, so macOS places the virtual CPUs on performance and 
 | Crate | Interface | Runs on |
 |---|---|---|
 | `core` | `Config::parse`; `Config::hardware() -> Hardware` (`Eq`, what saved state depends on); the derivations (MAC, tag, `memory::effective`); `plan(Option<&Running>, &Config, &Host, &[Peer]) -> Plan`, `Plan: Display` (R8.2); `memory::Controller::target` (not wired, see "Memory"); `protocol::{ToGuest, ToHost}` as JSON lines | Linux and Mac |
-| `vz` | `Machine::{start, save, request_stop, stop, set_memory, connect}` over objc2-virtualization; `host()`, `pressure()` | Mac |
+| `vz` | `Machine::{start, save, request_stop, stop, set_memory, connect, attach, detach}` over objc2-virtualization; `host()`, `pressure()` | Mac |
 | `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick), `plan`, `console`, `connect`; the control socket, the loopback forward for SMB, the home mount, the console | Mac (its modules but `run` are tested on Linux) |
 | `agent` | The guest side of `protocol`: memory figures and the clock | Linux |
 | `harness` | The `hypervisor-test` binary | Mac |
