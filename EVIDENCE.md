@@ -478,3 +478,42 @@ built with `--features vz/gpu`.
   3600×2338 pixels, 120 Hz) and an external 5K (5120×2880, the main screen, 60 Hz). Display `i`
   goes on screen `i`. With `displays = 2` niri has two outputs, 5120×2880 and 3600×2338, one in
   each screen's window (`75-R4.5`, run of 03:52).
+
+## L. Sound, measured 2026-12-02
+
+A scratch guest under a copy of the hypervisor signed with a scratch certificate and its own
+bundle identifier (`local.hypervisor.session-scratch`), run as a launchd agent in `gui/<uid>`,
+with tccd's and the VM process's logs (`log stream`).
+
+- **Whose permission.** tccd attributes the VM process's requests to the responsible process: the
+  hypervisor when it is the launchd job's program (as the installed agent runs it), and
+  `belmont-launcher` for anything started through `belmont exec`. A harness started by a shell
+  script under launchd is attributed to `/bin/sh`, for which tccd denies prompting ("Platform
+  binary prompting is 'Deny'").
+- **When the microphone prompt comes.** At the machine's start, with or without an input stream,
+  the VM process and coreaudiod only make preflight queries (Microphone, AudioCapture,
+  ScreenCapture; all "not determined", no prompt). The prompt is requested at the guest's first
+  capture: 190 ms after `arecord` started, coreaudiod asked for kTCCServiceMicrophone
+  (`preflight=no`) and tccd logged `AUTHREQ_PROMPTING` for the app's bundle.
+- **While the prompt waits, the guest's sound device stops answering.** The input stream's start
+  (`PCM_START`, 0x104) was not answered; the guest's virtio-snd timed out (1 s, then 5 s when
+  raised), `arecord` failed with ETIMEDOUT, and every later request (stop, release, and the output
+  stream's) timed out until the guest restarted. A second machine with the prompt still unanswered
+  made no new request and hung the same way. What capture gives once the prompt is answered was
+  not measured (no answer was given).
+- **The first output start is slow in the login session.** As a `gui/<uid>` agent, the first
+  `PCM_START` of the output stream took 3.5 to 4.3 s (one second of silence played in 4,320 ms with
+  the guest's timeout at 5 s, and failed with EIO at the default 1 s); later starts took under
+  0.8 s. Started from `belmont exec` it took under 1 s. The guest module raises the timeout to
+  10 s.
+- **The guest's devices.** Card 0: playback on device 0, capture on device 1 (`hw:0,1`;
+  `arecord` without `-D` opens device 0 and fails). Playback defaults: 48 kHz, period 6,000 frames
+  (125 ms), buffer 24,000 (500 ms); the device also accepts a 480-frame buffer with 240-frame
+  periods (10 ms, 5 ms), so the guest's own buffering need not dominate R6.3.
+- **The hypervisor's own request comes at start.** With an input stream, tccd received the
+  hypervisor's `TCCAccessRequest` for the microphone (`preflight=no`) at the machine's start,
+  before any capture.
+- **Latency cannot be measured digitally without a new permission.** Capturing the Mac's output
+  needs System Audio Recording (kTCCServiceAudioCapture, a Core Audio process tap) or Screen
+  Recording (ScreenCaptureKit); VZ's `VZHostAudioOutputStreamSink` exposes no samples. R6.3 is
+  measured speaker to microphone in the morning.

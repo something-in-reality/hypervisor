@@ -49,6 +49,9 @@ in
         "virtio_balloon"
         "virtio_snd"
       ];
+      # virtio-snd waits up to 10 s for the Mac to answer a request (1 s by default): the first
+      # start of the Mac's output device in the login session takes up to 4.3 s.
+      boot.kernelParams = [ "virtio_snd.msg_timeout_ms=10000" ];
 
       # The system's sshd, its configuration and its host keys serve the vsock sessions.
       services.openssh.enable = lib.mkDefault true;

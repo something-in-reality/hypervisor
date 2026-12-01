@@ -2,7 +2,7 @@
 
 The contract the implementation is built and checked against. Platform facts come from the macOS
 27.0 SDK and from probes on the owner's Mac. They are listed in [EVIDENCE.md](EVIDENCE.md), cited as
-E§A to E§G. "To verify" marks a claim that a named check settles.
+E§A to E§L. "To verify" marks a claim that a named check settles.
 
 **Terms.**
 - *Mac*: the host, an M3 Pro (5 performance and 6 efficiency cores, 18 GiB) on macOS 27.2.1.
@@ -112,7 +112,7 @@ only as the first guest, used for parity in C1.
   refuses to restore into different hardware (verified, E§C). So hardware changes apply at restart,
   and everything else survives hypervisor upgrades and Mac reboots.
 - **Display: one Mac window per guest display, normally full screen; niri is the only window
-  manager.** C2 passed (E§J): the custom GPU (Venus on KosmicKrisp) presents into each window's
+  manager.** C2 passed (E§L): the custom GPU (Venus on KosmicKrisp) presents into each window's
   `CAMetalLayer`, and the keyboard and trackpad reach the guest's uinput devices over vsock.
   Until the renderer exports dma-bufs, niri composites with llvmpipe and only Vulkan clients
   reach the GPU (E§J, E§K); each window covers its screen without a full-screen space.
@@ -222,9 +222,9 @@ and the procedure. Baselines are today's guest under vfkit (E§D).
 
 | | Requirement | Check |
 |---|---|---|
-| R6.1 | The microphone works in the guest | A: `arecord -d 3` while the owner speaks has an RMS at least 10 times silence. O: intelligible playback |
+| R6.1 | The microphone works in the guest | O: `arecord -d 3` while the owner speaks has an RMS at least 10 times silence, and its playback is intelligible |
 | R6.2 | Output plays on the Mac's current device | O: `aplay` is heard, and follows a switch to headphones (to verify) |
-| R6.3 | Latency is low | A: a click played by the guest, speaker → microphone, appears in its recording within 80 ms (provisional; the first figure is reported) |
+| R6.3 | Latency is low | O: clicks played by the guest, speaker → microphone, return within 80 ms (`alsabat --roundtriplatency`; provisional; the first figure is reported). The Mac's output cannot be captured digitally without a new permission (E§L) |
 | R6.4 | The microphone is live only while the guest records | O: the orange indicator is off within 2 s of `arecord` ending |
 | R6.5 | Voice input for Claude Code works | O |
 
@@ -439,3 +439,5 @@ its checks.
 - Checkpoint `M` checks only measure, and always pass: start from saved state and cold, stop with
   save and the save's size, ssh connection time, and the idle CPU of the hypervisor and its VM
   process. They are the before and after of each hill-climbing round (EVIDENCE §I).
+- Checks that need the microphone are O checks: the permission is the responsible process's, which
+  for a harness started from a terminal is the terminal (E§L).

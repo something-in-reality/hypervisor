@@ -35,8 +35,9 @@ use block2::{DynBlock, RcBlock};
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use hypervisor_core::config::{Hardware, Host, ROSETTA_TAG};
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{Bool, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
+use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
 use objc2_foundation::{
     NSActivityOptions, NSArray, NSData, NSError, NSFileHandle, NSObject, NSObjectProtocol,
     NSProcessInfo, NSString, NSURL,
@@ -72,6 +73,29 @@ pub fn host() -> Host {
         },
         rosetta: unsafe { VZLinuxRosettaDirectoryShare::availability() }
             == VZLinuxRosettaAvailability::Installed,
+    }
+}
+
+/// Asks macOS for the microphone when it has not decided yet, and returns at once. The prompt then
+/// comes now: at the guest's first capture, Virtualization.framework holds the stream's start
+/// until the prompt is answered, and the guest's sound device stops answering.
+#[expect(
+    unsafe_code,
+    reason = "AVFoundation's media type constant and class methods; the block is copied by the call"
+)]
+fn request_microphone() {
+    unsafe {
+        let Some(audio) = AVMediaTypeAudio else {
+            return;
+        };
+        if AVCaptureDevice::authorizationStatusForMediaType(audio)
+            == AVAuthorizationStatus::NotDetermined
+        {
+            AVCaptureDevice::requestAccessForMediaType_completionHandler(
+                audio,
+                &RcBlock::new(|_granted: Bool| {}),
+            );
+        }
     }
 }
 
@@ -204,7 +228,8 @@ impl Machine {
     /// balloon, one virtio-fs device per share and one for Rosetta, the vsock device, an XHCI
     /// controller for `attach`, and the sound streams. The
     /// machine identifier is read from `machine_identifier`, created when missing. `stopped` is
-    /// called once, from another thread, if the machine stops by itself.
+    /// called once, from another thread, if the machine stops by itself. With an input stream,
+    /// macOS is asked for the microphone now (`request_microphone`).
     #[expect(unsafe_code, reason = "VZVirtualMachine calls on its own queue")]
     pub fn start(
         hardware: &Hardware,
@@ -216,6 +241,9 @@ impl Machine {
         stopped: impl Fn(Stopped) + Send + 'static,
     ) -> Result<Machine, Error> {
         let boot = matches!(start, Start::Boot);
+        if hardware.sound.input {
+            request_microphone();
+        }
         let gpu = gpu(screens)?;
         let custom: Vec<_> = gpu.iter().map(|(_, c)| c.clone()).collect();
         let configuration = configuration(
