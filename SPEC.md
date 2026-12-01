@@ -419,5 +419,7 @@ its checks.
   command), `$HV` and `$CFG`, prints `measured: <value>`, and exits 0 on a pass.
 - Output: a table of check, result, measured value, threshold and log, plus `results.json`.
 - O checks print instructions and wait for y, n or a note. `--unattended` skips them.
-- `hypervisor-test baseline` runs the same workloads on the Mac, and under vfkit where a check
-  compares with it.
+- A check that compares with the Mac runs the Mac's side itself (R13.2, R13.3, the disk modes).
+- Checkpoint `M` checks only measure, and always pass: start from saved state and cold, stop with
+  save and the save's size, ssh connection time, and the idle CPU of the hypervisor and its VM
+  process. They are the before and after of each hill-climbing round (EVIDENCE §I).

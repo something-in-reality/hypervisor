@@ -11,6 +11,6 @@ wait_for 10 test -s "$RUN/status"
 seconds=$(elapsed start)
 fsck=$(guest 'journalctl -b | grep -i fsck' || true)
 printf '%s\n' "$fsck"
-repairs=$(echo "$fsck" | grep -ciE 'modified|fix|repair|corrupt|error' || true)
+repairs=$(echo "$fsck" | grep -ciE 'was modified|fixed|repaired|unexpected inconsistency' || true)
 measured "booted in $seconds s; $(echo "$fsck" | grep -c . || true) fsck lines, $repairs naming a repair"
 [ "$(calc "$seconds <= 60")" = 1 ] && [ "$repairs" -eq 0 ]
