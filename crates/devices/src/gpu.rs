@@ -129,7 +129,7 @@ pub struct Frame<'a, P> {
     pub pixels: &'a P,
 }
 
-/// Flush counts and transfer times of the scanout, reported every 5 s.
+/// Flush counts of the scanouts and transfer times of the 2D resources, reported every 5 s.
 struct Stats {
     since: Instant,
     flushes: u32,
@@ -400,12 +400,10 @@ impl<P: Pixels> Gpu<P> {
                     .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
                 let start = Instant::now();
                 transfer(image, &c, memory)?;
-                if self.scanouts.contains(&c.resource_id) {
-                    let took = start.elapsed();
-                    self.stats.transfers += 1;
-                    self.stats.transfer += took;
-                    self.stats.transfer_max = self.stats.transfer_max.max(took);
-                }
+                let took = start.elapsed();
+                self.stats.transfers += 1;
+                self.stats.transfer += took;
+                self.stats.transfer_max = self.stats.transfer_max.max(took);
                 nodata()
             }
             CMD_RESOURCE_ATTACH_BACKING => {
