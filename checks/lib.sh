@@ -104,6 +104,8 @@ Host scratch
   PreferredAuthentications none,password
   BatchMode no
   Ciphers aes128-gcm@openssh.com
+  ServerAliveInterval 2
+  ServerAliveCountMax 2
 EOF
   rm -f "$RUN/pid" "$RUN/status"
   # A separate sh waits for the hypervisor and records its status; being an exec'd program, it
@@ -149,6 +151,11 @@ exited() {
 # Prints the free -b total of the guest's memory, in bytes.
 memory_total() {
   guest free -b | awk '/^Mem:/ { print $2 }'
+}
+
+# Prints the Mac's memory pressure level: 1 normal, 2 warning, 4 critical.
+pressure() {
+  sysctl -n kern.memorystatus_vm_pressure_level
 }
 
 # Writes the default configuration and restarts the guest with it.

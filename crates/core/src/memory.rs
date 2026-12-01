@@ -57,7 +57,7 @@ pub struct GuestMemory {
 ///   target drops to what the guest uses plus `HEADROOM` until the balloon has taken the free
 ///   pages, which returns them to the Mac; then it is the limit again.
 /// - While the Mac is under pressure (level 2 or more) the target is what the guest cannot
-///   free plus `HEADROOM`, never below `MINIMUM` and never above the limit.
+///   free plus `HEADROOM`, never above the limit.
 #[derive(Debug, Default)]
 pub struct Controller {
     /// The peak of the guest's use since the last reclaim.
@@ -74,13 +74,12 @@ impl Controller {
 
     /// The target for this tick.
     pub fn target(&mut self, host: HostMemory, guest: GuestMemory, limit: u64) -> u64 {
-        let clamp = |target: u64| target.clamp(MINIMUM.min(limit), limit);
         let has = guest.total.saturating_sub(guest.balloon);
         let used = has.saturating_sub(guest.free);
         if host.pressure >= 2 {
             self.reclaim = None;
             self.peak = used;
-            return clamp(has.saturating_sub(guest.available) + Self::HEADROOM);
+            return (has.saturating_sub(guest.available) + Self::HEADROOM).min(limit);
         }
         self.peak = self.peak.max(used);
         match self.reclaim {
@@ -201,7 +200,7 @@ mod tests {
         );
         assert_eq!(
             controller.target(HostMemory { pressure: 4 }, guest(LIMIT, 10 * GIB, 0), LIMIT),
-            MINIMUM
+            Controller::HEADROOM
         );
         assert_eq!(
             controller.target(WARNING, guest(LIMIT, LIMIT, LIMIT), LIMIT),

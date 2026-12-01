@@ -131,7 +131,8 @@ in
     coreutils
     procps
     socat
-    alsa-utils
+    # aplay, without PipeWire's ALSA plugin.
+    (alsa-utils.override { withPipewireLib = false; })
   ];
 
   nix.enable = false;

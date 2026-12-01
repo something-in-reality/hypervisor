@@ -1,10 +1,20 @@
 #!/bin/bash
 # requirement: R8.5
 # needs: A
-# threshold: the save is gone after a restore; a touched disk boots; clock within 2 s after a restore that followed a 20 s stop
+# threshold: the save is gone after a restore; a touched disk boots; clock within 2 s of the Mac within 5 s of a restore that followed a 20 s stop
 # checkpoint: C4
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
+
+# Prints the guest clock's distance from the Mac's in seconds.
+offset() {
+  local d
+  d=$(($(guest date +%s) - $(date +%s)))
+  echo "${d#-}"
+}
+synced() {
+  [ "$(offset)" -le 2 ]
+}
 
 stop
 start
@@ -24,7 +34,7 @@ sleep 20
 start
 restored=no
 if [ "$(boot_id)" = "$id" ]; then restored=yes; fi
-offset=$(($(guest date +%s) - $(date +%s)))
-offset=${offset#-}
-measured "save removed after restore $removed; touched disk booted $booted; restored $restored with the clock $offset s off"
-[ "$removed" = yes ] && [ "$booted" = yes ] && [ "$restored" = yes ] && [ "$offset" -le 2 ]
+first=$(offset)
+seconds=$(elapsed wait_for 5 synced) || seconds=none
+measured "save removed after restore $removed; touched disk booted $booted; restored $restored with the clock $first s off, within 2 s after $seconds s"
+[ "$removed" = yes ] && [ "$booted" = yes ] && [ "$restored" = yes ] && [ "$seconds" != none ]

@@ -173,10 +173,12 @@ pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &
     };
     let (was, is) = (&running.config, candidate);
     let machine = running.hardware.memory;
-    let memory_row = if ceiling > machine {
-        (Bytes(ceiling), Effect::AtRestart)
-    } else {
-        (Bytes(memory), reduced.map_or(Effect::Live, Effect::Reduced))
+    // Old value, new value and effect. A guest the peers reduce shows what it asks for against
+    // what it gets, for as long as it is reduced.
+    let memory_row = match reduced {
+        _ if ceiling > machine => (Bytes(running.memory), Bytes(ceiling), Effect::AtRestart),
+        Some(reason) => (Bytes(ceiling), Bytes(memory), Effect::Reduced(reason)),
+        None => (Bytes(running.memory), Bytes(memory), Effect::Live),
     };
     let rows = [
         (
@@ -199,9 +201,9 @@ pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &
         ),
         (
             "memory",
-            Bytes(running.memory).to_string(),
             memory_row.0.to_string(),
-            memory_row.1,
+            memory_row.1.to_string(),
+            memory_row.2,
         ),
         (
             "sound",
@@ -425,7 +427,7 @@ mod tests {
         );
         assert_eq!(plan.memory, 4 * GIB);
         assert!(!plan.refused());
-        // Still running at the reduced limit: nothing changes.
+        // Running at the reduced limit: the reduction still shows.
         let was = running("memory = \"8GiB\"", 4);
         let plan = super::plan(
             Some(&was),
@@ -433,7 +435,10 @@ mod tests {
             &HOST,
             &[peer("first", 12)],
         );
-        assert_eq!(plan.changes, []);
+        assert_eq!(
+            plan.to_string(),
+            "memory 8GiB -> 4GiB reduced: first holds 12GiB\n"
+        );
     }
 
     #[test]

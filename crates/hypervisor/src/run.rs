@@ -296,6 +296,7 @@ pub fn run(path: &Path) -> Result<ExitCode, Error> {
         started,
         _control: control,
     };
+    guest.tick();
     loop {
         match events.recv_timeout(TICK) {
             Err(RecvTimeoutError::Timeout) => guest.tick(),

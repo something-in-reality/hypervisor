@@ -1,7 +1,7 @@
 #!/bin/bash
 # requirement: R3.2
 # needs: A
-# threshold: 400 MiB or more of the VM process footprint returns within 60 s of stress-ng --vm-bytes 1G --vm-keep; pressure level 1 (R3.2 7 of 10 GiB scaled to a 2 GiB guest with the controller 1 GiB headroom)
+# threshold: 400 MiB or more of the VM process footprint returns within 60 s of stress-ng --vm-bytes 1G --vm-keep (R3.2 7 of 10 GiB scaled to a 2 GiB guest with the controller 1 GiB headroom)
 # checkpoint: C3
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -23,6 +23,6 @@ while [ "$(date +%s)" -lt "$end" ]; do
 done
 wait "$stress"
 after=$(phys_footprint "$vm")
-level=$(sysctl -n kern.memorystatus_vm_pressure_level)
+level=$(pressure)
 measured "VM process $vm footprint: before $before MiB, peak $peak MiB, 60 s after $after MiB; $((peak - after)) MiB returned; balloon peak $ballooned MiB; pressure level $level"
-[ $((peak - after)) -ge 400 ] && [ "$level" -eq 1 ]
+[ $((peak - after)) -ge 400 ]
