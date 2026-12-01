@@ -6,14 +6,14 @@
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
 
-trap 'guest "rm -f /fill-*" || true' EXIT
+trap 'guest "rm -f /fill-* /root/probe" || true' EXIT
 
 # Fills the root with allocated, unwritten extents (nothing is written to the Mac's file): 1 GiB
-# files, then 1 MiB files, until fallocate fails.
+# files, then 1 MiB and 4 KiB files, until fallocate fails.
 # shellcheck disable=SC2016 # the guest's shell expands
-guest 'i=0; for size in 1G 1M; do while fallocate -l $size /fill-$i 2>/dev/null; do i=$((i+1)); done; done'
+guest 'i=0; for size in 1G 1M 4K; do while fallocate -l $size /fill-$i 2>/dev/null; do i=$((i+1)); done; done'
 full=$(guest 'df --output=avail,pcent / | tail -n 1')
-error=$(guest 'echo x >/root/probe 2>&1 || true')
+error=$(guest '{ echo x >/root/probe; } 2>&1 || true')
 login=$(elapsed guest true) || login=none
 state=$(guest systemctl is-system-running || true)
 
