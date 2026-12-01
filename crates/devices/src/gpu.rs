@@ -314,8 +314,7 @@ impl<P: Pixels> Gpu<P> {
                     padding: 0,
                     edid: [0; 1024],
                 };
-                response.edid[..128]
-                    .copy_from_slice(&edid(display.pixels, display.millimetres));
+                response.edid[..128].copy_from_slice(&edid(display.pixels, display.millimetres));
                 Ok(now(response.as_bytes().to_vec()))
             }
             CMD_GET_CAPSET_INFO => {
@@ -578,12 +577,15 @@ impl<P: Pixels> Gpu<P> {
     /// frame when asked.
     fn flushed(&mut self, index: usize) {
         if let Some(image) = self.images.get(&self.scanouts[index]) {
-            (self.present)(index, Frame {
-                width: image.width,
-                height: image.height,
-                format: image.format,
-                pixels: &image.pixels,
-            });
+            (self.present)(
+                index,
+                Frame {
+                    width: image.width,
+                    height: image.height,
+                    format: image.format,
+                    pixels: &image.pixels,
+                },
+            );
         }
         let stats = &mut self.stats;
         stats.flushes += 1;

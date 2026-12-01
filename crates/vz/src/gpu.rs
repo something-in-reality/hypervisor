@@ -152,7 +152,9 @@ impl GpuDevice {
     /// `HYPERVISOR_GPU` gives; `None` with neither.
     pub(crate) fn new(screens: Option<Screens>) -> Result<Option<Retained<Self>>, Error> {
         let displays = match &screens {
-            Some(screens) => (0..screens.count()).map(|index| screens.size(index)).collect(),
+            Some(screens) => (0..screens.count())
+                .map(|index| screens.size(index))
+                .collect(),
             None => {
                 let Ok(size) = std::env::var("HYPERVISOR_GPU") else {
                     return Ok(None);
