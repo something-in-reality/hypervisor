@@ -8,6 +8,11 @@
 > clone of `dev`'s disk to its login prompt.
 >
 > Interface changes since the first draft, newest first:
+> - 2026-12-02 02:30: additions only. New key `displays` (default 0, headless): one Mac window
+>   per guest display with the custom GPU, in builds with the `gpu` feature (the installed app
+>   has none yet, and refuses the key above 0). The guest module adds `hypervisor-input.socket`
+>   (vsock port 1025, `hypervisor-agent input`) and loads `uinput`: the window's keyboard and
+>   trackpad. Nothing changes for a headless guest.
 > - 2026-12-02 01:30: new key `rosetta = true` (default false, at restart): x86-64 binaries run
 >   in the guest through Rosetta when the Mac has it installed (the hypervisor never installs it).
 >   The guest module mounts the runtime at `/run/rosetta` and registers it with binfmt_misc by
