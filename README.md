@@ -14,10 +14,10 @@ Each item below is a numbered requirement with an acceptance check in [SPEC.md](
 
 - **Reach**: ssh in milliseconds over a direct host↔guest socket (virtio-vsock), independent of
   anything else running in the guest and of the network; a serial console when the session is down.
-- **Home**: the guest's home appears on the Mac at `~/<name>` while the guest runs. Working files live
-  there, on the guest's disk.
-- **Memory**: a guest grows to its limit, near the whole Mac, and gives back what it does not use;
-  two guests share the Mac by rule.
+- **Home**: the guest's home appears on the Mac at `~/<name>`, labelled with the guest's name, while
+  the guest runs. Working files live there, on the guest's disk.
+- **Memory**: a guest has its configured memory and gives back what it does not use; two guests
+  share the Mac by rule, and macOS keeps two cores and a memory reserve.
 - **Display**: a full-screen niri session at the panel's resolution, scale and refresh rate, with GPU
   acceleration and more than one display.
 - **Keyboard and trackpad**: every key, including Command, and trackpad gestures as gestures.
@@ -35,27 +35,52 @@ One TOML file per guest (schema in SPEC.md):
 
 ```toml
 name = "work"
-memory = "16GiB"
-home = "dyl"
+memory = "12GiB"
+home = true
 
 [[share]]
 path = "/Users/dyl/Downloads"
-
-[[forward]]
-guest = 22
-listen = "unix"
 ```
 
-Three commands:
+Four commands:
 
 ```sh
 hypervisor run work.toml       # run the guest; the launchd agent's command. Re-reads the file on change.
 hypervisor plan work.toml      # for a candidate file: per property, live, at restart, or refused
-hypervisor console work.toml   # the guest's serial console
+hypervisor console work.toml   # the guest's serial console; Control-] detaches
+hypervisor connect work.toml   # join standard input and output to the guest's sshd
 ```
 
-ssh goes through the forwarded socket:
-`ssh -o ProxyCommand='nc -U "<directory>/forward/22.sock"' work`.
+ssh reaches the guest's own sshd over virtio-vsock:
+
+```
+Host work
+  ProxyCommand ~/Applications/Hypervisor.app/Contents/MacOS/hypervisor connect ~/work.toml
+  Ciphers aes128-gcm@openssh.com
+```
+
+The machine has the Mac's cores less two and exactly its `memory`; a memory balloon returns what
+the guest frees. Stopping (`SIGTERM`) unmounts the guest's home and saves the machine; the next
+`run` restores it.
+
+## Install
+
+```sh
+nix run .#install -- identity ~/.config/hypervisor           # once: the self-signed certificate and its key
+nix run .#install -- --key ~/.config/hypervisor/key.pem --cert ~/.config/hypervisor/cert.pem
+```
+
+That places `~/Applications/Hypervisor.app`, signed so that every later build has the same
+designated requirement and macOS permissions are granted once. The guest imports
+`nixosModules.guest` (sshd, the agent and the home export, each on virtio-vsock) and sets
+`hypervisor.home = "<user>"`.
+
+## Development
+
+`nix develop` gives the toolchain. `cargo test` runs the portable crates' tests on Linux, and
+`cargo check -p vz -p hypervisor --target aarch64-apple-darwin` type-checks the Mac-only code
+there. On the Mac, `hypervisor-test run [CHECK…]` boots a scratch guest and runs the acceptance
+checks in `checks/`.
 
 ## Boundaries
 
@@ -81,5 +106,7 @@ ssh goes through the forwarded socket:
 
 - [SPEC.md](SPEC.md): the requirements, decisions, architecture and checkpoints.
 - [EVIDENCE.md](EVIDENCE.md): the SDK facts and probe results they rest on.
+- [BELMONT.md](BELMONT.md): what belmont does per guest, and what it can delete.
 
-Status: specification only.
+Status: the headless half (reach, home, memory, saved state) is implemented; display, input and
+GPU follow. SPEC.md's checkpoints say what is proven.

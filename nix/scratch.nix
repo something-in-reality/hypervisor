@@ -131,6 +131,7 @@ in
     coreutils
     procps
     socat
+    alsa-utils
   ];
 
   nix.enable = false;
