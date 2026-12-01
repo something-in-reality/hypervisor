@@ -1,8 +1,16 @@
 //! The guest's home on the Mac: an SMB mount at `~/<name>` through a loopback forward.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long `mount_smbfs` may take.
+const MOUNT: Duration = Duration::from_secs(10);
+/// How long `mount` and `umount` may take.
+const LIST: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -23,13 +31,13 @@ pub struct Home {
 impl Home {
     /// Whether a file system is mounted at the point, by `/sbin/mount`'s listing.
     pub fn mounted(&self) -> bool {
-        Command::new("/sbin/mount")
-            .output()
+        run(Command::new("/sbin/mount"), LIST)
             .is_ok_and(|output| listed(&String::from_utf8_lossy(&output.stdout), &self.point))
     }
 
-    /// Mounts `//guest:@127.0.0.1:<port>/<share>` at the point with `mount_smbfs -o nobrowse,soft`,
-    /// creating the point. A point that holds files is left alone: `Error::Occupied`.
+    /// Mounts `//guest:@127.0.0.1:<port>/<share>` at the point with `mount_smbfs -N -o
+    /// nobrowse,soft` (never asking for a password), creating the point. A point that holds files
+    /// is left alone: `Error::Occupied`. A mount that takes longer than 10 s is killed and reported.
     pub fn mount(&self, port: u16) -> Result<(), Error> {
         if occupied(&self.point) {
             return Err(Error::Occupied(self.point.clone()));
@@ -39,7 +47,7 @@ impl Home {
             message,
         };
         fs::create_dir_all(&self.point).map_err(|error| failed(error.to_string()))?;
-        let message = match mount_smbfs(port, &self.share, &self.point).output() {
+        let message = match run(mount_smbfs(port, &self.share, &self.point), MOUNT) {
             Ok(output) if output.status.success() => return Ok(()),
             Ok(output) => match one_line(&String::from_utf8_lossy(&output.stderr)) {
                 line if line.is_empty() => output.status.to_string(),
@@ -52,18 +60,44 @@ impl Home {
     }
 
     /// Unmounts the point, by force when a file is open, and removes the empty mount point. Also
-    /// clears a mount a killed run left.
+    /// clears a mount a killed run left. `mount` and each `umount` may take 5 s.
     pub fn unmount(&self) {
         if self.mounted() {
-            let unmounted = umount(&self.point, false)
-                .status()
-                .is_ok_and(|status| status.success());
+            let unmounted =
+                run(umount(&self.point, false), LIST).is_ok_and(|output| output.status.success());
             if !unmounted {
-                let _ = umount(&self.point, true).status();
+                let _ = run(umount(&self.point, true), LIST);
             }
         }
         let _ = fs::remove_dir(&self.point);
     }
+}
+
+/// Runs `command` with its output captured; after `limit` it is killed and the run fails with
+/// `TimedOut`.
+fn run(mut command: Command, limit: Duration) -> io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + limit;
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "`{}` timed out after {} s",
+                    command.get_program().display(),
+                    limit.as_secs_f32()
+                ),
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output()
 }
 
 /// Whether `/sbin/mount`'s `listing` has a file system mounted at `point`.
@@ -80,7 +114,7 @@ fn occupied(point: &Path) -> bool {
 fn mount_smbfs(port: u16, share: &str, point: &Path) -> Command {
     let mut command = Command::new("/sbin/mount_smbfs");
     command
-        .args(["-o", "nobrowse,soft"])
+        .args(["-N", "-o", "nobrowse,soft"])
         .arg(format!("//guest:@127.0.0.1:{port}/{share}"))
         .arg(point);
     command
@@ -131,6 +165,7 @@ mod tests {
         assert_eq!(
             arguments(&command),
             [
+                "-N",
                 "-o",
                 "nobrowse,soft",
                 "//guest:@127.0.0.1:40445/dev",
@@ -166,6 +201,29 @@ mod tests {
         };
         assert!(matches!(home.mount(40445), Err(Error::Occupied(_))));
         assert_eq!(fs::read_to_string(dir.path().join("file")).unwrap(), "kept");
+    }
+
+    #[test]
+    fn run_kills_a_command_at_its_limit() {
+        let started = Instant::now();
+        let error = run(
+            {
+                let mut sleep = Command::new("sleep");
+                sleep.arg("10");
+                sleep
+            },
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "`sleep` timed out after 0.2 s");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let mut echo = Command::new("echo");
+        echo.arg("listed");
+        let output = run(echo, Duration::from_secs(5)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"listed\n");
     }
 
     #[test]

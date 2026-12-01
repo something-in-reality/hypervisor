@@ -316,6 +316,14 @@ certificate.
   a save and a restore (same boot ID). binfmt_misc is mounted only by NixOS's binfmt units, which
   exist only when the system has registrations: without them `systemd-binfmt` registers nothing
   and still exits 0.
+- **The home mount waits for a permission** (2026-12-02). When the hypervisor is a launchd job's
+  own program, tccd attributes its `mount_smbfs` to the app and asks for "access files on a network
+  volume" (kTCCServiceSystemPolicyNetworkVolumes, `AUTHREQ_PROMPTING subject=local.hypervisor`):
+  the mount waits for the answer, and so did the run loop, with SIGTERM unanswered. Started through
+  `belmont exec` the mount is `belmont-launcher`'s, which has the permission; under `/bin/sh` tccd
+  does not prompt, and it mounted in 1 s. Each command of the home mount now has a deadline
+  (`mount_smbfs` 10 s, `mount` and `umount` 5 s) and is killed when it misses it;
+  `mount_smbfs -N` never asks for a password.
 
 ## I. Hill-climbing, 2026-12-02
 

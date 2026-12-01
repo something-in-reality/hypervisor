@@ -204,3 +204,8 @@ phys_footprint() {
     print int(n)
   }'
 }
+
+# Prints the Mac's clock in milliseconds.
+milliseconds() {
+  perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'
+}
