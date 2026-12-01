@@ -12,11 +12,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, MainThreadBound};
+use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained, MainThreadBound};
 use hypervisor_core::input::{self, Phase, Touch, Touchpad};
 use hypervisor_core::protocol::InputEvent;
 use hypervisor_devices::gpu::{Display, Frame};
@@ -73,10 +73,38 @@ struct Screen {
     size: Mutex<Display>,
     /// Called with the new size when the view's size in pixels changes.
     resized: Mutex<Option<Resized>>,
-    /// The frame copied from the guest, which the GPU copies into a drawable.
-    staging: Mutex<Option<Retained<ProtocolObject<dyn MTLTexture>>>>,
+    /// Frames copied from the guest, free for the next: at most `STAGING`, each in a drawable's
+    /// command buffer until the GPU has copied it.
+    staging: Mutex<Staging>,
+    freed: Condvar,
+    /// Presents the staged frames, waiting for drawables, apart from the GPU device's queue.
+    presenter: DispatchRetained<DispatchQueue>,
     presented: Arc<Mutex<Presented>>,
 }
+
+impl Screen {
+    /// Frees a staging texture for the next frame.
+    fn release(&self, texture: Texture) {
+        self.staging.lock().unwrap().free.push(texture);
+        self.freed.notify_one();
+    }
+}
+
+/// The frames a display stages, as many as `STAGING`.
+#[derive(Default)]
+struct Staging {
+    free: Vec<Texture>,
+    allocated: usize,
+}
+
+/// Frames staged per display: one presenting while the next is copied from the guest.
+const STAGING: usize = 2;
+
+/// A Metal texture, which Metal lets any thread use.
+struct Texture(Retained<ProtocolObject<dyn MTLTexture>>);
+
+#[expect(unsafe_code, reason = "Metal textures are thread-safe")]
+unsafe impl Send for Texture {}
 
 /// Presented frames, from the drawables' `presentedTime`, reported every 5 s.
 #[derive(Default)]
@@ -133,33 +161,16 @@ impl Screens {
         }
     }
 
-    /// Shows `frame` on display `index` at the next refresh; waits while every drawable is in
-    /// use, which paces the guest to the display.
+    /// Shows `frame` on display `index` at the next refresh. The frame is copied before this
+    /// returns; while `STAGING` frames wait for drawables, this waits, which paces the guest to
+    /// the display.
     pub fn present(&self, index: usize, frame: Frame<'_>) {
-        let shared = &self.0;
-        let screen = &shared.screens[index];
+        let screen = &self.0.screens[index];
         let (width, height) = (frame.width as usize, frame.height as usize);
         if frame.pixels.len() < width * height * 4 {
             return;
         }
-        let mut staging = screen.staging.lock().unwrap();
-        if staging
-            .as_ref()
-            .is_none_or(|t| t.width() != width || t.height() != height)
-        {
-            let descriptor = unsafe {
-                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                    MTLPixelFormat::BGRA8Unorm,
-                    width,
-                    height,
-                    false,
-                )
-            };
-            descriptor.setStorageMode(MTLStorageMode::Shared);
-            descriptor.setUsage(MTLTextureUsage::ShaderRead);
-            *staging = shared.device.newTextureWithDescriptor(&descriptor);
-        }
-        let Some(texture) = staging.as_ref() else {
+        let Some(texture) = self.staged(index, width, height) else {
             return;
         };
         let region = MTLRegion {
@@ -171,39 +182,85 @@ impl Screens {
             },
         };
         unsafe {
-            texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+            texture.0.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
                 region,
                 0,
                 NonNull::new_unchecked(frame.pixels.as_ptr().cast_mut().cast()),
                 width * 4,
             )
         };
+        let screens = self.clone();
+        screen
+            .presenter
+            .exec_async(move || screens.show(index, texture));
+    }
+
+    /// A free staging texture of `width` by `height` for display `index`, waiting for one while
+    /// all are in use.
+    fn staged(&self, index: usize, width: usize, height: usize) -> Option<Texture> {
+        let screen = &self.0.screens[index];
+        let mut staging = screen.staging.lock().unwrap();
+        loop {
+            if let Some(texture) = staging.free.pop() {
+                if texture.0.width() == width && texture.0.height() == height {
+                    return Some(texture);
+                }
+                staging.allocated -= 1;
+                continue;
+            }
+            if staging.allocated < STAGING {
+                let descriptor = unsafe {
+                    MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                        MTLPixelFormat::BGRA8Unorm,
+                        width,
+                        height,
+                        false,
+                    )
+                };
+                descriptor.setStorageMode(MTLStorageMode::Shared);
+                descriptor.setUsage(MTLTextureUsage::ShaderRead);
+                let texture = self.0.device.newTextureWithDescriptor(&descriptor)?;
+                staging.allocated += 1;
+                return Some(Texture(texture));
+            }
+            staging = screen.freed.wait(staging).unwrap();
+        }
+    }
+
+    /// Copies `texture` into display `index`'s next drawable and presents it; the texture is
+    /// free again once the GPU has copied it.
+    fn show(&self, index: usize, texture: Texture) {
+        let screen = &self.0.screens[index];
         screen.layer.setDrawableSize(CGSize {
-            width: width as f64,
-            height: height as f64,
+            width: texture.0.width() as f64,
+            height: texture.0.height() as f64,
         });
-        let Some(drawable) = screen.layer.nextDrawable() else {
-            return;
-        };
-        let Some(commands) = shared.queue.commandBuffer() else {
-            return;
+        let commands = self.0.queue.commandBuffer();
+        let (Some(drawable), Some(commands)) = (screen.layer.nextDrawable(), commands) else {
+            return screen.release(texture);
         };
         let Some(blit) = commands.blitCommandEncoder() else {
-            return;
+            return screen.release(texture);
         };
-        unsafe { blit.copyFromTexture_toTexture(texture, &drawable.texture()) };
+        unsafe { blit.copyFromTexture_toTexture(&texture.0, &drawable.texture()) };
         blit.endEncoding();
         let presented = Arc::clone(&screen.presented);
-        let handler = RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+        let shown = RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
             let time = unsafe { drawable.as_ref() }.presentedTime();
             presented.lock().unwrap().record(index, time);
         });
         let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
-        unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&handler)) };
+        unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&shown)) };
+        let screens = self.clone();
+        let texture = Mutex::new(Some(texture));
+        let copied = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            if let Some(texture) = texture.lock().unwrap().take() {
+                screens.0.screens[index].release(texture);
+            }
+        });
+        unsafe { commands.addCompletedHandler(RcBlock::as_ptr(&copied)) };
         commands.presentDrawable(drawable);
         commands.commit();
-        // The staging texture is written again at the next flush.
-        commands.waitUntilCompleted();
     }
 }
 
@@ -247,7 +304,9 @@ pub fn run<T: Send + 'static>(
             layer,
             size: Mutex::new(display(&window)),
             resized: Mutex::new(None),
-            staging: Mutex::new(None),
+            staging: Mutex::default(),
+            freed: Condvar::new(),
+            presenter: DispatchQueue::new("hypervisor.present", DispatchQueueAttr::SERIAL),
             presented: Arc::default(),
         });
         windows.push(window);
