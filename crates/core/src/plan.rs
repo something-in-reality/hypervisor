@@ -127,12 +127,14 @@ fn shares(shares: &[Share]) -> String {
 
 /// Plans `candidate` against the running guest, or against none.
 ///
-/// Rules (EVIDENCE.md §A): `name` refused; `memory` live, reduced when the peers leave less,
-/// refused at a start that leaves less than `memory::MINIMUM`; `home` live; `directory`,
-/// `disk_size`, `sound` and `share` at restart.
+/// Rules (EVIDENCE.md §A): `name` refused; `memory` live, reduced when the peers leave less, at
+/// restart above the running machine's memory, refused at a start that leaves less than
+/// `memory::MINIMUM`; `home` live; `directory`, `disk_size`, `sound` and `share` at restart.
+/// Lines are ordered refused, then live, then at restart, each in configuration order.
 pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &[Peer]) -> Plan {
     let limit = candidate.memory.map(|Bytes(bytes)| bytes);
-    let effective = |peers| memory::effective(limit, host.maximum_guest_memory, host.memory, peers);
+    let ceiling = candidate.hardware(host).memory;
+    let effective = |peers| memory::effective(limit, ceiling, host.memory, peers);
     let memory = effective(peers);
     // The peer holding the most memory.
     let holder = peers
@@ -143,76 +145,97 @@ pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &
     let reduced = (limit.is_some() && memory < effective(&[]))
         .then(|| holder.clone())
         .flatten();
-    let memory_change = |old: String, effect| Change {
-        property: "memory".into(),
+    let change = |property: &str, old: String, new: String, effect| Change {
+        property: property.into(),
         old,
-        new: Bytes(memory).to_string(),
+        new,
         effect,
     };
-    let changes = match running {
-        None if memory < memory::MINIMUM => {
+    let Some(running) = running else {
+        let asked = optional(candidate.memory);
+        let new = Bytes(memory).to_string();
+        let changes = if memory < memory::MINIMUM {
             let minimum = format!("below the minimum {}", Bytes(memory::MINIMUM));
             let reason = holder.map_or(minimum.clone(), |holder| format!("{minimum}, {holder}"));
-            vec![memory_change(
-                optional(candidate.memory),
-                Effect::Refused(reason),
-            )]
-        }
-        None => {
-            let starts = Change {
-                property: "name".into(),
-                old: "none".into(),
-                new: candidate.name.clone(),
-                effect: Effect::Starts,
-            };
-            let reduced = reduced
-                .map(|reason| memory_change(optional(candidate.memory), Effect::Reduced(reason)));
+            vec![change("memory", asked, new, Effect::Refused(reason))]
+        } else {
+            let starts = change(
+                "name",
+                "none".into(),
+                candidate.name.clone(),
+                Effect::Starts,
+            );
+            let reduced =
+                reduced.map(|reason| change("memory", asked, new, Effect::Reduced(reason)));
             std::iter::once(starts).chain(reduced).collect()
-        }
-        Some(running) => {
-            let (was, is) = (&running.config, candidate);
-            // Refused, then live, then at-restart properties.
-            let rows = [
-                ("name", was.name.clone(), is.name.clone()),
-                (
-                    "memory",
-                    Bytes(running.memory).to_string(),
-                    Bytes(memory).to_string(),
-                ),
-                (
-                    "home",
-                    optional(was.home.as_deref()),
-                    optional(is.home.as_deref()),
-                ),
-                (
-                    "directory",
-                    was.directory.display().to_string(),
-                    is.directory.display().to_string(),
-                ),
-                ("disk_size", optional(was.disk_size), optional(is.disk_size)),
-                ("sound", sound(was.sound), sound(is.sound)),
-                ("share", shares(&was.shares), shares(&is.shares)),
-            ];
-            rows.into_iter()
-                .filter(|(_, old, new)| old != new)
-                .map(|(property, old, new)| {
-                    let effect = match property {
-                        "name" => Effect::Refused("the name identifies the guest".into()),
-                        "memory" => reduced.clone().map_or(Effect::Live, Effect::Reduced),
-                        "home" => Effect::Live,
-                        _ => Effect::AtRestart,
-                    };
-                    Change {
-                        property: property.into(),
-                        old,
-                        new,
-                        effect,
-                    }
-                })
-                .collect()
-        }
+        };
+        return Plan { changes, memory };
     };
-    Plan { changes, memory }
+    let (was, is) = (&running.config, candidate);
+    let machine = running.hardware.memory;
+    let memory_row = if ceiling > machine {
+        (Bytes(ceiling), Effect::AtRestart)
+    } else {
+        (Bytes(memory), reduced.map_or(Effect::Live, Effect::Reduced))
+    };
+    let rows = [
+        (
+            "name",
+            was.name.clone(),
+            is.name.clone(),
+            Effect::Refused("the name identifies the guest".into()),
+        ),
+        (
+            "directory",
+            was.directory.display().to_string(),
+            is.directory.display().to_string(),
+            Effect::AtRestart,
+        ),
+        (
+            "disk_size",
+            optional(was.disk_size),
+            optional(is.disk_size),
+            Effect::AtRestart,
+        ),
+        (
+            "memory",
+            Bytes(running.memory).to_string(),
+            memory_row.0.to_string(),
+            memory_row.1,
+        ),
+        (
+            "sound",
+            sound(was.sound),
+            sound(is.sound),
+            Effect::AtRestart,
+        ),
+        (
+            "home",
+            was.home.to_string(),
+            is.home.to_string(),
+            Effect::Live,
+        ),
+        (
+            "share",
+            shares(&was.shares),
+            shares(&is.shares),
+            Effect::AtRestart,
+        ),
+    ];
+    let mut changes: Vec<_> = rows
+        .into_iter()
+        .filter(|(_, old, new, _)| old != new)
+        .map(|(property, old, new, effect)| change(property, old, new, effect))
+        .collect();
+    changes.sort_by_key(|change| match change.effect {
+        Effect::Refused(_) | Effect::Starts => 0,
+        Effect::Live | Effect::Reduced(_) => 1,
+        Effect::AtRestart => 2,
+    });
+    Plan {
+        changes,
+        memory: memory.min(machine),
+    }
 }
 
 /// What a saved machine state depends on, written beside it. The state restores only into equal
@@ -339,7 +362,7 @@ mod tests {
 
     #[test]
     fn unchanged() {
-        let text = "memory = \"8GiB\"\nhome = \"dyl\"\n[[share]]\npath = \"/Users/dyl/code\"";
+        let text = "memory = \"8GiB\"\nhome = true\n[[share]]\npath = \"/Users/dyl/code\"";
         let plan = change(text, 8, text);
         assert_eq!(plan.changes, []);
         assert_eq!(plan.to_string(), "");
@@ -363,13 +386,28 @@ mod tests {
 
     #[test]
     fn memory_is_live() {
-        let plan = change("memory = \"14GiB\"", 14, "memory = \"16GiB\"");
-        assert_eq!(plan.to_string(), "memory 14GiB -> 16GiB live\n");
-        assert_eq!(plan.memory, 16 * GIB);
+        let plan = change("memory = \"16GiB\"", 16, "memory = \"14GiB\"");
+        assert_eq!(plan.to_string(), "memory 16GiB -> 14GiB live\n");
+        assert_eq!(plan.memory, 14 * GIB);
         assert!(!plan.restart());
         // A guest running reduced grows back once its peer stops.
         let plan = change("memory = \"8GiB\"", 4, "memory = \"8GiB\"");
         assert_eq!(plan.to_string(), "memory 4GiB -> 8GiB live\n");
+    }
+
+    #[test]
+    fn memory_above_the_machine_is_at_restart() {
+        let plan = change("memory = \"14GiB\"", 14, "memory = \"16GiB\"\nhome = true");
+        assert_eq!(
+            plan.to_string(),
+            "home false -> true live\nmemory 14GiB -> 16GiB at restart\n"
+        );
+        assert_eq!(plan.memory, 14 * GIB);
+        assert!(plan.restart() && !plan.refused());
+        // A machine running reduced keeps its size until the restart.
+        let plan = change("memory = \"8GiB\"", 4, "memory = \"12GiB\"");
+        assert_eq!(plan.to_string(), "memory 4GiB -> 12GiB at restart\n");
+        assert_eq!(plan.memory, 8 * GIB);
     }
 
     #[test]
@@ -401,12 +439,12 @@ mod tests {
     #[test]
     fn home_is_live() {
         assert_eq!(
-            change("", 16, "home = \"dyl\"").to_string(),
-            "home none -> dyl live\n"
+            change("", 16, "home = true").to_string(),
+            "home false -> true live\n"
         );
         assert_eq!(
-            change("home = \"dyl\"", 16, "").to_string(),
-            "home dyl -> none live\n"
+            change("home = true", 16, "").to_string(),
+            "home true -> false live\n"
         );
     }
 
@@ -461,13 +499,13 @@ mod tests {
     #[test]
     fn memory_home_and_sound() {
         let plan = change(
-            "memory = \"14GiB\"",
-            14,
-            "memory = \"16GiB\"\nhome = \"dyl\"\nsound = { output = true }",
+            "memory = \"16GiB\"",
+            16,
+            "memory = \"14GiB\"\nhome = true\nsound = { output = true }",
         );
         assert_eq!(
             plan.to_string(),
-            "memory 14GiB -> 16GiB live\nhome none -> dyl live\nsound off -> output at restart\n"
+            "memory 16GiB -> 14GiB live\nhome false -> true live\nsound off -> output at restart\n"
         );
         let effects: Vec<_> = plan
             .changes

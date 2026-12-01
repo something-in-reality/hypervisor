@@ -26,5 +26,7 @@ pub enum ToHost {
     Memory(GuestMemory),
     /// The request was carried out.
     Done,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }

@@ -3,7 +3,7 @@
 use std::fs;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -58,10 +58,10 @@ impl Forward {
 }
 
 /// Copies `from` to `to` until `from` ends or either fails, then shuts down `to`'s write side.
-fn copy(from: &OwnedFd, to: &OwnedFd) {
+pub(crate) fn copy(from: impl AsFd, to: impl AsFd) {
     let mut buffer = vec![0; 256 << 10];
     'copy: loop {
-        let length = match rustix::io::read(from, &mut buffer) {
+        let length = match rustix::io::read(&from, &mut buffer) {
             Ok(0) => break,
             Ok(length) => length,
             Err(Errno::INTR) => continue,
@@ -69,7 +69,7 @@ fn copy(from: &OwnedFd, to: &OwnedFd) {
         };
         let mut written = 0;
         while written < length {
-            match rustix::io::write(to, &buffer[written..length]) {
+            match rustix::io::write(&to, &buffer[written..length]) {
                 Ok(count) => written += count,
                 Err(Errno::INTR) => {}
                 Err(_) => break 'copy,
@@ -122,7 +122,11 @@ impl Listener {
                 }
             }
         });
-        Ok(Listener { address, stop, thread: Some(thread) })
+        Ok(Listener {
+            address,
+            stop,
+            thread: Some(thread),
+        })
     }
 }
 
@@ -220,9 +224,10 @@ mod tests {
     fn dial_failure_closes_the_client() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.sock");
-        let _forward =
-            serve(Listen::Unix(path.clone()), || Err(io::ErrorKind::ConnectionRefused.into()))
-                .unwrap();
+        let _forward = serve(Listen::Unix(path.clone()), || {
+            Err(io::ErrorKind::ConnectionRefused.into())
+        })
+        .unwrap();
         let mut client = UnixStream::connect(&path).unwrap();
         let mut received = Vec::new();
         assert_eq!(client.read_to_end(&mut received).unwrap(), 0);

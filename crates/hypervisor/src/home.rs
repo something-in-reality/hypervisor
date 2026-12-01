@@ -12,12 +12,12 @@ pub enum Error {
     Mount { point: PathBuf, message: String },
 }
 
-/// The mount of a guest user's home at a mount point on the Mac.
+/// The mount of the guest's home at a mount point on the Mac.
 pub struct Home {
     /// `~/<name>`
     pub point: PathBuf,
-    /// The guest user, and the SMB share's name.
-    pub user: String,
+    /// The SMB share's name: the guest's name.
+    pub share: String,
 }
 
 impl Home {
@@ -28,15 +28,18 @@ impl Home {
             .is_ok_and(|output| listed(&String::from_utf8_lossy(&output.stdout), &self.point))
     }
 
-    /// Mounts `//guest:@127.0.0.1:<port>/<user>` at the point with `mount_smbfs -o nobrowse,soft`,
+    /// Mounts `//guest:@127.0.0.1:<port>/<share>` at the point with `mount_smbfs -o nobrowse,soft`,
     /// creating the point. A point that holds files is left alone: `Error::Occupied`.
     pub fn mount(&self, port: u16) -> Result<(), Error> {
         if occupied(&self.point) {
             return Err(Error::Occupied(self.point.clone()));
         }
-        let failed = |message: String| Error::Mount { point: self.point.clone(), message };
+        let failed = |message: String| Error::Mount {
+            point: self.point.clone(),
+            message,
+        };
         fs::create_dir_all(&self.point).map_err(|error| failed(error.to_string()))?;
-        let message = match mount_smbfs(port, &self.user, &self.point).output() {
+        let message = match mount_smbfs(port, &self.share, &self.point).output() {
             Ok(output) if output.status.success() => return Ok(()),
             Ok(output) => match one_line(&String::from_utf8_lossy(&output.stderr)) {
                 line if line.is_empty() => output.status.to_string(),
@@ -52,7 +55,9 @@ impl Home {
     /// clears a mount a killed run left.
     pub fn unmount(&self) {
         if self.mounted() {
-            let unmounted = umount(&self.point, false).status().is_ok_and(|status| status.success());
+            let unmounted = umount(&self.point, false)
+                .status()
+                .is_ok_and(|status| status.success());
             if !unmounted {
                 let _ = umount(&self.point, true).status();
             }
@@ -72,9 +77,12 @@ fn occupied(point: &Path) -> bool {
     fs::read_dir(point).is_ok_and(|mut entries| entries.next().is_some())
 }
 
-fn mount_smbfs(port: u16, user: &str, point: &Path) -> Command {
+fn mount_smbfs(port: u16, share: &str, point: &Path) -> Command {
     let mut command = Command::new("/sbin/mount_smbfs");
-    command.args(["-o", "nobrowse,soft"]).arg(format!("//guest:@127.0.0.1:{port}/{user}")).arg(point);
+    command
+        .args(["-o", "nobrowse,soft"])
+        .arg(format!("//guest:@127.0.0.1:{port}/{share}"))
+        .arg(point);
     command
 }
 
@@ -89,7 +97,11 @@ fn umount(point: &Path, force: bool) -> Command {
 
 /// The non-empty lines of `text`, trimmed and joined with `; `.
 fn one_line(text: &str) -> String {
-    text.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("; ")
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 #[cfg(test)]
@@ -105,7 +117,7 @@ mod tests {
     #[test]
     fn listed_finds_a_point_with_a_space() {
         let listing = "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n\
-            //guest@127.0.0.1:40445/dyl on /Users/dyl/my dev (smbfs, nodev, nosuid, mounted by dyl)\n";
+            //guest@127.0.0.1:40445/dev on /Users/dyl/my dev (smbfs, nodev, nosuid, mounted by dyl)\n";
         assert!(listed(listing, Path::new("/Users/dyl/my dev")));
         assert!(!listed(listing, Path::new("/Users/dyl/my")));
         assert!(!listed(listing, Path::new("/Users/dyl/dev")));
@@ -114,11 +126,16 @@ mod tests {
 
     #[test]
     fn mount_smbfs_names_the_share_through_the_port() {
-        let command = mount_smbfs(40445, "dyl", Path::new("/Users/dyl/my dev"));
+        let command = mount_smbfs(40445, "dev", Path::new("/Users/dyl/my dev"));
         assert_eq!(command.get_program(), "/sbin/mount_smbfs");
         assert_eq!(
             arguments(&command),
-            ["-o", "nobrowse,soft", "//guest:@127.0.0.1:40445/dyl", "/Users/dyl/my dev"]
+            [
+                "-o",
+                "nobrowse,soft",
+                "//guest:@127.0.0.1:40445/dev",
+                "/Users/dyl/my dev"
+            ]
         );
     }
 
@@ -143,13 +160,19 @@ mod tests {
     fn mount_leaves_an_occupied_point_alone() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("file"), "kept").unwrap();
-        let home = Home { point: dir.path().to_owned(), user: "dyl".into() };
+        let home = Home {
+            point: dir.path().to_owned(),
+            share: "dev".into(),
+        };
         assert!(matches!(home.mount(40445), Err(Error::Occupied(_))));
         assert_eq!(fs::read_to_string(dir.path().join("file")).unwrap(), "kept");
     }
 
     #[test]
     fn one_line_joins_stderr() {
-        assert_eq!(one_line("mount_smbfs: server rejected\n  try again \n\n"), "mount_smbfs: server rejected; try again");
+        assert_eq!(
+            one_line("mount_smbfs: server rejected\n  try again \n\n"),
+            "mount_smbfs: server rejected; try again"
+        );
     }
 }

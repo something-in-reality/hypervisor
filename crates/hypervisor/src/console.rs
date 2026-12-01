@@ -45,24 +45,32 @@ impl Console {
                     Err(_) => break,
                 };
                 let _ = log.write_all(bytes);
-                receivers.lock().unwrap().retain_mut(|client| client.write_all(bytes).is_ok());
+                receivers
+                    .lock()
+                    .unwrap()
+                    .retain_mut(|client| client.write_all(bytes).is_ok());
             }
             for client in receivers.lock().unwrap().drain(..) {
                 let _ = client.shutdown(Shutdown::Both);
             }
         });
-        let console = Console { input: Arc::new(input), clients };
+        let console = Console {
+            input: Arc::new(input),
+            clients,
+        };
         Ok((console, guest_reads.into(), guest_writes.into()))
     }
 
     /// Attaches a client: it receives the guest's output from now on, and its bytes are the
     /// guest's input until it closes.
     pub fn attach(&self, client: UnixStream) {
-        let Ok(reader) = client.try_clone() else { return };
+        let Ok(reader) = client.try_clone() else {
+            return;
+        };
         let _ = client.set_write_timeout(Some(CLIENT_TIMEOUT));
         self.clients.lock().unwrap().push(client);
         let input = Arc::clone(&self.input);
-        thread::spawn(move || io::copy(&mut &reader, &mut &*input));
+        thread::spawn(move || copy(&reader, &*input, None));
     }
 }
 

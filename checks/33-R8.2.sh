@@ -1,15 +1,20 @@
 #!/bin/bash
 # requirement: R8.2
 # needs: A
-# threshold: plan of a candidate changing memory, home and sound prints exactly live, live, at restart
+# threshold: at 3 GiB, plan of a candidate changing memory to 2 GiB, home and sound prints exactly live, live, at restart
 # checkpoint: C3
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
 
+trap restart_default EXIT
+stop
+configure memory '"3GiB"'
+start
+
 candidate=$RUN/candidate.toml
 cp "$CFG" "$candidate"
-CFG=$candidate configure memory '"3GiB"'
-CFG=$candidate configure home '"root"'
+CFG=$candidate configure memory '"2GiB"'
+CFG=$candidate configure home false
 CFG=$candidate configure sound '{ output = true }'
 plan=$("$HV" plan "$candidate")
 printf '%s\n' "$plan"

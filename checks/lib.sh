@@ -30,7 +30,7 @@ elapsed() {
 
 # Prints the value of an awk expression: `calc "$a < 0.1"` prints 1 or 0.
 calc() {
-  awk "BEGIN { print $1 }"
+  awk "BEGIN { print ($1) }"
 }
 
 # Runs a command in the guest as root over vsock ssh.
@@ -48,14 +48,15 @@ free_memory() {
   /usr/bin/memory_pressure | sed -n 's/^System-wide memory free percentage: \([0-9]*\)%$/\1/p'
 }
 
-# Writes the default configuration of the guest NAME in DIR to CFG.
+# Writes the default configuration of the guest NAME in DIR to CFG; its home is mounted at
+# ~/NAME.
 write_config() {
   cat >"$CFG" <<EOF
 name = "$NAME"
 directory = "$DIR"
 memory = "2GiB"
 disk_size = "8GiB"
-home = "scratch"
+home = true
 EOF
 }
 
@@ -94,7 +95,7 @@ start() {
   cat >"$RUN/ssh_config" <<EOF
 Host scratch
   User root
-  ProxyCommand nc -U $DIR/ssh.sock
+  ProxyCommand $HV connect $CFG
   StrictHostKeyChecking no
   UserKnownHostsFile /dev/null
   ControlMaster no
@@ -149,6 +150,18 @@ memory_total() {
   guest free -b | awk '/^Mem:/ { print $2 }'
 }
 
+# Writes the default configuration and restarts the guest with it.
+restart_default() {
+  write_config
+  stop
+  start
+}
+
+# Prints the guest's balloon size in MiB, from the `Balloon:` line of /proc/meminfo.
+balloon() {
+  guest "awk '/^Balloon:/ { print int(\$2 / 1024) }' /proc/meminfo"
+}
+
 # Prints the pid of the Virtualization.framework VM process (com.apple.Virtualization.VirtualMachine,
 # an XPC service of the hypervisor) that holds DIR/disk.raw open.
 vm_process() {
@@ -162,7 +175,16 @@ vm_process() {
   return 1
 }
 
-# Prints the resident size of process `pid` in MiB.
-resident() {
-  ps -o rss= -p "$1" | awk '{ print int($1 / 1024) }'
+# Prints the physical footprint of process `pid` in MiB, from top's MEM column (`123M`, `2G`).
+phys_footprint() {
+  top -l 1 -pid "$1" -stats mem | tail -1 | awk '{
+    v = $1
+    sub(/[+-]$/, "", v)
+    unit = substr(v, length(v))
+    n = v + 0
+    if (unit == "K") n /= 1024
+    else if (unit == "G") n *= 1024
+    else if (unit == "B") n /= 1048576
+    print int(n)
+  }'
 }

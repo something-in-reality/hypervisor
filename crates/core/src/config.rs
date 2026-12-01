@@ -7,6 +7,8 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::memory::RESERVE;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("configuration: {0}")]
@@ -133,7 +135,8 @@ struct File {
     memory: Option<Bytes>,
     #[serde(default)]
     sound: Sound,
-    home: Option<String>,
+    #[serde(default)]
+    home: bool,
     #[serde(default)]
     share: Vec<Share>,
 }
@@ -147,11 +150,11 @@ pub struct Config {
     pub directory: PathBuf,
     /// `disk.raw` grows to at least this size.
     pub disk_size: Option<Bytes>,
-    /// The memory limit; absent, the Mac's memory less the reserve.
+    /// The guest's memory; absent, the Mac's memory less the reserve.
     pub memory: Option<Bytes>,
     pub sound: Sound,
-    /// The guest user whose home is mounted at `<home>/<name>` on the Mac.
-    pub home: Option<String>,
+    /// Whether the guest's home is mounted at `<home>/<name>` on the Mac.
+    pub home: bool,
     /// TOML key `share`.
     pub shares: Vec<Share>,
 }
@@ -159,11 +162,11 @@ pub struct Config {
 /// The Mac's limits, as Virtualization.framework and sysctl report them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
-    /// Every core, `hw.ncpu`.
+    /// Every core, `hw.ncpu`; the Mac keeps two of them.
     pub cpus: usize,
-    /// Physical memory, `hw.memsize`.
+    /// Physical memory, `hw.memsize`; the Mac keeps `memory::RESERVE` of it.
     pub memory: u64,
-    /// `VZVirtualMachineConfiguration.maximumAllowedMemorySize`.
+    /// `VZVirtualMachineConfiguration.maximumAllowedMemorySize`, the largest machine.
     pub maximum_guest_memory: u64,
 }
 
@@ -172,7 +175,7 @@ pub struct Host {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hardware {
     pub cpus: usize,
-    /// The memory ceiling, the most the balloon can give the guest.
+    /// The machine's memory, fixed at start; the balloon only takes memory away from it.
     pub memory: u64,
     pub mac: Mac,
     pub disk: PathBuf,
@@ -219,12 +222,16 @@ impl Config {
         Mac(mac)
     }
 
-    /// The hardware this configuration asks for on `host`: every core, the largest memory
-    /// ceiling, the derived MAC, the disk, the shares and the sound streams.
+    /// The hardware this configuration asks for on `host`: the Mac's cores less two (at least
+    /// one), the configured memory (absent, the Mac's memory less the reserve) up to the largest
+    /// machine, the derived MAC, the disk, the shares and the sound streams.
     pub fn hardware(&self, host: &Host) -> Hardware {
+        let memory = self
+            .memory
+            .map_or(host.memory.saturating_sub(RESERVE), |Bytes(bytes)| bytes);
         Hardware {
-            cpus: host.cpus,
-            memory: host.maximum_guest_memory,
+            cpus: host.cpus.saturating_sub(2).max(1),
+            memory: memory.min(host.maximum_guest_memory),
             mac: self.mac(),
             disk: self.disk(),
             shares: self.shares.clone(),
@@ -260,10 +267,6 @@ impl Config {
     pub fn control_socket(&self) -> PathBuf {
         self.directory.join("control.sock")
     }
-    /// `<directory>/ssh.sock`, carried to the guest's sshd on vsock port 22.
-    pub fn ssh_socket(&self) -> PathBuf {
-        self.directory.join("ssh.sock")
-    }
     /// `<home>/<name>`, where the guest's home is mounted on the Mac.
     pub fn home_mount(&self, home: &Path) -> PathBuf {
         home.join(&self.name)
@@ -297,7 +300,7 @@ mod tests {
                 disk_size: None,
                 memory: None,
                 sound: Sound::default(),
-                home: None,
+                home: false,
                 shares: vec![],
             }
         );
@@ -312,7 +315,7 @@ mod tests {
             disk_size = "200GiB"
             memory = "16GiB"
             sound = { output = true }
-            home = "dyl"
+            home = true
 
             [[share]]
             path = "/Users/dyl/Downloads"
@@ -333,7 +336,7 @@ mod tests {
                 input: false
             }
         );
-        assert_eq!(config.home.as_deref(), Some("dyl"));
+        assert!(config.home);
         assert_eq!(
             config.shares,
             [
@@ -395,7 +398,7 @@ mod tests {
     #[test]
     fn json_round_trip() {
         let config = parse(
-            "name = \"dev\"\nmemory = \"16GiB\"\nhome = \"dyl\"\nsound = { input = true }\n\
+            "name = \"dev\"\nmemory = \"16GiB\"\nhome = true\nsound = { input = true }\n\
              [[share]]\npath = \"/Users/dyl/code\"\nread_only = true",
         )
         .unwrap();
@@ -436,8 +439,8 @@ mod tests {
         assert_eq!(
             config.hardware(&host),
             Hardware {
-                cpus: 12,
-                memory: 18 * GIB,
+                cpus: 10,
+                memory: 8 * GIB,
                 mac: config.mac(),
                 disk: "/Users/dyl/Library/Application Support/hypervisor/dev/disk.raw".into(),
                 shares: config.shares.clone(),
@@ -447,5 +450,37 @@ mod tests {
                 },
             }
         );
+    }
+    #[test]
+    fn hardware_memory_and_cpus() {
+        let host = |cpus| Host {
+            cpus,
+            memory: 24 * GIB,
+            maximum_guest_memory: 18 * GIB,
+        };
+        let hardware = |text: &str, cpus| {
+            let config = parse(&format!("name = \"dev\"\n{text}")).unwrap();
+            let hardware = config.hardware(&host(cpus));
+            (hardware.cpus, hardware.memory)
+        };
+        assert_eq!(hardware("", 12), (10, 18 * GIB));
+        assert_eq!(hardware("memory = \"32GiB\"", 2), (1, 18 * GIB));
+        assert_eq!(hardware("memory = \"2GiB\"", 1), (1, 2 * GIB));
+        let small = Host {
+            memory: 16 * GIB,
+            ..host(8)
+        };
+        let config = parse("name = \"dev\"").unwrap();
+        assert_eq!(config.hardware(&small).memory, 14 * GIB);
+    }
+
+    #[test]
+    fn home_is_a_boolean() {
+        assert!(!parse("name = \"dev\"").unwrap().home);
+        assert!(parse("name = \"dev\"\nhome = true").unwrap().home);
+        assert!(matches!(
+            parse("name = \"dev\"\nhome = \"dyl\""),
+            Err(Error::Toml(_))
+        ));
     }
 }

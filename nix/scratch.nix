@@ -111,7 +111,7 @@ in
     uid = 1000;
     home = "/home/scratch";
   };
-  hypervisor.homes = [ "scratch" ];
+  hypervisor.home = "scratch";
 
   # The stand-in for belmont's own service, which a check restarts.
   systemd.services.belmont = {
@@ -130,6 +130,7 @@ in
     util-linux
     coreutils
     procps
+    socat
   ];
 
   nix.enable = false;

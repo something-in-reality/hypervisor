@@ -1,8 +1,10 @@
-//! The control socket, `<directory>/control.sock`: how `plan`, `console` and other guests'
-//! hypervisors reach a running one. A request is one JSON line.
+//! The control socket, `<directory>/control.sock`: how `plan`, `console`, `connect` and other
+//! guests' hypervisors reach a running one. A request is one JSON line.
 
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, IoSlice, IoSliceMut, Read, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,6 +13,10 @@ use std::time::Duration;
 
 use hypervisor_core::memory::Peer;
 use hypervisor_core::plan::Running;
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::forward::{Listen, Listener};
@@ -22,6 +28,9 @@ pub enum Request {
     State,
     /// The connection becomes the serial console's byte stream.
     Console,
+    /// Answered with a connection to this vsock port in the guest, as a descriptor
+    /// (`send_descriptor`); closed without one when the guest does not answer.
+    Connect { port: u32 },
 }
 
 /// A listening control socket and its link in the running directory. Dropping it removes both.
@@ -60,7 +69,10 @@ pub fn serve(
         _ => {}
     }
     std::os::unix::fs::symlink(socket, &link)?;
-    Ok(Control { _listener: listener, link })
+    Ok(Control {
+        _listener: listener,
+        link,
+    })
 }
 
 impl Drop for Control {
@@ -92,6 +104,41 @@ pub fn request(socket: &Path, request: Request) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
+/// Sends `descriptor` over the Unix socket `socket`, as `SCM_RIGHTS` beside one byte.
+pub fn send_descriptor(socket: impl AsFd, descriptor: BorrowedFd<'_>) -> io::Result<()> {
+    let descriptors = [descriptor];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary = SendAncillaryBuffer::new(&mut space);
+    ancillary.push(SendAncillaryMessage::ScmRights(&descriptors));
+    rustix::net::sendmsg(
+        socket,
+        &[IoSlice::new(&[0])],
+        &mut ancillary,
+        SendFlags::empty(),
+    )?;
+    Ok(())
+}
+
+/// Receives the descriptor `send_descriptor` sent over the Unix socket `socket`.
+pub fn receive_descriptor(socket: impl AsFd) -> io::Result<OwnedFd> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+    let mut byte = [0];
+    rustix::net::recvmsg(
+        socket,
+        &mut [IoSliceMut::new(&mut byte)],
+        &mut ancillary,
+        RecvFlags::empty(),
+    )?;
+    ancillary
+        .drain()
+        .find_map(|message| match message {
+            RecvAncillaryMessage::ScmRights(mut descriptors) => descriptors.next(),
+            _ => None,
+        })
+        .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionRefused))
+}
+
 /// The running guest behind `socket`; `None` when nothing answers there.
 pub fn state(socket: &Path) -> Option<Running> {
     let stream = request(socket, Request::State).ok()?;
@@ -103,7 +150,9 @@ pub fn state(socket: &Path) -> Option<Running> {
 
 /// Every other running guest: each link in `running` but `name`'s whose hypervisor answers.
 pub fn peers(running: &Path, name: &str) -> Vec<Peer> {
-    let Ok(entries) = fs::read_dir(running) else { return Vec::new() };
+    let Ok(entries) = fs::read_dir(running) else {
+        return Vec::new();
+    };
     let mut peers: Vec<Peer> = entries
         .filter_map(|entry| {
             let entry = entry.ok()?;
@@ -112,7 +161,10 @@ pub fn peers(running: &Path, name: &str) -> Vec<Peer> {
                 return None;
             }
             let running = state(&entry.path())?;
-            Some(Peer { name: peer, memory: running.memory })
+            Some(Peer {
+                name: peer,
+                memory: running.memory,
+            })
         })
         .collect();
     peers.sort_by(|a, b| a.name.cmp(&b.name));
@@ -136,7 +188,7 @@ mod tests {
                 disk_size: None,
                 memory: None,
                 sound: Sound::default(),
-                home: Some("dyl".into()),
+                home: true,
                 shares: Vec::new(),
             },
             hardware: Hardware {
@@ -154,12 +206,17 @@ mod tests {
     /// Serves `State` with `running(name, memory)` at `<dir>/<name>.sock`.
     fn serve_state(dir: &Path, name: &str, memory: u64) -> Control {
         let answer = running(name, memory);
-        serve(&dir.join(format!("{name}.sock")), &dir.join("running"), name, move |request, mut stream| {
-            assert_eq!(request, Request::State);
-            let mut line = serde_json::to_vec(&answer).unwrap();
-            line.push(b'\n');
-            stream.write_all(&line).unwrap();
-        })
+        serve(
+            &dir.join(format!("{name}.sock")),
+            &dir.join("running"),
+            name,
+            move |request, mut stream| {
+                assert_eq!(request, Request::State);
+                let mut line = serde_json::to_vec(&answer).unwrap();
+                line.push(b'\n');
+                stream.write_all(&line).unwrap();
+            },
+        )
         .unwrap()
     }
 
@@ -167,8 +224,14 @@ mod tests {
     fn state_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let _control = serve_state(dir.path(), "dev", 8 << 30);
-        assert_eq!(state(&dir.path().join("dev.sock")), Some(running("dev", 8 << 30)));
-        assert_eq!(state(&dir.path().join("running/dev")), Some(running("dev", 8 << 30)));
+        assert_eq!(
+            state(&dir.path().join("dev.sock")),
+            Some(running("dev", 8 << 30))
+        );
+        assert_eq!(
+            state(&dir.path().join("running/dev")),
+            Some(running("dev", 8 << 30))
+        );
     }
 
     #[test]
@@ -207,12 +270,18 @@ mod tests {
         let stale = dir.path().join("gone.sock");
         drop(UnixListener::bind(&stale).unwrap());
         std::os::unix::fs::symlink(&stale, dir.path().join("running/gone")).unwrap();
-        std::os::unix::fs::symlink(dir.path().join("none.sock"), dir.path().join("running/none"))
-            .unwrap();
-        assert_eq!(peers(&dir.path().join("running"), "dev"), [Peer {
-            name: "work".into(),
-            memory: 12 << 30
-        }]);
+        std::os::unix::fs::symlink(
+            dir.path().join("none.sock"),
+            dir.path().join("running/none"),
+        )
+        .unwrap();
+        assert_eq!(
+            peers(&dir.path().join("running"), "dev"),
+            [Peer {
+                name: "work".into(),
+                memory: 12 << 30
+            }]
+        );
         assert_eq!(peers(&dir.path().join("missing"), "dev"), []);
     }
 

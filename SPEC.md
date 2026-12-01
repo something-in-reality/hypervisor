@@ -34,7 +34,10 @@ only as the first guest, used for parity in C1.
   what the headless goal does not need is deferred with its reason ("Deferred" below).
 - **The guest starts at login.** The owner logs in to macOS and is in the guest seconds later.
 - **Working files live on the guest's disk.** Shared folders are for exchange with Mac applications.
-  The guest's home appears on the Mac at `~/<name>` while the guest runs.
+  The guest's home appears on the Mac at `~/<name>` while the guest runs, as a volume named for the
+  guest.
+- **The Mac stays responsive while a guest is busy.** macOS keeps two cores and a memory reserve
+  ("Derived").
 
 ## Decisions
 
@@ -50,11 +53,16 @@ only as the first guest, used for parity in C1.
 - **One process per guest**, run by the launchd agent `local.hypervisor.<name>` in the login session,
   from `Hypervisor.app`, bundle identifier `local.hypervisor`. Windows, sound and permission prompts
   exist only in a login session.
-- **Three commands:**
+- **Four commands:**
   - `hypervisor run <cfg>` runs the guest, as the launchd job;
   - `hypervisor plan <cfg>` prints live, at restart or refused for each property of a candidate
     file, against the running guest ("starts" if none runs). It changes nothing;
-  - `hypervisor console <cfg>` attaches to the serial console.
+  - `hypervisor console <cfg>` attaches to the serial console;
+  - `hypervisor connect <cfg> [port]` joins its standard input and output to a guest vsock port
+    (default 22): `ssh -o ProxyCommand='hypervisor connect <cfg>' <user>@<name>`. It gets the
+    virtio-vsock connection's descriptor from the running hypervisor and copies the bytes itself:
+    no socket file, and no `nc` (macOS's caps ssh at about 270 MiB/s; handing ssh the descriptor
+    with `ProxyUseFdpass` is faster still, but ssh then prints a `TCP_NODELAY` error at each login).
 
   The running hypervisor re-reads its file when it changes: it compares the file's inode, size and
   modification time every 2 s, on the tick that also decides memory. belmont writes the file
@@ -62,24 +70,35 @@ only as the first guest, used for parity in C1.
   guest `<name>`" before anything is written, and only the running hypervisor can answer that.
   There is no apply verb and no reload signal.
 - **Derived, never configured:**
-  - CPU count: every core;
-  - memory ceiling: `maximumAllowedMemorySize`, 18,432 MiB here;
+  - CPU count: the Mac's cores less two, which macOS keeps (9 of 11 here). VZ exposes only a
+    count, so the reserve is the one lever there is;
+  - memory when `memory` is absent: the Mac's memory less the reserve of 2 GiB, at most
+    `maximumAllowedMemorySize` (18,432 MiB here). The same reserve bounds what all guests together
+    may hold (R3.3);
   - MAC address: `02` + sha256(name)[0..5], and C1's virtiofs tags: sha256(path)[0..36]. Both are
     belmont's formulas, so leases and mounts do not move;
   - EFI variables: recreated at each cold boot, kept across saved state;
   - machine identifier, the balloon target, and whether to restore.
 - **One host↔guest channel, virtio-vsock**, which the hypervisor always dials
   (`connectToPort:`); nothing in the guest dials the Mac. Each guest port is a systemd socket unit:
-  - 22: sshd (`sshd -i` per connection), reached on the Mac at `<directory>/ssh.sock`;
+  - 22: sshd (`sshd -i` per connection), reached on the Mac through `hypervisor connect`;
   - 1024: the agent, one process per connection, JSON lines on its standard input and output;
   - 445: the guest's home over SMB (E§G).
 
   Reaching the guest never uses a network address.
-- **Memory.** The ceiling is the Mac's maximum. The configured `memory` is a limit the balloon
-  enforces, live: the balloon's target is writable while the guest runs, and there is no hot-add
-  (E§A). At rest the target is the limit. Memory the guest used and freed is returned by lowering
-  the target to the guest's use plus 1 GiB until the balloon has taken the free pages, then
-  raising it again. Under pressure on the Mac the target is what the guest cannot free plus 1 GiB.
+- **Memory.** The machine has exactly the configured `memory`; the balloon only takes memory
+  away. Measured on VZ (2026-12-01): the balloon negotiates deflate-on-OOM, so what it holds stays
+  in the guest's `MemTotal` and shows as used, and the guest can take it back under pressure. A
+  ceiling at the Mac's maximum with the balloon holding the difference therefore gives a guest
+  whose tools see 18 GiB with 16 GiB used and whose limit is not enforced, so that design is
+  dropped. The balloon has three uses, all live (`targetVirtualMachineMemorySize`, set every 2 s
+  because a target set before the guest's driver is up is not kept; 1 GiB moves in about 5 s):
+  - returning memory the guest used and freed: once 1 GiB of it has built up, the target drops
+    to the guest's use plus 1 GiB until the balloon has taken the free pages, then rises again;
+  - giving way under pressure on the Mac: the target is what the guest cannot free plus 1 GiB;
+  - a limit below the machine's size: a lowered `memory`, or the two-guest rule (R3.3).
+
+  Raising `memory` above the size the machine started with applies at restart.
 - **Stopping saves the machine state when it can be restored, and otherwise shuts down cleanly.** VZ
   refuses to restore into different hardware (verified, E§C). So hardware changes apply at restart,
   and everything else survives hypervisor upgrades and Mac reboots.
@@ -96,9 +115,10 @@ only as the first guest, used for parity in C1.
 name = "work"                # required; ~/<name>. A change is refused.
 directory = "…"              # default ~/Library/Application Support/hypervisor/<name>. At restart.
 disk_size = "200GiB"         # <directory>/disk.raw grows to at least this; never shrinks. At restart.
-memory = "16GiB"             # limit; default the Mac's memory less the reserve. Live (R3.3).
+memory = "16GiB"             # default the Mac's memory less the reserve. Lowering is live; raising
+                             # above the size the machine started with is at restart.
 sound = { output = true, input = true }   # default both false. At restart.
-home = "dyl"                 # guest user whose home is mounted at ~/<name>; absent: none. Live.
+home = true                  # mount the guest's home at ~/<name>; the guest names the user. Live.
 
 [[share]]                    # a Mac directory, one virtiofs device under belmont's tag. At restart.
 path = "/Users/dyl/Downloads"
@@ -112,8 +132,7 @@ The directory holds:
 - `disk.raw`, `efi-variables`, `machine-identifier`;
 - `machine.vzsave`, the saved state, and `machine.json`, the hardware and disk it depends on;
 - `console.log`;
-- `control.sock`, the socket `plan`, `console` and other guests' hypervisors use;
-- `ssh.sock`, carried to the guest's sshd.
+- `control.sock`, the socket `plan`, `console`, `connect` and other guests' hypervisors use.
 
 The hypervisor logs to standard error; the launchd agent names the file.
 
@@ -126,11 +145,11 @@ and the procedure. Baselines are today's guest under vfkit (E§D).
 
 | | Requirement | Check |
 |---|---|---|
-| R1.1 | ssh reaches the guest over vsock without the relay | A: `time ssh -o ControlMaster=no -o ProxyCommand='nc -U <dir>/ssh.sock' g true` under 100 ms (today 1.5 s) |
+| R1.1 | ssh reaches the guest over vsock without the relay | A: `time ssh -o ControlMaster=no -o ProxyCommand='hypervisor connect <cfg>' g true` under 100 ms (today 1.5 s) |
 | R1.2 | That session is independent of anything belmont runs in the guest | A: a `while sleep 1; do date; done` session survives `systemctl restart belmont` in the guest |
 | R1.3 | Reaching the guest causes no "find devices on local networks" prompt | O: on a fresh install, ssh, the home mount and the forwards prompt nothing, and Hypervisor is absent from Privacy › Local Network |
 | R1.4 | vsock moves bulk data | A: `ssh g 'head -c 4G /dev/zero' >/dev/null` at 500 MiB/s or more |
-| R1.5 | The guest's home is at `~/<name>` while the guest runs, and is unmounted before it stops. A mount point holding Mac files is left alone and reported; a mount left by a killed run is cleared at start | A: a file written in the guest is readable at `~/<name>` within 1 s; after SIGTERM, `mount` lists no `~/<name>` and the empty mount point is gone |
+| R1.5 | The guest's home is at `~/<name>` while the guest runs, as the SMB share named `<name>` (so Finder labels it with the guest's name), and is unmounted before it stops. A mount point holding Mac files is left alone and reported; a mount left by a killed run is cleared at start | A: a file written in the guest is readable at `~/<name>` within 1 s; `mount` shows the share `<name>`; after SIGTERM, `mount` lists no `~/<name>` and the empty mount point is gone |
 | R1.6 | At login the guest is there within seconds | O: log in; the guest's window is full screen with the session as left within 10 s of the desktop appearing. A: `run` to the agent's first message at most 5 s from saved state and 10 s cold, with vfkit's cold boot reported beside it |
 | R1.7 | A serial console reaches a login prompt with the display, network and agent down; it is also written to `console.log` | A: with niri stopped and the interface down, `hypervisor console` shows `login:` and the login succeeds |
 | R1.8 | A guest panic recovers alone | A: after `echo c > /proc/sysrq-trigger`, a new boot ID within 60 s, and `systemctl is-system-running` answers `running` |
@@ -149,7 +168,7 @@ and the procedure. Baselines are today's guest under vfkit (E§D).
 
 | | Requirement | Check |
 |---|---|---|
-| R3.1 | The guest grows to its limit | A: with `memory = "16GiB"`, `free -b` total within 1% of 16 GiB (less the agent-reported balloon size if deflate-on-OOM is negotiated) |
+| R3.1 | The guest has its configured memory | A: with `memory = "16GiB"`, `lsmem` reports 16 GiB online; `free -b` total is reported beside it (the kernel's own reservation keeps it 2 to 4% lower, so the earlier 1% bound on `free` cannot hold on any Linux guest) |
 | R3.2 | Freed memory returns to the Mac | A: after `stress-ng --vm 1 --vm-bytes 10G -t 60s`, the footprint of this guest's VZ XPC process falls 7 GiB or more within 60 s, and `kern.memorystatus_vm_pressure_level` is 1 |
 | R3.3 | Guests share the Mac. Each running guest's effective limit is min(its `memory`, the Mac's memory − 2 GiB − the other running guests' effective limits). A guest whose full limit does not fit runs at the remainder, and grows back live when another stops. Start is refused below 2 GiB. Guests find each other through links `~/Library/Application Support/hypervisor/running/<name>` to their control sockets; unreachable links are ignored | A: two scratch guests with limits 12 and 8 GiB; the second runs at 4 GiB, `plan` shows `memory 8GiB -> 4GiB reduced: <first> holds 12GiB`, and it is at 8 GiB within 5 s of the first stopping |
 | R3.4 | Under pressure on the Mac, a guest gives way to what it cannot free, never further | A: with 8 GiB anonymous in the guest, push the Mac to pressure level 2; the target falls within 30 s, with no guest OOM, and recovers after |
@@ -250,9 +269,9 @@ VZ exposes only `CPUCount`, so macOS places the virtual CPUs on performance and 
 
 | | Requirement | Check |
 |---|---|---|
-| R13.1 | Every core | A: `nproc` equals the Mac's `hw.ncpu` |
+| R13.1 | Every core but the two macOS keeps | A: `nproc` equals the Mac's `hw.ncpu` less 2 |
 | R13.2 | Single-thread work within 15% of the Mac | A: SHA-256 of 2 GiB at most 1.15 times the Mac's time (today 0.74 s against 0.67 s) |
-| R13.3 | All-core work within 15% of the Mac; a shortfall is reported, since no API can change it | A: `openssl speed -multi <n> sha256` at least 85% of the Mac's |
+| R13.3 | Work on all of the guest's cores within 15% of the Mac at the same thread count; a shortfall is reported, since no API can change it | A: `openssl speed -multi <nproc> sha256` at least 85% of the Mac's with the same `<nproc>` |
 | R13.4 | x86-64 binaries run through Rosetta | A: `nix run nixpkgs#legacyPackages.x86_64-linux.hello` prints `Hello, world!` |
 | R13.5 | KVM works in the guest (`isNestedVirtualizationSupported` is true here) | A: a minimal `nixosTest` passes with KVM |
 | R13.6 | The Mac's camera is a video device in the guest: AVFoundation, frames over vsock, `v4l2loopback` | A: `ffmpeg -f v4l2 -i /dev/video0 -frames:v 1 x.jpg` gives 1280×720. O: the camera light is on only while it is read |
@@ -278,7 +297,7 @@ VZ exposes only `CPUCount`, so macOS places the virtual CPUs on performance and 
 |---|---|---|
 | `core` | `Config::parse`; `Config::hardware() -> Hardware` (`Eq`, what saved state depends on); the derivations (MAC, tag, `memory::effective`); `plan(Option<&Running>, &Config, &Host, &[Peer]) -> Plan`, `Plan: Display` (R8.2); `memory::Controller::target`, evaluated every 2 s; `protocol::{ToGuest, ToHost}` as JSON lines | Linux and Mac |
 | `vz` | `Machine::{start, save, request_stop, stop, set_memory, connect}` over objc2-virtualization; `host()`, `pressure()` | Mac |
-| `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick), `plan`, `console`; the control socket, forwards, the home mount, the console | Mac (its modules but `run` are tested on Linux) |
+| `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick), `plan`, `console`, `connect`; the control socket, the loopback forward for SMB, the home mount, the console | Mac (its modules but `run` are tested on Linux) |
 | `agent` | The guest side of `protocol`: memory figures and the clock | Linux |
 | `harness` | The `hypervisor-test` binary | Mac |
 
@@ -316,7 +335,7 @@ so `rg 'expect\(unsafe_code'` is the review list.
   - the agent, on vsock port 1024;
   - sshd on vsock port 22 (a socket unit of its own, `sshd -i` per connection);
   - the home export (smbd on 127.0.0.1:445 behind `systemd-socket-proxyd` on vsock port 445, E§G),
-    for the users in its one option, `hypervisor.homes`;
+    as the share named for the guest's host name, for the user in its one option, `hypervisor.home`;
   - kernel modules (the vsock transport, virtiofs, the balloon, `virtio_snd`);
   - with their checkpoints: share mounts, the SSD udev rule, `fstrim`, Rosetta.
 
@@ -344,11 +363,13 @@ its checks.
 
 ### Deferred, with the reason
 
-- **`[[forward]]`, and R11.3**: ssh has `ssh.sock` and the home has its own loopback listener, both
-  derived; no other forward is needed until LAN ports (C10).
+- **`[[forward]]`, and R11.3**: ssh has `hypervisor connect` and the home has its own loopback
+  listener, both derived; no other forward is needed until LAN ports (C10).
 - **Live shares (R8.3's share, R10)**: C1 keeps belmont's one device per share so `dev` boots
   unchanged; C8 replaces them with one device and makes shares live.
 - **E-mem**: it needs a custom balloon device; the stock balloon with the reclaim above meets R3.2.
+- **Raising `memory` live**: no hot-add, and a balloon held under a higher ceiling is not a limit
+  (see "Memory"); it applies at restart, which saved state makes cheap for everything but the size.
 - **`hypervisor.log`**: standard error is the log; launchd names the file.
 - **Clipboard without a window (C7)**: data-control needs a Wayland compositor in the guest. In
   a terminal the clipboard is the terminal's (OSC 52), which needs nothing from the hypervisor.

@@ -46,7 +46,8 @@ fn handle(request: ToGuest) -> Result<ToHost, String> {
     }
 }
 
-/// `MemTotal`, `MemFree` and `MemAvailable` of `/proc/meminfo`'s text, in bytes.
+/// `MemTotal`, `MemFree`, `MemAvailable` and `Balloon` of `/proc/meminfo`'s text, in bytes. A
+/// kernel without the `Balloon` line reports none.
 fn meminfo(text: &str) -> Result<GuestMemory, String> {
     let field = |name: &str| -> Result<u64, String> {
         text.lines()
@@ -59,6 +60,7 @@ fn meminfo(text: &str) -> Result<GuestMemory, String> {
         total: field("MemTotal")?,
         free: field("MemFree")?,
         available: field("MemAvailable")?,
+        balloon: field("Balloon").unwrap_or(0),
     })
 }
 
@@ -71,13 +73,15 @@ mod tests {
         let text = "MemTotal:        2014340 kB\n\
                     MemFree:          123456 kB\n\
                     MemAvailable:    1500000 kB\n\
-                    Buffers:            4096 kB\n";
+                    Buffers:            4096 kB\n\
+                    Balloon:            8192 kB\n";
         assert_eq!(
             meminfo(text),
             Ok(GuestMemory {
                 total: 2014340 * 1024,
                 free: 123456 * 1024,
                 available: 1500000 * 1024,
+                balloon: 8192 * 1024,
             })
         );
         assert_eq!(

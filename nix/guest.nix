@@ -9,14 +9,14 @@ self:
 }:
 let
   agent = self.packages.${pkgs.stdenv.hostPlatform.system}.hypervisor-agent;
-  inherit (config.hypervisor) homes;
+  user = config.hypervisor.home;
   sshd = config.services.openssh;
 in
 {
-  options.hypervisor.homes = lib.mkOption {
-    type = lib.types.listOf lib.types.str;
-    default = [ ];
-    description = "The users whose homes the Mac may mount, each as the SMB share named for the user.";
+  options.hypervisor.home = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = null;
+    description = "The user whose home the Mac mounts, as the SMB share named for the guest's host name.";
   };
 
   config = lib.mkMerge [
@@ -79,9 +79,9 @@ in
       };
     }
 
-    (lib.mkIf (homes != [ ]) {
-      # Each listed user's home as the SMB 3 share named for the user, on loopback alone, every
-      # connection a guest's and every file operation as that user.
+    (lib.mkIf (user != null) {
+      # The user's home as the SMB 3 share named for the host, on loopback alone, every connection
+      # a guest's and every file operation as that user.
       services.samba = {
         enable = true;
         nmbd.enable = false;
@@ -109,18 +109,18 @@ in
             "veto files" = "/.DS_Store/";
             "delete veto files" = "yes";
           };
-        }
-        // lib.genAttrs homes (user: {
-          path = config.users.users.${user}.home;
-          "read only" = "no";
-          "guest ok" = "yes";
-          "guest only" = "yes";
-          "force user" = user;
-          "force group" = config.users.users.${user}.group;
-          # Names as ext4 holds them, without a search for another case.
-          "case sensitive" = "yes";
-          browseable = "no";
-        });
+          ${config.networking.hostName} = {
+            path = config.users.users.${user}.home;
+            "read only" = "no";
+            "guest ok" = "yes";
+            "guest only" = "yes";
+            "force user" = user;
+            "force group" = config.users.users.${user}.group;
+            # Names as ext4 holds them, without a search for another case.
+            "case sensitive" = "yes";
+            browseable = "no";
+          };
+        };
       };
 
       # vsock port 445 proxied to smbd on 127.0.0.1:445.

@@ -35,26 +35,32 @@ pub struct HostMemory {
 /// The guest's `/proc/meminfo`, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestMemory {
-    /// `MemTotal`: the ceiling less what the balloon holds.
+    /// `MemTotal`: the ceiling less the kernel's own reservation. The balloon does not lower it.
     pub total: u64,
     /// `MemFree`
     pub free: u64,
     /// `MemAvailable`
     pub available: u64,
+    /// `Balloon`: what the balloon holds, which is neither free nor the guest's use.
+    #[serde(default)]
+    pub balloon: u64,
 }
 
 /// Decides the balloon's target, the memory the guest has, every 2 s.
 ///
+/// The guest has `total - balloon`. It uses that less `free`, and cannot free that less
+/// `available`.
+///
 /// - At rest the target is the limit, so the guest has all of its memory at once.
 /// - Memory the guest used and then freed is still held on the Mac. Once `RECLAIM` of it has
-///   built up (the peak of `total - free` since the last reclaim, less its present value), the
+///   built up (the peak of the guest's use since the last reclaim, less its present value), the
 ///   target drops to what the guest uses plus `HEADROOM` until the balloon has taken the free
 ///   pages, which returns them to the Mac; then it is the limit again.
 /// - While the Mac is under pressure (level 2 or more) the target is what the guest cannot
-///   free (`total - available`) plus `HEADROOM`, never below `MINIMUM` and never above the limit.
+///   free plus `HEADROOM`, never below `MINIMUM` and never above the limit.
 #[derive(Debug, Default)]
 pub struct Controller {
-    /// The peak of `total - free` since the last reclaim.
+    /// The peak of the guest's use since the last reclaim.
     peak: u64,
     /// The target of the reclaim under way.
     reclaim: Option<u64>,
@@ -63,28 +69,29 @@ pub struct Controller {
 impl Controller {
     pub const HEADROOM: u64 = GIB;
     pub const RECLAIM: u64 = GIB;
-    /// How close `total` comes to a reclaim's target before the reclaim ends.
+    /// How close what the guest has comes to a reclaim's target before the reclaim ends.
     const CAUGHT_UP: u64 = 256 * MIB;
 
     /// The target for this tick.
     pub fn target(&mut self, host: HostMemory, guest: GuestMemory, limit: u64) -> u64 {
         let clamp = |target: u64| target.clamp(MINIMUM.min(limit), limit);
-        let used = guest.total.saturating_sub(guest.free);
+        let has = guest.total.saturating_sub(guest.balloon);
+        let used = has.saturating_sub(guest.free);
         if host.pressure >= 2 {
             self.reclaim = None;
             self.peak = used;
-            return clamp(guest.total.saturating_sub(guest.available) + Self::HEADROOM);
+            return clamp(has.saturating_sub(guest.available) + Self::HEADROOM);
         }
         self.peak = self.peak.max(used);
         match self.reclaim {
-            Some(target) if guest.total > target + Self::CAUGHT_UP && used <= target => target,
+            Some(target) if has > target + Self::CAUGHT_UP && used <= target => target,
             Some(_) => {
                 self.reclaim = None;
                 self.peak = used;
                 limit
             }
             None if self.peak - used >= Self::RECLAIM => {
-                let target = clamp(used + Self::HEADROOM);
+                let target = (used + Self::HEADROOM).min(limit);
                 self.reclaim = Some(target);
                 target
             }
@@ -108,12 +115,15 @@ mod tests {
         }
     }
 
-    /// A guest with `total`, of which it uses `used` and could free all but `fixed`.
-    fn guest(total: u64, used: u64, fixed: u64) -> GuestMemory {
+    /// A guest that has `has` under an 18 GiB ceiling, uses `used` of it and could free all but
+    /// `fixed`.
+    fn guest(has: u64, used: u64, fixed: u64) -> GuestMemory {
+        let total = 18 * GIB;
         GuestMemory {
             total,
-            free: total - used,
-            available: total - fixed,
+            free: has - used,
+            available: has - fixed,
+            balloon: total - has,
         }
     }
 
@@ -161,6 +171,15 @@ mod tests {
         for total in [8 * GIB, LIMIT, LIMIT, LIMIT] {
             assert_eq!(tick(guest(total, 2 * GIB, GIB)), LIMIT);
         }
+    }
+
+    #[test]
+    fn reclaim_goes_below_the_minimum() {
+        let mut controller = Controller::default();
+        let limit = 2 * GIB;
+        let mut tick = |guest| controller.target(NORMAL, guest, limit);
+        assert_eq!(tick(guest(limit, 3 * GIB / 2, GIB / 4)), limit);
+        assert_eq!(tick(guest(limit, GIB / 2, GIB / 4)), 3 * GIB / 2);
     }
 
     #[test]

@@ -23,12 +23,23 @@ enum Command {
     Plan { configuration: PathBuf },
     /// Attach to the guest's serial console; Control-] detaches.
     Console { configuration: PathBuf },
+    /// Join standard input and output to a vsock port in the guest: `ssh -o
+    /// ProxyCommand='hypervisor connect <file>' <user>@<name>`.
+    Connect {
+        configuration: PathBuf,
+        /// The vsock port in the guest; sshd listens on 22.
+        #[arg(default_value_t = 22)]
+        port: u32,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
     #[error("`{path}`: {source}")]
-    File { path: PathBuf, source: std::io::Error },
+    File {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error(transparent)]
     Config(#[from] hypervisor_core::config::Error),
     #[cfg(target_os = "macos")]
@@ -38,6 +49,8 @@ enum Error {
     Runs(String),
     #[error("guest `{0}` does not run")]
     Stopped(String),
+    #[error("guest `{name}` does not answer on vsock port {port}")]
+    Unanswered { name: String, port: u32 },
     #[error("{0}")]
     Refused(String),
     #[error("the home directory is unknown; set `HOME`")]
@@ -46,7 +59,10 @@ enum Error {
 
 /// Wraps an I/O error with the path it concerns.
 fn file(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
-    move |source| Error::File { path: path.to_owned(), source }
+    move |source| Error::File {
+        path: path.to_owned(),
+        source,
+    }
 }
 
 /// The configuration in the file at `path`, and the user's home directory.
@@ -72,6 +88,24 @@ fn main() -> ExitCode {
                 .map_err(|_| Error::Stopped(config.name.clone()))?;
             console::join(stream).map_err(file(&socket))?;
             Ok(ExitCode::SUCCESS)
+        }),
+        Command::Connect {
+            configuration,
+            port,
+        } => read(&configuration).and_then(|(config, _)| {
+            let stream =
+                control::request(&config.control_socket(), control::Request::Connect { port })
+                    .map_err(|_| Error::Stopped(config.name.clone()))?;
+            let guest = control::receive_descriptor(&stream).map_err(|_| Error::Unanswered {
+                name: config.name,
+                port,
+            })?;
+            // ssh's side is standard input and output; the command ends with the guest's stream.
+            std::thread::scope(|scope| {
+                scope.spawn(|| forward::copy(std::io::stdin(), &guest));
+                forward::copy(&guest, std::io::stdout());
+                std::process::exit(0)
+            })
         }),
     };
     result.unwrap_or_else(|error| {

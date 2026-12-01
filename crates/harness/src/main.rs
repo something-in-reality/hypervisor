@@ -27,6 +27,9 @@ type Env = [(&'static str, OsString)];
 /// The least free memory, in percent, at which a scratch guest starts (SPEC rule 3).
 const MINIMUM_FREE: u32 = 25;
 
+/// The scratch guest's name: its host name, its home's SMB share and its mount point `~/scratch`.
+const NAME: &str = "scratch";
+
 #[derive(Parser)]
 struct Cli {
     #[command(subcommand)]
@@ -108,6 +111,11 @@ fn execute(args: Run) -> Result<bool> {
     let all = read_checks(&checks_dir)?;
     let checks = select(&all, &args.names)?;
 
+    let mount_point = Path::new(&std::env::var_os("HOME").ok_or("`HOME` is not set")?).join(NAME);
+    if mount_point.symlink_metadata().is_ok() {
+        return Err(format!("`{}` exists", mount_point.display()).into());
+    }
+
     let free = free_memory()?;
     if free < MINIMUM_FREE {
         return Err(format!("free memory {free}% is below {MINIMUM_FREE}%").into());
@@ -122,7 +130,7 @@ fn execute(args: Run) -> Result<bool> {
         ("CFG", run.join("scratch.toml").into()),
         ("DIR", run.join("guest").into()),
         ("RUN", run.clone().into()),
-        ("NAME", format!("scratch-{id}").into()),
+        ("NAME", NAME.into()),
         (
             "GUEST",
             format!("ssh -F {} scratch", run.join("ssh_config").display()).into(),
