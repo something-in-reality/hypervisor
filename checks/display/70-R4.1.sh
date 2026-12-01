@@ -14,7 +14,7 @@ sleep 5
 outputs=$(guest "NIRI_SOCKET=\$(ls /run/user/1000/niri.*.sock | head -1) runuser -u scratch -- niri msg outputs 2>&1" || true)
 echo "$outputs"
 grep -E "^(gpu|display) " "$RUN/hypervisor.log" | tail -6 || true
-window=$(sed -n 's/^gpu: display \([0-9]*x[0-9]*\),.*/\1/p' "$RUN/hypervisor.log" | tail -1)
+window=$(sed -n 's/^gpu: display 0 \([0-9]*x[0-9]*\),.*/\1/p' "$RUN/hypervisor.log" | tail -1)
 mode=$(echo "$outputs" | sed -n 's/^ *Current mode: \([0-9]*x[0-9]*\).*/\1/p' | head -1)
 scale=$(echo "$outputs" | sed -n 's/^ *Scale: \([0-9.]*\).*/\1/p' | head -1)
 measured "window ${window:-?}; niri ${mode:-no output} at scale ${scale:-?}"

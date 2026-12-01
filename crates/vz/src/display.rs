@@ -162,6 +162,11 @@ impl Presented {
 }
 
 impl Screens {
+    /// The number of displays.
+    pub fn count(&self) -> usize {
+        self.0.screens.len()
+    }
+
     /// The size of display `index`.
     pub fn size(&self, index: usize) -> Display {
         *self.0.screens[index].size.lock().unwrap()

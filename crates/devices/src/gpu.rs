@@ -138,21 +138,23 @@ struct Stats {
     transfer_max: Duration,
 }
 
-/// Shows a flushed frame of the scanout.
-type Present<P> = Box<dyn FnMut(Frame<'_, P>)>;
+/// Shows a flushed frame of a scanout.
+type Present<P> = Box<dyn FnMut(usize, Frame<'_, P>)>;
 
 pub struct Gpu<P: Pixels = Vec<u8>> {
     rutabaga: Rutabaga,
-    display: Display,
+    /// The scanouts' sizes.
+    displays: Vec<Display>,
     images: HashMap<u32, Image<P>>,
     /// Blob resources: their size, and their offset in the host-visible region while mapped.
     blobs: HashMap<u32, (u64, Option<u64>)>,
-    scanout: u32,
+    /// The resource each scanout shows, 0 for none.
+    scanouts: Vec<u32>,
     stats: Stats,
-    /// When `<capture>/capture` exists at a flush of the scanout, the frame is written to
+    /// When `<capture>/capture` exists at a flush of scanout 0, the frame is written to
     /// `<capture>/scanout.png` and the file removed.
     capture: Option<PathBuf>,
-    /// Shows each flushed frame of the scanout.
+    /// Shows each flushed frame of a scanout.
     present: Present<P>,
 }
 
@@ -160,13 +162,13 @@ pub struct Gpu<P: Pixels = Vec<u8>> {
 const PAGE: u64 = 16 << 10;
 
 impl<P: Pixels> Gpu<P> {
-    /// A device with one scanout of `display` and the Venus capset. `present` shows each
-    /// flushed frame of the scanout; `fence` is called, from the renderer's threads, for each
-    /// signalled fence.
+    /// A device with one scanout per display and the Venus capset. `present` shows each flushed
+    /// frame of a scanout; `fence` is called, from the renderer's threads, for each signalled
+    /// fence.
     pub fn new(
-        display: Display,
+        displays: Vec<Display>,
         capture: Option<PathBuf>,
-        present: impl FnMut(Frame<'_, P>) + 'static,
+        present: impl FnMut(usize, Frame<'_, P>) + 'static,
         fence: impl Fn(Fence) + Send + Sync + 'static,
     ) -> Result<Gpu<P>, Error> {
         let handler = RutabagaFenceHandler::new(move |f: RutabagaFence| {
@@ -192,10 +194,10 @@ impl<P: Pixels> Gpu<P> {
         .map_err(|error| Error::Gpu(format!("rutabaga: {error}")))?;
         Ok(Gpu {
             rutabaga,
-            display,
+            scanouts: vec![0; displays.len()],
+            displays,
             images: HashMap::new(),
             blobs: HashMap::new(),
-            scanout: 0,
             stats: Stats {
                 since: Instant::now(),
                 flushes: 0,
@@ -208,10 +210,12 @@ impl<P: Pixels> Gpu<P> {
         })
     }
 
-    /// Sets the scanout's size and returns the configuration space that tells the guest
+    /// Sets scanout `index`'s size and returns the configuration space that tells the guest
     /// (`VIRTIO_GPU_EVENT_DISPLAY`).
-    pub fn resize(&mut self, display: Display) -> Vec<u8> {
-        self.display = display;
+    pub fn resize(&mut self, index: usize, display: Display) -> Vec<u8> {
+        if let Some(slot) = self.displays.get_mut(index) {
+            *slot = display;
+        }
         let mut bytes = self.config();
         bytes[..4].copy_from_slice(&EVENT_DISPLAY.to_le_bytes());
         bytes
@@ -220,7 +224,7 @@ impl<P: Pixels> Gpu<P> {
     /// The configuration space's bytes.
     pub fn config(&self) -> Vec<u8> {
         config {
-            num_scanouts: 1,
+            num_scanouts: self.displays.len() as u32,
             num_capsets: self.rutabaga.get_num_capsets(),
             blob_alignment: PAGE as u32,
             ..Default::default()
@@ -284,23 +288,26 @@ impl<P: Pixels> Gpu<P> {
                     hdr: reply(RESP_OK_DISPLAY_INFO, hdr),
                     ..Default::default()
                 };
-                info.pmodes[0] = display_one {
-                    r: rect {
-                        x: 0,
-                        y: 0,
-                        width: self.display.pixels.0,
-                        height: self.display.pixels.1,
-                    },
-                    enabled: 1,
-                    flags: 0,
-                };
+                for (mode, display) in info.pmodes.iter_mut().zip(&self.displays) {
+                    *mode = display_one {
+                        r: rect {
+                            x: 0,
+                            y: 0,
+                            width: display.pixels.0,
+                            height: display.pixels.1,
+                        },
+                        enabled: 1,
+                        flags: 0,
+                    };
+                }
                 Ok(now(info.as_bytes().to_vec()))
             }
             CMD_GET_EDID => {
                 let (c, _) = parse::<get_edid>(body)?;
-                if c.scanout != 0 {
-                    return Err(RESP_ERR_INVALID_SCANOUT_ID);
-                }
+                let display = *self
+                    .displays
+                    .get(c.scanout as usize)
+                    .ok_or(RESP_ERR_INVALID_SCANOUT_ID)?;
                 let mut response = resp_edid {
                     hdr: reply(RESP_OK_EDID, hdr),
                     size: 128,
@@ -308,7 +315,7 @@ impl<P: Pixels> Gpu<P> {
                     edid: [0; 1024],
                 };
                 response.edid[..128]
-                    .copy_from_slice(&edid(self.display.pixels, self.display.millimetres));
+                    .copy_from_slice(&edid(display.pixels, display.millimetres));
                 Ok(now(response.as_bytes().to_vec()))
             }
             CMD_GET_CAPSET_INFO => {
@@ -362,23 +369,27 @@ impl<P: Pixels> Gpu<P> {
                         .unref_resource(c.resource_id)
                         .map_err(|_| RESP_ERR_INVALID_RESOURCE_ID)?;
                 }
-                if self.scanout == c.resource_id {
-                    self.scanout = 0;
+                for shown in &mut self.scanouts {
+                    if *shown == c.resource_id {
+                        *shown = 0;
+                    }
                 }
                 nodata()
             }
             CMD_SET_SCANOUT => {
                 let (c, _) = parse::<set_scanout>(body)?;
-                if c.scanout_id != 0 {
-                    return Err(RESP_ERR_INVALID_SCANOUT_ID);
-                }
-                self.scanout = c.resource_id;
+                *self
+                    .scanouts
+                    .get_mut(c.scanout_id as usize)
+                    .ok_or(RESP_ERR_INVALID_SCANOUT_ID)? = c.resource_id;
                 nodata()
             }
             CMD_RESOURCE_FLUSH => {
                 let (c, _) = parse::<resource_flush>(body)?;
-                if c.resource_id == self.scanout {
-                    self.flushed();
+                for index in 0..self.scanouts.len() {
+                    if self.scanouts[index] == c.resource_id {
+                        self.flushed(index);
+                    }
                 }
                 nodata()
             }
@@ -390,7 +401,7 @@ impl<P: Pixels> Gpu<P> {
                     .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
                 let start = Instant::now();
                 transfer(image, &c, memory)?;
-                if c.resource_id == self.scanout {
+                if self.scanouts.contains(&c.resource_id) {
                     let took = start.elapsed();
                     self.stats.transfers += 1;
                     self.stats.transfer += took;
@@ -563,10 +574,11 @@ impl<P: Pixels> Gpu<P> {
         Err(RESP_ERR_UNSPEC)
     }
 
-    /// Counts a flush of the scanout, reports every 5 s, and captures the frame when asked.
-    fn flushed(&mut self) {
-        if let Some(image) = self.images.get(&self.scanout) {
-            (self.present)(Frame {
+    /// Shows a flush of scanout `index`, counts it, reports every 5 s, and captures scanout 0's
+    /// frame when asked.
+    fn flushed(&mut self, index: usize) {
+        if let Some(image) = self.images.get(&self.scanouts[index]) {
+            (self.present)(index, Frame {
                 width: image.width,
                 height: image.height,
                 format: image.format,
@@ -593,12 +605,12 @@ impl<P: Pixels> Gpu<P> {
                 transfer_max: Duration::ZERO,
             };
         }
-        let Some(directory) = &self.capture else {
+        let Some(directory) = self.capture.as_ref().filter(|_| index == 0) else {
             return;
         };
         let request = directory.join("capture");
         if fs::remove_file(&request).is_ok()
-            && let Some(image) = self.images.get(&self.scanout)
+            && let Some(image) = self.images.get(&self.scanouts[0])
             && let Err(error) = png(image, &directory.join("scanout.png"))
         {
             eprintln!("gpu: capture: {error}");

@@ -148,11 +148,11 @@ define_class!(
 );
 
 impl GpuDevice {
-    /// The device presenting into `screens`' first display, or offscreen at the size
+    /// The device with one scanout per display of `screens`, or one offscreen at the size
     /// `HYPERVISOR_GPU` gives; `None` with neither.
     pub(crate) fn new(screens: Option<Screens>) -> Result<Option<Retained<Self>>, Error> {
-        let display = match &screens {
-            Some(screens) => screens.size(0),
+        let displays = match &screens {
+            Some(screens) => (0..screens.count()).map(|index| screens.size(index)).collect(),
             None => {
                 let Ok(size) = std::env::var("HYPERVISOR_GPU") else {
                     return Ok(None);
@@ -165,10 +165,10 @@ impl GpuDevice {
                         message: format!("`HYPERVISOR_GPU` is `{size}`, not `<width>x<height>`"),
                     })?;
                 // An offscreen scanout on a 254 ppi panel, as the Mac's built-in display.
-                Display {
+                vec![Display {
                     pixels,
                     millimetres: (pixels.0 / 10, pixels.1 / 10),
-                }
+                }]
             }
         };
         let capture = std::env::var_os("HYPERVISOR_GPU_CAPTURE").map(PathBuf::from);
@@ -188,14 +188,14 @@ impl GpuDevice {
         };
         let present = {
             let screens = screens.clone();
-            move |frame: Frame<'_, FrameBuffer>| {
+            move |index, frame: Frame<'_, FrameBuffer>| {
                 if let Some(screens) = &screens {
-                    screens.present(0, frame);
+                    screens.present(index, frame);
                 }
             }
         };
         let gpu =
-            Gpu::new(display, capture, present, on_fence).map_err(|error| Error::Framework {
+            Gpu::new(displays, capture, present, on_fence).map_err(|error| Error::Framework {
                 operation: "gpu",
                 message: error.to_string(),
             })?;
@@ -211,21 +211,23 @@ impl GpuDevice {
             unsafe { msg_send![super(Self::alloc().set_ivars(ivars)), init] };
         if let Some(screens) = screens {
             let device = Arc::new(OnQueue(this.clone()));
-            let queue = this.ivars().queue.clone();
-            screens.on_resize(0, move |size| {
-                let device = Arc::clone(&device);
-                queue.exec_async(move || device.0.resize(size));
-            });
+            for index in 0..screens.count() {
+                let (device, queue) = (Arc::clone(&device), this.ivars().queue.clone());
+                screens.on_resize(index, move |size| {
+                    let device = Arc::clone(&device);
+                    queue.exec_async(move || device.0.resize(index, size));
+                });
+            }
         }
         Ok(Some(this))
     }
 
-    /// Gives the scanout `size` pixels and tells the guest.
-    fn resize(&self, size: Display) {
+    /// Gives scanout `index` the new size and tells the guest.
+    fn resize(&self, index: usize, size: Display) {
         let ivars = self.ivars();
-        let config = ivars.gpu.borrow_mut().resize(size);
+        let config = ivars.gpu.borrow_mut().resize(index, size);
         eprintln!(
-            "gpu: display {}x{}, {}x{} mm",
+            "gpu: display {index} {}x{}, {}x{} mm",
             size.pixels.0, size.pixels.1, size.millimetres.0, size.millimetres.1
         );
         let Some(device) = &*ivars.device.borrow() else {
