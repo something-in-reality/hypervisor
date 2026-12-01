@@ -313,10 +313,10 @@ so `rg 'expect\(unsafe_code'` is the review list.
 
 **Packaging.**
 - `nix build .#hypervisor` (aarch64-darwin, `apple-sdk_27`) produces an unsigned `Hypervisor.app`.
-- `nix run .#install -- identity <directory>` creates the self-signed certificate and its key, once.
-- `nix run .#install -- --key <file> --cert <file>` places the app at `~/Applications/Hypervisor.app`
-  and signs it with nixpkgs' `rcodesign`, with R2.3's entitlements and an Info.plist carrying the
-  usage descriptions and the version.
+- `nix run .#install` (the package `hypervisor-install`) creates the self-signed certificate and
+  its key when missing, in `~/Library/Application Support/hypervisor/identity/`, and places the app
+  at `~/Applications/Hypervisor.app` signed with nixpkgs' `rcodesign`, with R2.3's entitlements and
+  an Info.plist carrying the usage descriptions and the version. It asks nothing and is idempotent.
 - The key never enters the store.
 
 **Boundaries.**

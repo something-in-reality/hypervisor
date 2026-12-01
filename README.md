@@ -67,14 +67,14 @@ the guest frees. Stopping (`SIGTERM`) unmounts the guest's home and saves the ma
 ## Install
 
 ```sh
-nix run .#install -- identity ~/.config/hypervisor           # once: the self-signed certificate and its key
-nix run .#install -- --key ~/.config/hypervisor/key.pem --cert ~/.config/hypervisor/cert.pem
+nix run .#install
 ```
 
-That places `~/Applications/Hypervisor.app`, signed so that every later build has the same
-designated requirement and macOS permissions are granted once. The guest imports
-`nixosModules.guest` (sshd, the agent and the home export, each on virtio-vsock) and sets
-`hypervisor.home = "<user>"`.
+That creates the signing identity (a self-signed certificate and its key, in files under
+`~/Library/Application Support/hypervisor/identity/`) when it is missing, and places
+`~/Applications/Hypervisor.app` signed with it, so that every later build has the same designated
+requirement and macOS permissions are granted once. The guest imports `nixosModules.guest` (sshd,
+the agent and the home export, each on virtio-vsock) and sets `hypervisor.home = "<user>"`.
 
 ## Development
 

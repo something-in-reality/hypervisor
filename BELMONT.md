@@ -6,29 +6,63 @@ changed in belmont.
 
 ## The interface belmont needs
 
-Per guest on a Mac:
+**Flake outputs** (input `hypervisor`, this repository):
+- `packages.aarch64-darwin.hypervisor`: the unsigned bundle, `$out/Applications/Hypervisor.app`.
+  Never run from the store: macOS grants the virtualization entitlement only to the signed copy.
+- `packages.aarch64-darwin.hypervisor-install`: `bin/hypervisor-install`, the one command that
+  installs and signs (below).
+- `nixosModules.guest`: the guest side, with the option `hypervisor.home`.
+- `packages.aarch64-linux.hypervisor-agent`: used by the guest module; nothing to do.
+
+**Once per activation on the Mac, as the owner's user** (not root; idempotent, asks nothing,
+no keychain): `hypervisor-install`. It creates the signing identity when missing at
+`~/Library/Application Support/hypervisor/identity/` (`key.pem` mode 0600, `cert.pem`; directory
+0700; never in the store), and places `~/Applications/Hypervisor.app` signed with it; it does
+nothing when that build is already installed. Every build signed with that identity has the
+same designated requirement, `identifier "local.hypervisor" and certificate root = H"…"`, so
+permissions granted to it survive upgrades. Losing the identity directory loses the grants.
+The binary every command below names is
+`~/Applications/Hypervisor.app/Contents/MacOS/hypervisor`.
+
+**Per guest on the Mac:**
 
 1. **One file**, `<name>.toml`, written atomically (write beside it, rename). Writing it is the
-   whole apply; the running hypervisor picks it up within 2 s. `name` is the guest's host name.
+   whole apply; the running hypervisor picks it up within 2 s. Keys (any other key is an error):
 
    ```toml
-   name = "dev"
-   directory = "/var/lib/belmont/guests/dev"   # where disk.raw already is
-   disk_size = "200GiB"
-   memory = "12GiB"
-   home = true
+   name = "dev"                                  # the guest's host name; required
+   directory = "/var/lib/belmont/guests/dev"     # holds disk.raw; default ~/Library/Application Support/hypervisor/<name>
+   disk_size = "200GiB"                          # disk.raw grows to at least this at start
+   memory = "12GiB"                              # the machine's memory; default the Mac's less 2 GiB
+   home = true                                   # mount the guest's home at ~/<name>; default false
+   sound = { output = true, input = true }       # default both false; input asks for the microphone
 
-   [[share]]
+   [[share]]                                     # one per shared folder; `read_only = true` optional
    path = "/Users/dyl/code"
    ```
 
-2. **One launchd agent** (an agent in the owner's login session, not a daemon):
-   `Program` = `~/Applications/Hypervisor.app/Contents/MacOS/hypervisor`, arguments `run <file>`,
+   The machine gets the Mac's cores less two, the MAC `02` + sha256(name)[0..5], and one virtiofs
+   device per share under the tag sha256(path)[0..36]: belmont's formulas, so the guest's lease
+   and its mounts by tag stay as they are. The directory must be the owner's; the hypervisor
+   writes `efi-variables`, `machine-identifier`, `machine.vzsave`, `machine.json`, `console.log`
+   and `control.sock` there.
+2. **One launchd agent** in the owner's login session (`gui/<uid>`, not a daemon):
+   `ProgramArguments` = [`~/Applications/Hypervisor.app/Contents/MacOS/hypervisor`, `run`, `<file>`],
    `RunAtLoad`, `KeepAlive.PathState.<directory>/disk.raw`, `ExitTimeOut` 120,
-   `StandardErrorPath` `<directory>/hypervisor.log`.
+   `StandardErrorPath` `<directory>/hypervisor.log` (all of its logging is standard error).
+   - SIGTERM (launchd's stop): the home is unmounted, the machine state is saved, exit 0; the
+     next start restores it, so replacing the app and `launchctl kickstart -k` keeps the guest's
+     session. If the file's hardware (memory raised, shares, sound, directory) differs from the
+     running machine's, SIGTERM shuts the guest down instead (up to 90 s) and the next start boots.
+   - The guest powering itself off ends the process with exit 0; with `KeepAlive` launchd starts
+     it again, as the vfkit job did.
+   - A saved state is used only if `disk.raw` is untouched since (inode, size, modification time):
+     after `belmont build`/`apply` writes the disk the next start is a cold boot.
 3. **In the guest's NixOS configuration**: import `hypervisor.nixosModules.guest` and set
-   `hypervisor.home = "<user>"`. The module gives the guest sshd on vsock port 22, so the guest's
-   users need the Mac's ssh key in `authorizedKeys` (belmont derives its keys already).
+   `hypervisor.home = "<user>"` (the user whose home the Mac mounts; unset: no export). The module
+   gives the guest sshd on vsock port 22 (the system's sshd configuration and host keys, so the
+   guest's users need the Mac's ssh key in `authorizedKeys`), the agent on vsock 1024 and the SMB
+   export on vsock 445, as the share named for `networking.hostName`, which must equal `name`.
 4. **ssh on the Mac**, in place of the relay:
 
    ```
@@ -38,18 +72,20 @@ Per guest on a Mac:
      ServerAliveInterval 15
    ```
 
+   `connect <file> [port]` joins its standard streams to that vsock port in the guest (default
+   22) and fails with one line on standard error when the guest does not run or does not answer.
    `ServerAliveInterval` ends a session to a guest that panicked or was reset; a vsock connection
    to it does not close by itself.
-5. **Optional**: `hypervisor plan <candidate file>` prints `<property> <old> -> <new> live|at
-   restart|refused: …`; any `at restart` line is belmont's "restarts guest `<name>`".
-6. **Once per Mac**: the app installed and signed with the owner's certificate
-   (`nix run .#install`), see README.
+5. **Optional**: `hypervisor plan <candidate file>` prints one line per changed property,
+   `<property> <old> -> <new> live|at restart|reduced: …|refused: …` (nothing when nothing changes;
+   `<name> starts` when the guest does not run) and exits 1 when something is refused. Any
+   `at restart` line is belmont's "restarts guest `<name>`".
 
 belmont hands over: name, directory, disk size, memory, shares, whether the home is mounted. The
-hypervisor derives the rest (cores less two, MAC, share tags, EFI variables, machine identifier,
-the balloon's target, whether to restore). Without the guest module a guest still boots and is
-reached as today (same MAC, same lease, same share tags); it only lacks ssh over vsock, the home
-mount and memory reclaim.
+hypervisor derives the rest. Without the guest module a guest still boots and is reached as today
+(same MAC, same lease, same share tags, belmont's daemon over the network); it only lacks ssh
+over vsock, the home mount and the clock step after a restore (set `home = false` until the guest
+has the module).
 
 ## Deletable when C1 lands (parity, ssh and the home over vsock)
 
