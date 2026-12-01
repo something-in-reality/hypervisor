@@ -14,7 +14,7 @@ use hypervisor_core::config::{self, Bytes, Config, Hardware, Host};
 use hypervisor_core::memory;
 use hypervisor_core::plan::{self, Running, Saved, Stamp};
 use hypervisor_core::protocol::{self, ToGuest, ToHost};
-use vz::{Machine, Serial, Start, Stopped};
+use vz::{Machine, Screens, Serial, Start, Stopped};
 
 use crate::console::Console;
 use crate::control::{self, Request};
@@ -140,6 +140,7 @@ fn start(
     reads: &OwnedFd,
     writes: &OwnedFd,
     events: &mpsc::Sender<Event>,
+    screens: Option<Screens>,
 ) -> Result<Machine, Error> {
     let (state, record) = (config.saved_state(), config.saved_record());
     let launch = |start: Start<'_>| -> Result<Machine, Error> {
@@ -154,6 +155,7 @@ fn start(
             &config.machine_identifier(),
             serial,
             start,
+            screens.clone(),
             move |stopped| drop(events.send(Event::Stopped(stopped))),
         )?)
     };
@@ -179,7 +181,19 @@ fn start(
     }
 }
 
+/// Runs the guest; with displays, its windows run on this thread and the guest on another.
 pub fn run(path: &Path) -> Result<ExitCode, Error> {
+    let (config, _) = read(path)?;
+    if config.displays == 0 {
+        return guest(path, None);
+    }
+    let path = path.to_owned();
+    vz::display(&config.name, config.displays, move |screens| {
+        guest(&path, Some(screens))
+    })?
+}
+
+fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
     let (config, home) = read(path)?;
     let seen = stamp(path);
     let host = host();
@@ -228,7 +242,9 @@ pub fn run(path: &Path) -> Result<ExitCode, Error> {
     let (sender, events) = mpsc::channel();
     let hardware = hardware(&config, &host);
     let started = Instant::now();
-    let machine = Arc::new(start(&config, &hardware, &reads, &writes, &sender)?);
+    let machine = Arc::new(start(
+        &config, &hardware, &reads, &writes, &sender, screens,
+    )?);
     drop((reads, writes));
     machine.set_memory(plan.memory);
     eprintln!(

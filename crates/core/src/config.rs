@@ -141,6 +141,7 @@ struct File {
     nested_virtualization: bool,
     #[serde(default)]
     rosetta: bool,
+    displays: u32,
     #[serde(default)]
     share: Vec<Share>,
 }
@@ -165,6 +166,8 @@ pub struct Config {
     /// Whether the guest runs x86-64 binaries through Rosetta.
     #[serde(default)]
     pub rosetta: bool,
+    /// The guest's displays, one Mac window each; 0, headless.
+    pub displays: u32,
     /// TOML key `share`.
     pub shares: Vec<Share>,
 }
@@ -204,6 +207,9 @@ pub struct Hardware {
     /// installed on the Mac.
     #[serde(default)]
     pub rosetta: bool,
+    /// The guest's displays; absent from records saved before displays existed.
+    #[serde(default)]
+    pub displays: u32,
 }
 
 /// The virtiofs tag of the Rosetta runtime's share, which the guest module mounts.
@@ -237,6 +243,7 @@ impl Config {
             home: file.home,
             nested_virtualization: file.nested_virtualization,
             rosetta: file.rosetta,
+            displays: file.displays,
             shares: file.share,
         })
     }
@@ -266,6 +273,7 @@ impl Config {
             sound: self.sound,
             nested_virtualization: self.nested_virtualization && host.nested_virtualization,
             rosetta: self.rosetta && host.rosetta,
+            displays: self.displays,
         }
     }
 
@@ -333,6 +341,7 @@ mod tests {
                 home: false,
                 nested_virtualization: false,
                 rosetta: false,
+                displays: 0,
                 shares: vec![],
             }
         );
@@ -484,9 +493,19 @@ mod tests {
                 },
                 nested_virtualization: false,
                 rosetta: false,
+                displays: 0,
             }
         );
     }
+    #[test]
+    fn displays_default_to_none_in_files_and_records() {
+        assert_eq!(parse("name = \"dev\"\ndisplays = 2").unwrap().displays, 2);
+        let record = r#"{"cpus":1,"memory":1,"mac":null,"disk":"/d","shares":[],
+            "sound":{"output":false,"input":false},"nested_virtualization":false}"#;
+        let hardware: Hardware = serde_json::from_str(record).unwrap();
+        assert_eq!(hardware.displays, 0);
+    }
+
     #[test]
     fn hardware_memory_and_cpus() {
         let host = |cpus| Host {

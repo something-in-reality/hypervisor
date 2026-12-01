@@ -59,6 +59,9 @@ pub const RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
 pub const RESP_ERR_INVALID_CONTEXT_ID: u32 = 0x1204;
 pub const RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
 
+/// `config.events_read`: the displays changed.
+pub const EVENT_DISPLAY: u32 = 1 << 0;
+
 pub const FLAG_FENCE: u32 = 1 << 0;
 pub const FLAG_INFO_RING_IDX: u32 = 1 << 1;
 

@@ -10,7 +10,14 @@ workspace = true
 [features]
 # The virtio-gpu device under `HYPERVISOR_GPU`; needs virglrenderer and libepoxy through
 # pkg-config.
-gpu = ["dep:hypervisor-devices", "hypervisor-devices/gpu"]
+gpu = [
+    "dep:hypervisor-devices",
+    "hypervisor-devices/gpu",
+    "dep:objc2-app-kit",
+    "dep:objc2-core-foundation",
+    "dep:objc2-metal",
+    "dep:objc2-quartz-core",
+]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 hypervisor-core.workspace = true
@@ -26,6 +33,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSData",
     "NSError",
     "NSFileHandle",
+    "NSNotification",
     "NSObject",
     "NSProcessInfo",
     "NSString",
@@ -83,4 +91,45 @@ objc2-virtualization = { version = "0.3", default-features = false, features = [
     "VZVirtualMachine",
     "VZVirtualMachineConfiguration",
     "VZVirtualMachineDelegate",
+] }
+objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+    "NSApplication",
+    "NSEvent",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+] }
+objc2-core-foundation = { version = "0.3", optional = true, default-features = false, features = [
+    "std",
+    "CFCGTypes",
+] }
+objc2-metal = { version = "0.3", optional = true, default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "MTLAllocation",
+    "MTLBlitCommandEncoder",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLPixelFormat",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+] }
+objc2-quartz-core = { version = "0.3", optional = true, default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "objc2-metal",
+    "CALayer",
+    "CAMetalLayer",
 ] }

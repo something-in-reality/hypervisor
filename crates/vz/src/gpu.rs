@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use hypervisor_devices::gpu::{self, Fences, Gpu, Wait};
+use hypervisor_devices::gpu::{self, Fences, Frame, Gpu, Wait};
 use hypervisor_devices::virtio_gpu;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -26,7 +26,7 @@ use objc2::{AllocAnyThread, DefinedClass, Message, define_class, msg_send};
 use objc2_foundation::{NSArray, NSData, NSError, NSObject, NSObjectProtocol};
 
 use crate::custom::*;
-use crate::{Error, OnQueue};
+use crate::{Error, OnQueue, Screens};
 
 /// The host-visible region's size: the guest's mapped Vulkan memory at once.
 const REGION: u64 = 8 << 30;
@@ -147,18 +147,23 @@ define_class!(
 );
 
 impl GpuDevice {
-    /// The device `HYPERVISOR_GPU` asks for, if any.
-    pub(crate) fn from_environment() -> Result<Option<Retained<Self>>, Error> {
-        let Ok(size) = std::env::var("HYPERVISOR_GPU") else {
-            return Ok(None);
+    /// The device presenting into `screens`' first display, or offscreen at the size
+    /// `HYPERVISOR_GPU` gives; `None` with neither.
+    pub(crate) fn new(screens: Option<Screens>) -> Result<Option<Retained<Self>>, Error> {
+        let display = match &screens {
+            Some(screens) => screens.size(0),
+            None => {
+                let Ok(size) = std::env::var("HYPERVISOR_GPU") else {
+                    return Ok(None);
+                };
+                size.split_once('x')
+                    .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+                    .ok_or_else(|| Error::Framework {
+                        operation: "gpu",
+                        message: format!("`HYPERVISOR_GPU` is `{size}`, not `<width>x<height>`"),
+                    })?
+            }
         };
-        let display = size
-            .split_once('x')
-            .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
-            .ok_or_else(|| Error::Framework {
-                operation: "gpu",
-                message: format!("`HYPERVISOR_GPU` is `{size}`, not `<width>x<height>`"),
-            })?;
         let capture = std::env::var_os("HYPERVISOR_GPU_CAPTURE").map(PathBuf::from);
         let queue = DispatchQueue::new("hypervisor.gpu", DispatchQueueAttr::SERIAL);
         let pending: Pending = Arc::new(OnQueue(RefCell::new(Fences::default())));
@@ -174,10 +179,19 @@ impl GpuDevice {
                 });
             }
         };
-        let gpu = Gpu::new(display, capture, on_fence).map_err(|error| Error::Framework {
-            operation: "gpu",
-            message: error.to_string(),
-        })?;
+        let present = {
+            let screens = screens.clone();
+            move |frame: Frame<'_>| {
+                if let Some(screens) = &screens {
+                    screens.present(0, frame);
+                }
+            }
+        };
+        let gpu =
+            Gpu::new(display, capture, present, on_fence).map_err(|error| Error::Framework {
+                operation: "gpu",
+                message: error.to_string(),
+            })?;
         let ivars = Ivars {
             queue,
             config: gpu.config(),
@@ -186,9 +200,36 @@ impl GpuDevice {
             device: RefCell::new(None),
             mappings: RefCell::new(Vec::new()),
         };
-        Ok(Some(unsafe {
-            msg_send![super(Self::alloc().set_ivars(ivars)), init]
-        }))
+        let this: Retained<Self> =
+            unsafe { msg_send![super(Self::alloc().set_ivars(ivars)), init] };
+        if let Some(screens) = screens {
+            let device = Arc::new(OnQueue(this.clone()));
+            let queue = this.ivars().queue.clone();
+            screens.on_resize(0, move |size| {
+                let device = Arc::clone(&device);
+                queue.exec_async(move || device.0.resize(size));
+            });
+        }
+        Ok(Some(this))
+    }
+
+    /// Gives the scanout `size` pixels and tells the guest.
+    fn resize(&self, size: (u32, u32)) {
+        let ivars = self.ivars();
+        let config = ivars.gpu.borrow_mut().resize(size);
+        let Some(device) = &*ivars.device.borrow() else {
+            return;
+        };
+        let specific = VZVirtioDeviceSpecificConfiguration::initWithConfigurationData(
+            VZVirtioDeviceSpecificConfiguration::alloc(),
+            &NSData::with_bytes(&config),
+        );
+        let handler = RcBlock::new(|error: *mut NSError| {
+            if let Some(error) = unsafe { error.as_ref() } {
+                eprintln!("gpu: display size: {}", crate::message(error));
+            }
+        });
+        unsafe { device.updateDeviceSpecificConfiguration_completionHandler(&specific, &handler) };
     }
 
     /// The device's configuration: virtio-gpu with Venus and blobs, its two queues (control and

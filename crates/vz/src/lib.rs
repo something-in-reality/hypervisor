@@ -3,7 +3,16 @@
 
 pub mod custom;
 #[cfg(feature = "gpu")]
+mod display;
+#[cfg(feature = "gpu")]
 mod gpu;
+
+#[cfg(feature = "gpu")]
+pub use display::Screens;
+/// Without the `gpu` feature there are no display windows.
+#[cfg(not(feature = "gpu"))]
+#[derive(Clone)]
+pub enum Screens {}
 
 use std::ffi::CStr;
 use std::fs;
@@ -196,10 +205,11 @@ impl Machine {
         machine_identifier: &Path,
         serial: Serial,
         start: Start<'_>,
+        screens: Option<Screens>,
         stopped: impl Fn(Stopped) + Send + 'static,
     ) -> Result<Machine, Error> {
         let boot = matches!(start, Start::Boot);
-        let gpu = gpu()?;
+        let gpu = gpu(screens)?;
         let custom: Vec<_> = gpu.iter().map(|(_, c)| c.clone()).collect();
         let configuration = configuration(
             hardware,
@@ -599,10 +609,11 @@ type CustomDevice = (
     Retained<custom::VZCustomVirtioDeviceConfiguration>,
 );
 
-/// The GPU device `HYPERVISOR_GPU` asks for, and its configuration.
+/// The GPU device: presenting into `screens`, or offscreen when `HYPERVISOR_GPU` asks for one;
+/// and its configuration.
 #[cfg(feature = "gpu")]
-fn gpu() -> Result<Option<CustomDevice>, Error> {
-    Ok(gpu::GpuDevice::from_environment()?.map(|device| {
+fn gpu(screens: Option<Screens>) -> Result<Option<CustomDevice>, Error> {
+    Ok(gpu::GpuDevice::new(screens)?.map(|device| {
         let configuration = device.configuration();
         (device.into_super(), configuration)
     }))
@@ -610,8 +621,32 @@ fn gpu() -> Result<Option<CustomDevice>, Error> {
 
 /// Without the `gpu` feature there is no GPU device.
 #[cfg(not(feature = "gpu"))]
-fn gpu() -> Result<Option<CustomDevice>, Error> {
+fn gpu(_: Option<Screens>) -> Result<Option<CustomDevice>, Error> {
     Ok(None)
+}
+
+/// Runs `body` on a new thread while the main thread shows one window per display, and returns
+/// what `body` returns.
+#[cfg(feature = "gpu")]
+pub fn display<T: Send + 'static>(
+    title: &str,
+    displays: u32,
+    body: impl FnOnce(Screens) -> T + Send + 'static,
+) -> Result<T, Error> {
+    Ok(display::run(title, displays, body))
+}
+
+/// Without the `gpu` feature displays are refused.
+#[cfg(not(feature = "gpu"))]
+pub fn display<T: Send + 'static>(
+    _: &str,
+    _: u32,
+    _: impl FnOnce(Screens) -> T + Send + 'static,
+) -> Result<T, Error> {
+    Err(Error::Framework {
+        operation: "display",
+        message: "this build has no displays; build with the `gpu` feature".into(),
+    })
 }
 
 /// The machine identifier stored at `path`, created and stored when the file is missing.

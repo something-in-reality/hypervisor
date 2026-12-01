@@ -100,6 +100,15 @@ struct Image {
     backing: Vec<mem_entry>,
 }
 
+/// A frame of the scanout: 4 bytes per pixel, rows `width * 4` bytes apart, in the virtio-gpu
+/// `format` the guest chose.
+pub struct Frame<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub pixels: &'a [u8],
+}
+
 /// Flush counts and transfer times of the scanout, reported every 5 s.
 struct Stats {
     since: Instant,
@@ -120,17 +129,21 @@ pub struct Gpu {
     /// When `<capture>/capture` exists at a flush of the scanout, the frame is written to
     /// `<capture>/scanout.png` and the file removed.
     capture: Option<PathBuf>,
+    /// Shows each flushed frame of the scanout.
+    present: Box<dyn FnMut(Frame<'_>)>,
 }
 
 /// The host's page size: the alignment of blob sizes and offsets in the host-visible region.
 const PAGE: u64 = 16 << 10;
 
 impl Gpu {
-    /// A device with one scanout of `display` pixels and the Venus capset. `fence` is called,
-    /// from the renderer's threads, for each signalled fence.
+    /// A device with one scanout of `display` pixels and the Venus capset. `present` shows each
+    /// flushed frame of the scanout; `fence` is called, from the renderer's threads, for each
+    /// signalled fence.
     pub fn new(
         display: (u32, u32),
         capture: Option<PathBuf>,
+        present: impl FnMut(Frame<'_>) + 'static,
         fence: impl Fn(Fence) + Send + Sync + 'static,
     ) -> Result<Gpu, Error> {
         let handler = RutabagaFenceHandler::new(move |f: RutabagaFence| {
@@ -168,7 +181,17 @@ impl Gpu {
                 transfer_max: Duration::ZERO,
             },
             capture,
+            present: Box::new(present),
         })
+    }
+
+    /// Sets the scanout's size and returns the configuration space that tells the guest
+    /// (`VIRTIO_GPU_EVENT_DISPLAY`).
+    pub fn resize(&mut self, display: (u32, u32)) -> Vec<u8> {
+        self.display = display;
+        let mut bytes = self.config();
+        bytes[..4].copy_from_slice(&EVENT_DISPLAY.to_le_bytes());
+        bytes
     }
 
     /// The configuration space's bytes.
@@ -501,6 +524,14 @@ impl Gpu {
 
     /// Counts a flush of the scanout, reports every 5 s, and captures the frame when asked.
     fn flushed(&mut self) {
+        if let Some(image) = self.images.get(&self.scanout) {
+            (self.present)(Frame {
+                width: image.width,
+                height: image.height,
+                format: image.format,
+                pixels: &image.pixels,
+            });
+        }
         let stats = &mut self.stats;
         stats.flushes += 1;
         let elapsed = stats.since.elapsed();

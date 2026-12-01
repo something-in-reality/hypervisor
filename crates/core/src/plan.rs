@@ -230,6 +230,12 @@ pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &
             Effect::AtRestart,
         ),
         (
+            "displays",
+            was.displays.to_string(),
+            is.displays.to_string(),
+            Effect::AtRestart,
+        ),
+        (
             "share",
             shares(&was.shares),
             shares(&is.shares),
