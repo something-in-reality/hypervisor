@@ -148,7 +148,7 @@ and the procedure. Baselines are today's guest under vfkit (E§D).
 | R1.1 | ssh reaches the guest over vsock without the relay | A: `time ssh -o ControlMaster=no -o ProxyCommand='hypervisor connect <cfg>' g true` under 100 ms (today 1.5 s) |
 | R1.2 | That session is independent of anything belmont runs in the guest | A: a `while sleep 1; do date; done` session survives `systemctl restart belmont` in the guest |
 | R1.3 | Reaching the guest causes no "find devices on local networks" prompt | O: on a fresh install, ssh, the home mount and the forwards prompt nothing, and Hypervisor is absent from Privacy › Local Network |
-| R1.4 | vsock moves bulk data | A: `ssh g 'head -c 4G /dev/zero' >/dev/null` at 500 MiB/s or more |
+| R1.4 | vsock moves bulk data | A: `ssh -c aes128-gcm@openssh.com g 'head -c 2G /dev/zero' >/dev/null` at 500 MiB/s or more (ssh's default cipher, ChaCha20, is the bound at about 400 MiB/s) |
 | R1.5 | The guest's home is at `~/<name>` while the guest runs, as the SMB share named `<name>` (so Finder labels it with the guest's name), and is unmounted before it stops. A mount point holding Mac files is left alone and reported; a mount left by a killed run is cleared at start | A: a file written in the guest is readable at `~/<name>` within 1 s; `mount` shows the share `<name>`; after SIGTERM, `mount` lists no `~/<name>` and the empty mount point is gone |
 | R1.6 | At login the guest is there within seconds | O: log in; the guest's window is full screen with the session as left within 10 s of the desktop appearing. A: `run` to the agent's first message at most 5 s from saved state and 10 s cold, with vfkit's cold boot reported beside it |
 | R1.7 | A serial console reaches a login prompt with the display, network and agent down; it is also written to `console.log` | A: with niri stopped and the interface down, `hypervisor console` shows `login:` and the login succeeds |
@@ -270,7 +270,7 @@ VZ exposes only `CPUCount`, so macOS places the virtual CPUs on performance and 
 | | Requirement | Check |
 |---|---|---|
 | R13.1 | Every core but the two macOS keeps | A: `nproc` equals the Mac's `hw.ncpu` less 2 |
-| R13.2 | Single-thread work within 15% of the Mac | A: SHA-256 of 2 GiB at most 1.15 times the Mac's time (today 0.74 s against 0.67 s) |
+| R13.2 | Single-thread work within 15% of the Mac | A: `openssl speed -evp sha256` at 8192-byte blocks: the guest takes at most 1.15 times the Mac's time (a pipe from `/dev/zero` measures `head` and the pipe: 1.3 times there, with the hashing itself equal) |
 | R13.3 | Work on all of the guest's cores within 15% of the Mac at the same thread count; a shortfall is reported, since no API can change it | A: `openssl speed -multi <nproc> sha256` at least 85% of the Mac's with the same `<nproc>` |
 | R13.4 | x86-64 binaries run through Rosetta | A: `nix run nixpkgs#legacyPackages.x86_64-linux.hello` prints `Hello, world!` |
 | R13.5 | KVM works in the guest (`isNestedVirtualizationSupported` is true here) | A: a minimal `nixosTest` passes with KVM |

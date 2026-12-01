@@ -103,6 +103,7 @@ Host scratch
   LogLevel ERROR
   PreferredAuthentications none,password
   BatchMode no
+  Ciphers aes128-gcm@openssh.com
 EOF
   rm -f "$RUN/pid" "$RUN/status"
   # A separate sh waits for the hypervisor and records its status; being an exec'd program, it
