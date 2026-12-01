@@ -9,19 +9,14 @@
   programs.niri = {
     enable = true;
     package = pkgs.niri.overrideAttrs (old: {
+      # llvmpipe has no render node: its renderer is keyed by the device's own render node.
       postPatch = (old.postPatch or "") + ''
         substituteInPlace src/backend/tty.rs \
-          --replace-fail '!egl_device.is_software(),' 'true,'
+          --replace-fail '!egl_device.is_software(),' 'true,' \
+          --replace-fail '.unwrap_or(node);' '.unwrap_or(node.node_with_type(NodeType::Render).and_then(Result::ok).unwrap_or(node));'
       '';
     });
   };
-  # llvmpipe has no render node: niri renders on the card's primary node.
-  environment.etc."niri/config.kdl".text = ''
-    debug {
-      render-drm-device "/dev/dri/card0"
-    }
-  '';
-  systemd.user.services.niri.environment.NIRI_CONFIG = "/etc/niri/config.kdl";
   services.greetd = {
     enable = true;
     settings.default_session = {
