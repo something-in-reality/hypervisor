@@ -464,5 +464,9 @@ built with `--features vz/gpu`.
      list from its start (O(rows × pages) per frame): 29.3 → 37.0 presented per second (37.6 in
      another 5 s window), longest interval 83 → 50 ms; transfers 14 to 16 ms mean per frame.
      Kept. The transfer from the guest's pages is still the device's largest cost.
+  3. The same code at `opt-level` 2 (the installed app is a release build): transfers 5.2 to
+     6.3 ms mean per frame (from 14 to 16), yet 30.8 to 32.2 presented per second at Mac load 10
+     to 13: the rate is the guest's, whose niri composites 5120×2880 with llvmpipe on 9 vCPUs.
+     R4.3 waits on GPU composition in the guest (E§J's dma-buf export), not on the device.
 - **This Mac has two screens:** the built-in 3024×1964 panel and an external 5K (5120×2880, the
   main screen, 60 Hz). Display `i` goes on screen `i`.
