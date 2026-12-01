@@ -436,5 +436,14 @@ built with `--features vz/gpu`.
   `debug { render-drm-device "/dev/dri/card0" }`. niri names the output from the device's EDID
   and takes its size from the window: 2560×1600, scale 1.75, on the 5K screen.
 - **The window's size reaches the guest** as a virtio-gpu display event, and niri's mode follows.
+- **macOS refuses a full-screen space to the hypervisor's window** (`windowDidFailToEnterFullScreen:`,
+  run `97a435`; an earlier run entered it and left it within a second): the process is started
+  without the user, so it is not the active app. A borderless window above the menu bar covers
+  the screen instead, active or not; Control-Option-Command-Escape turns it into an ordinary
+  window.
+- **An EDID's detailed timing stops at 4095 pixels and 655.35 MHz.** For the 5K screen
+  (5120×2880) the guest saw the timing, rejected it and had no mode, so niri disabled the output;
+  the EDID now carries no timing for such a size and the guest takes the mode from the display
+  information (with the physical size still from the EDID).
 - **This Mac has two screens:** the built-in 3024×1964 panel and an external 5K (5120×2880, the
   main screen, 60 Hz). Display `i` goes on screen `i`.
