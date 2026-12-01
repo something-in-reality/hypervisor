@@ -25,6 +25,12 @@
     });
     preferences."gfx.webrender.all" = true;
   };
+  # llvmpipe has no render node: niri renders on the card's primary node.
+  environment.etc."niri/config.kdl".text = ''
+    debug {
+      render-drm-device "/dev/dri/card0"
+    }
+  '';
   services.greetd = {
     enable = true;
     settings.default_session = {
