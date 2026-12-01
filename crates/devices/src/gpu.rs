@@ -100,6 +100,13 @@ struct Image {
     backing: Vec<mem_entry>,
 }
 
+/// The scanout's size in pixels, and its panel's in millimetres.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Display {
+    pub pixels: (u32, u32),
+    pub millimetres: (u32, u32),
+}
+
 /// A frame of the scanout: 4 bytes per pixel, rows `width * 4` bytes apart, in the virtio-gpu
 /// `format` the guest chose.
 pub struct Frame<'a> {
@@ -120,7 +127,7 @@ struct Stats {
 
 pub struct Gpu {
     rutabaga: Rutabaga,
-    display: (u32, u32),
+    display: Display,
     images: HashMap<u32, Image>,
     /// Blob resources: their size, and their offset in the host-visible region while mapped.
     blobs: HashMap<u32, (u64, Option<u64>)>,
@@ -137,11 +144,11 @@ pub struct Gpu {
 const PAGE: u64 = 16 << 10;
 
 impl Gpu {
-    /// A device with one scanout of `display` pixels and the Venus capset. `present` shows each
+    /// A device with one scanout of `display` and the Venus capset. `present` shows each
     /// flushed frame of the scanout; `fence` is called, from the renderer's threads, for each
     /// signalled fence.
     pub fn new(
-        display: (u32, u32),
+        display: Display,
         capture: Option<PathBuf>,
         present: impl FnMut(Frame<'_>) + 'static,
         fence: impl Fn(Fence) + Send + Sync + 'static,
@@ -187,7 +194,7 @@ impl Gpu {
 
     /// Sets the scanout's size and returns the configuration space that tells the guest
     /// (`VIRTIO_GPU_EVENT_DISPLAY`).
-    pub fn resize(&mut self, display: (u32, u32)) -> Vec<u8> {
+    pub fn resize(&mut self, display: Display) -> Vec<u8> {
         self.display = display;
         let mut bytes = self.config();
         bytes[..4].copy_from_slice(&EVENT_DISPLAY.to_le_bytes());
@@ -262,13 +269,28 @@ impl Gpu {
                     r: rect {
                         x: 0,
                         y: 0,
-                        width: self.display.0,
-                        height: self.display.1,
+                        width: self.display.pixels.0,
+                        height: self.display.pixels.1,
                     },
                     enabled: 1,
                     flags: 0,
                 };
                 Ok(now(info.as_bytes().to_vec()))
+            }
+            CMD_GET_EDID => {
+                let (c, _) = parse::<get_edid>(body)?;
+                if c.scanout != 0 {
+                    return Err(RESP_ERR_INVALID_SCANOUT_ID);
+                }
+                let mut response = resp_edid {
+                    hdr: reply(RESP_OK_EDID, hdr),
+                    size: 128,
+                    padding: 0,
+                    edid: [0; 1024],
+                };
+                response.edid[..128]
+                    .copy_from_slice(&edid(self.display.pixels, self.display.millimetres));
+                Ok(now(response.as_bytes().to_vec()))
             }
             CMD_GET_CAPSET_INFO => {
                 let (c, _) = parse::<get_capset_info>(body)?;

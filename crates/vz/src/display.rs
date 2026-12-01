@@ -19,7 +19,7 @@ use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use hypervisor_core::input::{self, Phase, Touch, Touchpad};
 use hypervisor_core::protocol::InputEvent;
-use hypervisor_devices::gpu::Frame;
+use hypervisor_devices::gpu::{Display, Frame};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -29,7 +29,8 @@ use objc2_app_kit::{
     NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString};
+use objc2_core_graphics::CGDisplayScreenSize;
+use objc2_foundation::{NSNotification, NSNumber, NSObject, NSObjectProtocol, NSString};
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLOrigin, MTLPixelFormat, MTLRegion,
@@ -63,13 +64,13 @@ unsafe impl Send for Shared {}
 )]
 unsafe impl Sync for Shared {}
 
-/// Called with a display's new size in pixels.
-type Resized = Box<dyn Fn((u32, u32)) + Send>;
+/// Called with a display's new size.
+type Resized = Box<dyn Fn(Display) + Send>;
 
 struct Screen {
     layer: Retained<CAMetalLayer>,
-    /// The view's size in pixels.
-    size: Mutex<(u32, u32)>,
+    /// The view's size.
+    size: Mutex<Display>,
     /// Called with the new size when the view's size in pixels changes.
     resized: Mutex<Option<Resized>>,
     /// The frame copied from the guest, which the GPU copies into a drawable.
@@ -111,13 +112,13 @@ impl Presented {
 }
 
 impl Screens {
-    /// The size in pixels of display `index`.
-    pub fn size(&self, index: usize) -> (u32, u32) {
+    /// The size of display `index`.
+    pub fn size(&self, index: usize) -> Display {
         *self.0.screens[index].size.lock().unwrap()
     }
 
-    /// Calls `resized` with the new size in pixels whenever display `index`'s window changes it.
-    pub fn on_resize(&self, index: usize, resized: impl Fn((u32, u32)) + Send + 'static) {
+    /// Calls `resized` with the new size whenever display `index`'s window changes it.
+    pub fn on_resize(&self, index: usize, resized: impl Fn(Display) + Send + 'static) {
         *self.0.screens[index].resized.lock().unwrap() = Some(Box::new(resized));
     }
 
@@ -244,7 +245,7 @@ pub fn run<T: Send + 'static>(
         layer.setContentsScale(window.backingScaleFactor());
         screens.push(Screen {
             layer,
-            size: Mutex::new(pixels(&window)),
+            size: Mutex::new(display(&window)),
             resized: Mutex::new(None),
             staging: Mutex::new(None),
             presented: Arc::default(),
@@ -315,13 +316,30 @@ pub fn run<T: Send + 'static>(
     worker.join().expect("the guest's thread")
 }
 
-/// The size in pixels of the window's content.
-fn pixels(window: &NSWindow) -> (u32, u32) {
-    let Some(view) = window.contentView() else {
-        return (0, 0);
-    };
-    let size = view.convertRectToBacking(view.bounds()).size;
-    (size.width as u32, size.height as u32)
+/// The size of the window's content: in pixels, and in millimetres on its screen's panel.
+fn display(window: &NSWindow) -> Display {
+    let pixels = window.contentView().map_or((0, 0), |view| {
+        let size = view.convertRectToBacking(view.bounds()).size;
+        (size.width as u32, size.height as u32)
+    });
+    let millimetres = window.screen().map_or((0, 0), |screen| {
+        let number = screen
+            .deviceDescription()
+            .objectForKey(&NSString::from_str("NSScreenNumber"))
+            .and_then(|number| number.downcast::<NSNumber>().ok())
+            .map_or(0, |number| number.unsignedIntValue());
+        let panel = CGDisplayScreenSize(number);
+        let frame = screen.convertRectToBacking(screen.frame()).size;
+        let share = |pixels: u32, total: f64, mm: f64| (mm * pixels as f64 / total.max(1.0)) as u32;
+        (
+            share(pixels.0, frame.width, panel.width),
+            share(pixels.1, frame.height, panel.height),
+        )
+    });
+    Display {
+        pixels,
+        millimetres,
+    }
 }
 
 pub(crate) struct Ivars {
@@ -367,7 +385,7 @@ impl WindowDelegate {
         let Ivars { screens, index } = self.ivars();
         let screen = &screens.0.screens[*index];
         screen.layer.setContentsScale(window.backingScaleFactor());
-        let size = pixels(&window);
+        let size = display(&window);
         if std::mem::replace(&mut *screen.size.lock().unwrap(), size) != size
             && let Some(resized) = &*screen.resized.lock().unwrap()
         {

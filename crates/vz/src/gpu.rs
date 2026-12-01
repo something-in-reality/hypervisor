@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use hypervisor_devices::gpu::{self, Fences, Frame, Gpu, Wait};
+use hypervisor_devices::gpu::{self, Display, Fences, Frame, Gpu, Wait};
 use hypervisor_devices::virtio_gpu;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -156,12 +156,18 @@ impl GpuDevice {
                 let Ok(size) = std::env::var("HYPERVISOR_GPU") else {
                     return Ok(None);
                 };
-                size.split_once('x')
+                let pixels = size
+                    .split_once('x')
                     .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
                     .ok_or_else(|| Error::Framework {
                         operation: "gpu",
                         message: format!("`HYPERVISOR_GPU` is `{size}`, not `<width>x<height>`"),
-                    })?
+                    })?;
+                // An offscreen scanout on a 254 ppi panel, as the Mac's built-in display.
+                Display {
+                    pixels,
+                    millimetres: (pixels.0 / 10, pixels.1 / 10),
+                }
             }
         };
         let capture = std::env::var_os("HYPERVISOR_GPU_CAPTURE").map(PathBuf::from);
@@ -214,10 +220,13 @@ impl GpuDevice {
     }
 
     /// Gives the scanout `size` pixels and tells the guest.
-    fn resize(&self, size: (u32, u32)) {
+    fn resize(&self, size: Display) {
         let ivars = self.ivars();
         let config = ivars.gpu.borrow_mut().resize(size);
-        eprintln!("gpu: display {}x{}", size.0, size.1);
+        eprintln!(
+            "gpu: display {}x{}, {}x{} mm",
+            size.pixels.0, size.pixels.1, size.millimetres.0, size.millimetres.1
+        );
         let Some(device) = &*ivars.device.borrow() else {
             return;
         };
@@ -244,6 +253,7 @@ impl GpuDevice {
         configuration.setVirtioQueueCount(2);
         configuration.optionalFeatures().setSubset0(
             1 << virtio_gpu::F_VIRGL
+                | 1 << virtio_gpu::F_EDID
                 | 1 << virtio_gpu::F_RESOURCE_BLOB
                 | 1 << virtio_gpu::F_CONTEXT_INIT
                 | 1 << virtio_gpu::F_BLOB_ALIGNMENT,

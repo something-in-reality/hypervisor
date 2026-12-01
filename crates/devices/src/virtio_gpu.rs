@@ -51,6 +51,7 @@ pub const RESP_OK_NODATA: u32 = 0x1100;
 pub const RESP_OK_DISPLAY_INFO: u32 = 0x1101;
 pub const RESP_OK_CAPSET_INFO: u32 = 0x1102;
 pub const RESP_OK_CAPSET: u32 = 0x1103;
+pub const RESP_OK_EDID: u32 = 0x1104;
 pub const RESP_OK_MAP_INFO: u32 = 0x1106;
 pub const RESP_ERR_UNSPEC: u32 = 0x1200;
 pub const RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
@@ -249,6 +250,74 @@ pub struct set_scanout_blob {
     pub offsets: [u32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
+pub struct get_edid {
+    pub scanout: u32,
+    pub padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
+pub struct resp_edid {
+    pub hdr: ctrl_hdr,
+    pub size: u32,
+    pub padding: u32,
+    pub edid: [u8; 1024],
+}
+
+/// An EDID 1.4 base block for one mode of `pixels` at 60 Hz on a panel of `millimetres`.
+pub fn edid(pixels: (u32, u32), millimetres: (u32, u32)) -> [u8; 128] {
+    let mut e = [0u8; 128];
+    e[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+    // Manufacturer `HYP` (5-bit letters), product 1, week 1 of 2026, EDID 1.4.
+    let id = |c: u8| u16::from(c - b'A' + 1);
+    let maker = id(b'H') << 10 | id(b'Y') << 5 | id(b'P');
+    e[8..10].copy_from_slice(&maker.to_be_bytes());
+    e[10] = 1;
+    (e[16], e[17], e[18], e[19]) = (1, (2026 - 1990) as u8, 1, 4);
+    // Digital input, 8 bits per colour; size in cm; gamma 2.2; sRGB, preferred timing first.
+    e[20] = 0xa0;
+    e[21] = (millimetres.0 / 10).min(255) as u8;
+    e[22] = (millimetres.1 / 10).min(255) as u8;
+    e[23] = 120;
+    e[24] = 0x06;
+    // sRGB chromaticity.
+    e[25..35].copy_from_slice(&[0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54]);
+    // No standard timings.
+    e[38..54].fill(0x01);
+    // The detailed timing, with reduced blanking.
+    let (w, h) = (pixels.0.min(4095), pixels.1.min(4095));
+    let (hblank, hfront, hsync) = (160u32, 48u32, 32u32);
+    let (vblank, vfront, vsync) = (40u32, 3u32, 5u32);
+    let clock = (w + hblank) * (h + vblank) * 60 / 10_000;
+    let (wmm, hmm) = (millimetres.0.min(4095), millimetres.1.min(4095));
+    let d = &mut e[54..72];
+    d[0..2].copy_from_slice(&(clock.min(0xffff) as u16).to_le_bytes());
+    d[2] = w as u8;
+    d[3] = hblank as u8;
+    d[4] = ((w >> 8) << 4 | hblank >> 8) as u8;
+    d[5] = h as u8;
+    d[6] = vblank as u8;
+    d[7] = ((h >> 8) << 4 | vblank >> 8) as u8;
+    d[8] = hfront as u8;
+    d[9] = hsync as u8;
+    d[10] = ((vfront & 0xf) << 4 | (vsync & 0xf)) as u8;
+    d[11] = ((hfront >> 8) << 6 | (hsync >> 8) << 4 | (vfront >> 4) << 2 | vsync >> 4) as u8;
+    d[12] = wmm as u8;
+    d[13] = hmm as u8;
+    d[14] = ((wmm >> 8) << 4 | hmm >> 8) as u8;
+    d[17] = 0x1e;
+    // The monitor name.
+    e[72..77].copy_from_slice(&[0, 0, 0, 0xfc, 0]);
+    e[77..90].copy_from_slice(b"Mac display\n ");
+    // Two dummy descriptors.
+    e[93] = 0x10;
+    e[111] = 0x10;
+    e[127] = 0u8.wrapping_sub(e[..127].iter().fold(0u8, |sum, b| sum.wrapping_add(*b)));
+    e
+}
+
 /// `struct virtio_gpu_config`, the device's configuration space.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, FromBytes, IntoBytes, Immutable, KnownLayout)]
@@ -290,6 +359,18 @@ mod tests {
         assert_eq!(size_of::<set_scanout_blob>(), 72);
         assert_eq!(size_of::<resp_capset_info>(), 40);
         assert_eq!(size_of::<config>(), 20);
+    }
+
+    #[test]
+    fn edid_checks_out() {
+        let e = edid((3024, 1964), (302, 196));
+        assert_eq!(e.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
+        assert_eq!((e[21], e[22]), (30, 19));
+        // 3024 = 0xbd0 and 1964 = 0x7ac in the detailed timing.
+        assert_eq!(
+            (e[56], e[58] >> 4, e[59], e[61] >> 4),
+            (0xd0, 0xb, 0xac, 0x7)
+        );
     }
 
     #[test]

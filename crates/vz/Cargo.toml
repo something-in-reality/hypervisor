@@ -15,6 +15,7 @@ gpu = [
     "hypervisor-devices/gpu",
     "dep:objc2-app-kit",
     "dep:objc2-core-foundation",
+    "dep:objc2-core-graphics",
     "dep:objc2-metal",
     "dep:objc2-quartz-core",
 ]
@@ -33,6 +34,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSData",
     "NSError",
     "NSFileHandle",
+    "NSDictionary",
+    "NSValue",
     "NSSet",
     "NSEnumerator",
     "NSNotification",
@@ -113,6 +116,11 @@ objc2-app-kit = { version = "0.3", optional = true, default-features = false, fe
 objc2-core-foundation = { version = "0.3", optional = true, default-features = false, features = [
     "std",
     "CFCGTypes",
+] }
+objc2-core-graphics = { version = "0.3", optional = true, default-features = false, features = [
+    "std",
+    "CGDirectDisplay",
+    "CGDisplayConfiguration",
 ] }
 objc2-metal = { version = "0.3", optional = true, default-features = false, features = [
     "std",
