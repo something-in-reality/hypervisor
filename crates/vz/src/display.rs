@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained, MainThreadBound};
+use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use hypervisor_core::input::{self, Phase, Touch, Touchpad};
 use hypervisor_core::protocol::InputEvent;
 use hypervisor_devices::gpu::{Display, Frame, Pixels};
@@ -26,8 +26,8 @@ use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSEvent,
-    NSEventModifierFlags, NSEventType, NSResponder, NSScreen, NSTouchPhase, NSTouchTypeMask,
-    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    NSEventModifierFlags, NSEventType, NSMainMenuWindowLevel, NSNormalWindowLevel, NSResponder,
+    NSScreen, NSTouchPhase, NSTouchTypeMask, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGDisplayScreenSize;
@@ -273,22 +273,15 @@ pub fn run<T: Send + 'static>(
     let mut screens = Vec::new();
     let macs = NSScreen::screens(mtm);
     for index in 0..displays as usize {
-        let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1280.0, 800.0));
-        let window = unsafe {
-            NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                frame,
-                NSWindowStyleMask::Titled
-                    | NSWindowStyleMask::Miniaturizable
-                    | NSWindowStyleMask::Resizable,
-                NSBackingStoreType::Buffered,
-                false,
-            )
-        };
+        // Display `index` covers the Mac's screen `index`, or the last.
+        let mac = macs
+            .iter()
+            .nth(index.min(macs.count().saturating_sub(1)))
+            .expect("a screen");
+        let window: Retained<NSWindow> = DisplayWindow::new(mtm, mac.frame()).into_super();
         unsafe { window.setReleasedWhenClosed(false) };
-        // Display `index` on the Mac's screen `index`, or the last.
-        if let Some(mac) = macs.iter().nth(index.min(macs.count().saturating_sub(1))) {
-            window.setFrame_display(mac.visibleFrame(), false);
+        cover(&window);
+        {
             let size = mac.convertRectToBacking(mac.frame()).size;
             eprintln!(
                 "display {index} is on {}, {}x{} pixels at {} Hz",
@@ -336,21 +329,11 @@ pub fn run<T: Send + 'static>(
         .map(|(index, window)| {
             let delegate = WindowDelegate::new(mtm, shared.clone(), index);
             window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-            window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
-            window.center();
             window.makeKeyAndOrderFront(None);
             delegate
         })
         .collect();
     app.activate();
-    // Full screen once the run loop runs: the transition needs it.
-    let full = MainThreadBound::new(windows.clone(), mtm);
-    DispatchQueue::main().exec_async(move || {
-        let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
-        for window in full.get(mtm) {
-            window.toggleFullScreen(None);
-        }
-    });
 
     let screens = shared.clone();
     let worker = thread::spawn(move || {
@@ -385,6 +368,73 @@ pub fn run<T: Send + 'static>(
     NSCursor::unhide();
     drop(delegates);
     worker.join().expect("the guest's thread")
+}
+
+/// Makes the window cover its screen, menu bar and Dock included.
+fn cover(window: &NSWindow) {
+    let Some(screen) = window.screen() else {
+        return;
+    };
+    window.setStyleMask(NSWindowStyleMask::Borderless);
+    window.setLevel(NSMainMenuWindowLevel + 1);
+    window.setFrame_display(screen.frame(), true);
+}
+
+/// Makes the window an ordinary one, two thirds of its screen.
+fn uncover(window: &NSWindow) {
+    let Some(screen) = window.screen() else {
+        return;
+    };
+    let visible = screen.visibleFrame();
+    let size = CGSize::new(
+        visible.size.width * 2.0 / 3.0,
+        visible.size.height * 2.0 / 3.0,
+    );
+    let origin = CGPoint::new(
+        visible.origin.x + (visible.size.width - size.width) / 2.0,
+        visible.origin.y + (visible.size.height - size.height) / 2.0,
+    );
+    window.setStyleMask(
+        NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable,
+    );
+    window.setLevel(NSNormalWindowLevel);
+    window.setFrame_display(CGRect::new(origin, size), true);
+}
+
+define_class!(
+    /// A display's window: borderless while it covers its screen, and able to take the keyboard
+    /// all the same.
+    #[unsafe(super(NSWindow, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct DisplayWindow;
+
+    impl DisplayWindow {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main_window(&self) -> bool {
+            true
+        }
+    }
+);
+
+impl DisplayWindow {
+    fn new(mtm: MainThreadMarker, frame: CGRect) -> Retained<Self> {
+        unsafe {
+            msg_send![
+                Self::alloc(mtm),
+                initWithContentRect: frame,
+                styleMask: NSWindowStyleMask::Borderless,
+                backing: NSBackingStoreType::Buffered,
+                defer: false,
+            ]
+        }
+    }
 }
 
 /// The size of the window's content: in pixels, and in millimetres on its screen's panel.
@@ -431,21 +481,6 @@ define_class!(
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, notification: &NSNotification) {
             self.resized(notification);
-        }
-
-        #[unsafe(method(windowDidEnterFullScreen:))]
-        fn window_did_enter_full_screen(&self, _notification: &NSNotification) {
-            eprintln!("display {} entered full screen", self.ivars().index);
-        }
-
-        #[unsafe(method(windowDidExitFullScreen:))]
-        fn window_did_exit_full_screen(&self, _notification: &NSNotification) {
-            eprintln!("display {} left full screen", self.ivars().index);
-        }
-
-        #[unsafe(method(windowDidFailToEnterFullScreen:))]
-        fn window_did_fail_to_enter_full_screen(&self, _window: &NSWindow) {
-            eprintln!("display {} could not enter full screen", self.ivars().index);
         }
 
         #[unsafe(method(windowDidChangeBackingProperties:))]
@@ -561,6 +596,9 @@ define_class!(
         fn mouse_down(&self, _event: &NSEvent) {
             if !self.ivars().captured.replace(true) {
                 NSCursor::hide();
+                if let Some(window) = self.window() {
+                    cover(&window);
+                }
                 return;
             }
             self.send(&Touchpad::click(true));
@@ -672,8 +710,8 @@ impl InputView {
         self.send(&events);
     }
 
-    /// Returns the keyboard and trackpad to macOS: every held key released, the window out of
-    /// full screen and the cursor shown.
+    /// Returns the keyboard and trackpad to macOS: every held key released, the window an
+    /// ordinary one and the cursor shown.
     fn release(&self) {
         let held: Vec<u16> = self.ivars().held.borrow().iter().copied().collect();
         for key in held {
@@ -681,10 +719,8 @@ impl InputView {
         }
         self.ivars().captured.set(false);
         NSCursor::unhide();
-        if let Some(window) = self.window()
-            && window.styleMask().contains(NSWindowStyleMask::FullScreen)
-        {
-            window.toggleFullScreen(None);
+        if let Some(window) = self.window() {
+            uncover(&window);
         }
     }
 }
