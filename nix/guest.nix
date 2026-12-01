@@ -1,5 +1,16 @@
 # The guest module: what a NixOS guest of the hypervisor runs. sshd, the agent and the home export
 # each listen on virtio-vsock, where the hypervisor dials them.
+#
+# Any guest service is reached from the Mac the same way: a socket unit listening on a vsock port,
+# and a `[[forward]]` in the configuration (`guest = <port>`, `listen = "<address>:<port>"`) whose
+# listener on the Mac carries each connection there. For example:
+#
+#   systemd.sockets.web = {
+#     wantedBy = [ "sockets.target" ];
+#     listenStreams = [ "vsock::8080" ];
+#   };
+#
+# with `web.service` taking the socket as socket-activated services do.
 self:
 {
   config,

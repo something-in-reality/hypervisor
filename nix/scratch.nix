@@ -126,6 +126,23 @@ in
     serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
   };
 
+  # An HTTP responder on vsock port 8080, which the forward check reaches from the Mac.
+  systemd.sockets.scratch-http = {
+    wantedBy = [ "sockets.target" ];
+    listenStreams = [ "vsock::8080" ];
+    socketConfig.Accept = true;
+  };
+  systemd.services."scratch-http@" = {
+    serviceConfig = {
+      ExecStart = pkgs.writeShellScript "scratch-http" ''
+        read -r _
+        printf 'HTTP/1.0 200 OK\r\nContent-Length: 8\r\n\r\nscratch\n'
+      '';
+      StandardInput = "socket";
+      StandardOutput = "socket";
+    };
+  };
+
   environment.systemPackages = with pkgs; [
     stress-ng
     fio

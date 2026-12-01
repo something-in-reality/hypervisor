@@ -1,10 +1,11 @@
 //! The one reconciliation: what a configuration changes against the running guest.
 
 use std::fmt;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Bytes, Config, Hardware, Host, Share, Sound};
+use crate::config::{Bytes, Config, Forward, Hardware, Host, Sound};
 use crate::memory::{self, Peer};
 
 /// A running guest, as its hypervisor answers on the control socket.
@@ -116,13 +117,16 @@ fn sound(sound: Sound) -> String {
     .into()
 }
 
-/// The paths joined by `,`, each read-only one followed by `:ro`.
-fn shares(shares: &[Share]) -> String {
-    let path = |share: &Share| {
-        let suffix = if share.read_only { ":ro" } else { "" };
-        format!("{}{suffix}", share.path.display())
-    };
-    optional((!shares.is_empty()).then(|| shares.iter().map(path).collect::<Vec<_>>().join(",")))
+/// The values joined by `,`; `none` when there are none.
+fn list(values: impl Iterator<Item = String>) -> String {
+    let values: Vec<String> = values.collect();
+    optional((!values.is_empty()).then(|| values.join(",")))
+}
+
+/// A path, followed by `:ro` when it is read-only.
+fn path(path: &Path, read_only: bool) -> String {
+    let suffix = if read_only { ":ro" } else { "" };
+    format!("{}{suffix}", path.display())
 }
 
 /// Plans `candidate` against the running guest, or against none.
@@ -237,9 +241,23 @@ pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &
         ),
         (
             "share",
-            shares(&was.shares),
-            shares(&is.shares),
+            list(
+                was.shares
+                    .iter()
+                    .map(|share| path(&share.path, share.read_only)),
+            ),
+            list(
+                is.shares
+                    .iter()
+                    .map(|share| path(&share.path, share.read_only)),
+            ),
             Effect::AtRestart,
+        ),
+        (
+            "forward",
+            list(was.forwards.iter().map(Forward::to_string)),
+            list(is.forwards.iter().map(Forward::to_string)),
+            Effect::Live,
         ),
     ];
     let mut changes: Vec<_> = rows
@@ -501,6 +519,22 @@ mod tests {
         );
         let plan = change("", 16, "sound = { input = true }");
         assert_eq!(plan.to_string(), "sound off -> input at restart\n");
+    }
+
+    #[test]
+    fn forward_is_live() {
+        let forward = "[[forward]]\nguest = 80\nlisten = \"127.0.0.1:8080\"";
+        let plan = change("", 16, forward);
+        assert_eq!(
+            plan.to_string(),
+            "forward none -> 127.0.0.1:8080=vsock:80 live\n"
+        );
+        assert!(!plan.restart());
+        let plan = change(forward, 16, "");
+        assert_eq!(
+            plan.to_string(),
+            "forward 127.0.0.1:8080=vsock:80 -> none live\n"
+        );
     }
 
     #[test]

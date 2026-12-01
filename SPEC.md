@@ -65,7 +65,8 @@ only as the first guest, used for parity in C1.
     with `ProxyUseFdpass` is faster still, but ssh then prints a `TCP_NODELAY` error at each login).
 
   The running hypervisor re-reads its file when it changes: it compares the file's inode, size and
-  modification time every 2 s, on the tick that also decides memory. belmont writes the file
+  modification time every 250 ms, and a change runs at once the tick that otherwise decides memory
+  every 2 s. belmont writes the file
   atomically, and that is its whole apply. `plan` exists because belmont's plan must say "restarts
   guest `<name>`" before anything is written, and only the running hypervisor can answer that.
   There is no apply verb and no reload signal.
@@ -83,7 +84,9 @@ only as the first guest, used for parity in C1.
   (`connectToPort:`); nothing in the guest dials the Mac. Each guest port is a systemd socket unit:
   - 22: sshd (`sshd -i` per connection), reached on the Mac through `hypervisor connect`;
   - 1024: the agent, one process per connection, JSON lines on its standard input and output;
-  - 445: the guest's home over SMB (E§G).
+  - 445: the guest's home over SMB (E§G);
+  - any other: a guest service's socket unit (`ListenStream=vsock::<port>`), reached through a
+    `[[forward]]`.
 
   Reaching the guest never uses a network address.
 - **Memory.** The machine has exactly the configured `memory`; the balloon only takes memory
@@ -134,9 +137,13 @@ displays = 1                 # one full-screen Mac window per display, with the 
 [[share]]                    # a Mac directory, one virtiofs device under belmont's tag. At restart.
 path = "/Users/dyl/Downloads"
 read_only = false
+
+[[forward]]                  # a TCP listener on the Mac carried to a guest vsock port. Live.
+guest = 8080
+listen = "127.0.0.1:8080"    # "<address>:<port>"; the Mac's LAN address reaches it from the LAN
 ```
 
-Unknown keys are refused. `camera`, `[[forward]]` and `[[usb]]` arrive with their checkpoints
+Unknown keys are refused. `camera` and `[[usb]]` arrive with their checkpoints
 ("Deferred").
 
 The directory holds:
@@ -376,8 +383,6 @@ its checks.
 
 ### Deferred, with the reason
 
-- **`[[forward]]`, and R11.3**: ssh has `hypervisor connect` and the home has its own loopback
-  listener, both derived; no other forward is needed until LAN ports (C10).
 - **Live shares (R8.3's share, R10)**: C1 keeps belmont's one device per share so `dev` boots
   unchanged; C8 replaces them with one device and makes shares live.
 - **Returning memory to the Mac (R3.2, R3.4, E-mem)**: measured not met by the stock balloon. The

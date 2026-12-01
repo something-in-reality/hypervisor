@@ -1,6 +1,7 @@
 //! One guest's configuration, a TOML file, and everything derived from it.
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -98,6 +99,23 @@ impl Share {
     }
 }
 
+/// A listener on the Mac whose connections are carried to a guest vsock port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forward {
+    /// The guest's vsock port.
+    pub guest: u32,
+    /// The Mac's TCP address, `<address>:<port>`.
+    pub listen: SocketAddr,
+}
+
+/// `<listen>=vsock:<guest>`
+impl fmt::Display for Forward {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}=vsock:{}", self.listen, self.guest)
+    }
+}
+
 /// The sound streams the guest has.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -145,6 +163,8 @@ struct File {
     displays: u32,
     #[serde(default)]
     share: Vec<Share>,
+    #[serde(default)]
+    forward: Vec<Forward>,
 }
 
 /// One guest, as its TOML file states it. Unknown keys are refused.
@@ -172,6 +192,9 @@ pub struct Config {
     pub displays: u32,
     /// TOML key `share`.
     pub shares: Vec<Share>,
+    /// TOML key `forward`.
+    #[serde(default)]
+    pub forwards: Vec<Forward>,
 }
 
 /// The Mac's limits, as Virtualization.framework and sysctl report them.
@@ -247,6 +270,7 @@ impl Config {
             rosetta: file.rosetta,
             displays: file.displays,
             shares: file.share,
+            forwards: file.forward,
         })
     }
 
@@ -345,6 +369,7 @@ mod tests {
                 rosetta: false,
                 displays: 0,
                 shares: vec![],
+                forwards: vec![],
             }
         );
     }
@@ -570,5 +595,24 @@ mod tests {
         let mut json = serde_json::to_value(parse("name = \"dev\"").unwrap()).unwrap();
         json.as_object_mut().unwrap().remove("rosetta");
         assert!(!serde_json::from_value::<Config>(json).unwrap().rosetta);
+    }
+
+    #[test]
+    fn forwards() {
+        let config = parse(
+            "name = \"dev\"\n[[forward]]\nguest = 80\nlisten = \"127.0.0.1:8080\"\n\
+             [[forward]]\nguest = 22\nlisten = \"[::1]:2222\"",
+        )
+        .unwrap();
+        let shown: Vec<_> = config.forwards.iter().map(Forward::to_string).collect();
+        assert_eq!(shown, ["127.0.0.1:8080=vsock:80", "[::1]:2222=vsock:22"]);
+        for text in [
+            "[[forward]]\nguest = 80\nlisten = \"8080\"",
+            "[[forward]]\nguest = 80",
+            "[[forward]]\nguest = 80\nlisten = \"127.0.0.1:80\"\nunix = true",
+        ] {
+            let text = format!("name = \"dev\"\n{text}");
+            assert!(matches!(parse(&text), Err(Error::Toml(_))), "{text}");
+        }
     }
 }

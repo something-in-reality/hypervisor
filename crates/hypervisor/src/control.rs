@@ -193,6 +193,7 @@ mod tests {
                 rosetta: false,
                 displays: 0,
                 shares: Vec::new(),
+                forwards: Vec::new(),
             },
             hardware: Hardware {
                 cpus: 8,

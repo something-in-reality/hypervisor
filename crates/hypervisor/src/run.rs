@@ -22,8 +22,11 @@ use crate::forward::{self, Forward, Listen};
 use crate::home::Home;
 use crate::{Error, file, read};
 
-/// How often the configuration is re-read and the balloon's target decided.
+/// How often the balloon's target is decided and the agent asked; a changed configuration file
+/// runs the tick at once.
 const TICK: Duration = Duration::from_secs(2);
+/// How often the configuration file's stamp is compared.
+const WATCH: Duration = Duration::from_millis(250);
 /// How long a guest has to power off when asked.
 const STOP: Duration = Duration::from_secs(90);
 
@@ -120,6 +123,8 @@ struct Guest {
     target: u64,
     /// The loopback listener carried to the guest's SMB server.
     smb: Forward,
+    /// The configuration's forwards, each with its listener or why it is not listening.
+    forwards: Vec<(config::Forward, Result<Forward, String>)>,
     mounted: Option<Home>,
     /// The last failure to mount the home, logged once.
     refused: Option<String>,
@@ -132,6 +137,42 @@ struct Guest {
 
 fn stamp(path: &Path) -> Option<Stamp> {
     fs::metadata(path).ok().map(|metadata| Stamp::of(&metadata))
+}
+
+/// Brings `held` to `wanted`: closes each value no longer wanted and opens each one missing. A
+/// value that failed to open is tried again on the next call, and its error logged when it changes.
+fn reconcile<K: PartialEq + Clone, V>(
+    held: &mut Vec<(K, Result<V, String>)>,
+    wanted: &[K],
+    mut open: impl FnMut(&K) -> Result<V, String>,
+    mut close: impl FnMut(V),
+) {
+    let (kept, gone) = std::mem::take(held)
+        .into_iter()
+        .partition(|(key, _)| wanted.contains(key));
+    *held = kept;
+    gone.into_iter()
+        .filter_map(|(_, value)| value.ok())
+        .for_each(&mut close);
+    for key in wanted {
+        let index = held.iter().position(|(held, _)| held == key);
+        if let Some(index) = index
+            && held[index].1.is_ok()
+        {
+            continue;
+        }
+        let opened = open(key);
+        let logged = index.and_then(|index| held[index].1.as_ref().err());
+        if let Err(message) = &opened
+            && logged != Some(message)
+        {
+            eprintln!("{message}");
+        }
+        match index {
+            Some(index) => held[index].1 = opened,
+            None => held.push((key.clone(), opened)),
+        }
+    }
 }
 
 /// Starts the machine: from the saved state when it matches the hardware and the disk, else by a
@@ -335,6 +376,7 @@ fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
         agent: None,
         target: plan.memory,
         smb,
+        forwards: Vec::new(),
         mounted: None,
         refused: None,
         ticked: SystemTime::now(),
@@ -343,9 +385,15 @@ fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
         _control: control,
     };
     guest.tick();
+    let mut ticked = Instant::now();
     loop {
-        match events.recv_timeout(TICK) {
-            Err(RecvTimeoutError::Timeout) => guest.tick(),
+        match events.recv_timeout(WATCH) {
+            Err(RecvTimeoutError::Timeout) => {
+                if ticked.elapsed() >= TICK || stamp(&guest.path) != guest.seen {
+                    guest.tick();
+                    ticked = Instant::now();
+                }
+            }
             Ok(Event::Terminate) | Err(RecvTimeoutError::Disconnected) => {
                 return Ok(guest.stop(&events));
             }
@@ -388,6 +436,7 @@ impl Guest {
             // The live properties; the rest stay as the machine runs them.
             running.config.memory = candidate.memory;
             running.config.home = candidate.home;
+            running.config.forwards = candidate.forwards;
         }
     }
 
@@ -426,7 +475,7 @@ impl Guest {
 
     fn tick(&mut self) {
         self.reload();
-        let (limit, wanted, point) = {
+        let (limit, wanted, point, forwards) = {
             let mut running = self.running.lock().unwrap();
             let peers = control::peers(&config::running(&self.home), &running.config.name);
             let limit = memory::effective(
@@ -444,8 +493,10 @@ impl Guest {
                 limit,
                 running.config.home.then(|| running.config.name.clone()),
                 running.config.home_mount(&self.home),
+                running.config.forwards.clone(),
             )
         };
+        self.forward(&forwards);
 
         let connected = self.agent.is_some();
         let guest = self.memory();
@@ -502,6 +553,24 @@ impl Guest {
                 }
             }
         }
+    }
+
+    /// Listens for each forward in `wanted` and closes the others.
+    fn forward(&mut self, wanted: &[config::Forward]) {
+        let machine = &self.machine;
+        reconcile(
+            &mut self.forwards,
+            wanted,
+            |forward| {
+                let (machine, port) = (machine.clone(), forward.guest);
+                let listener =
+                    forward::serve(Listen::Tcp(forward.listen), move || machine.connect(port))
+                        .map_err(|error| format!("forward `{forward}`: {error}"))?;
+                eprintln!("forward `{forward}` listens");
+                Ok(listener)
+            },
+            drop,
+        );
     }
 
     fn unmount(&mut self) {

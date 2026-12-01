@@ -8,6 +8,11 @@
 > clone of `dev`'s disk to its login prompt.
 >
 > Interface changes since the first draft, newest first:
+> - 2026-12-02 03:35: new table `[[forward]]` (`guest = <vsock port>`, `listen = "<address>:<port>"`,
+>   live): a TCP listener on the Mac whose connections reach a guest service listening on that
+>   vsock port (a socket unit with `ListenStream=vsock::<port>`; the guest module's header has the
+>   pattern). Nothing listens unless the file asks; `listen` on the Mac's LAN address reaches the
+>   guest from the LAN.
 > - 2026-12-02 02:30: additions only. New key `displays` (default 0, headless): one Mac window
 >   per guest display with the custom GPU, in builds with the `gpu` feature (the installed app
 >   has none yet, and refuses the key above 0). The guest module adds `hypervisor-input.socket`
@@ -80,6 +85,10 @@ The binary every command below names is
 
    [[share]]                                     # one per shared folder; `read_only = true` optional
    path = "/Users/dyl/code"
+
+   [[forward]]                                   # a Mac TCP listener carried to a guest vsock port
+   guest = 8080
+   listen = "127.0.0.1:8080"
    ```
 
    The machine gets the Mac's cores less two, the MAC `02` + sha256(name)[0..5], and one virtiofs
