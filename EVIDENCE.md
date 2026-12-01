@@ -445,5 +445,15 @@ built with `--features vz/gpu`.
   (5120×2880) the guest saw the timing, rejected it and had no mode, so niri disabled the output;
   the EDID now carries no timing for such a size and the guest takes the mode from the display
   information (with the physical size still from the EDID).
+- **The whole path runs** (run of 03:13): niri composites with llvmpipe into the guest's 2D
+  resources, vkcube renders through Venus into shared memory, and the window shows the frames:
+  the scanout captured as a PNG shows niri's hotkey overlay over vkcube's cube.
+  `70-R4.1` passes: the window covers the 5K screen at 5120×2880 and niri's output is
+  5120×2880 at scale 2 (from the EDID's 599×340 mm).
+- **R4.3, first measure (debug build):** during vkcube under niri on the 5K screen (60 Hz),
+  29.3 frames presented per second (longest interval 83 ms), the guest flipping 28.5 times a
+  second: the guest's pace, not the presenter's. Full-frame transfers of 5120×2880 from the
+  guest's pages took 36 ms mean (43 ms longest) in the debug build; with damage, niri transfers
+  less. Not met: 60 here, 120 on the built-in panel.
 - **This Mac has two screens:** the built-in 3024×1964 panel and an external 5K (5120×2880, the
   main screen, 60 Hz). Display `i` goes on screen `i`.
