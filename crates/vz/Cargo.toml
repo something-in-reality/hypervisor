@@ -7,8 +7,14 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The virtio-gpu device under `HYPERVISOR_GPU`; needs virglrenderer and libepoxy through
+# pkg-config.
+gpu = ["dep:hypervisor-devices", "hypervisor-devices/gpu"]
+
 [target.'cfg(target_os = "macos")'.dependencies]
 hypervisor-core.workspace = true
+hypervisor-devices = { path = "../devices", optional = true }
 libc.workspace = true
 thiserror.workspace = true
 block2 = "0.6"

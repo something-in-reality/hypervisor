@@ -5,6 +5,8 @@
 {
   imports = [ ./scratch.nix ];
 
+  # Linux 7.2 and later align blobs to the device's `blob_alignment`: the Mac's 16 KiB pages.
+  boot.kernelPackages = pkgs.linuxPackages_latest;
   boot.initrd.availableKernelModules = [ "virtio_gpu" ];
   hardware.graphics.enable = true;
 

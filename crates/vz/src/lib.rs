@@ -2,6 +2,8 @@
 #![cfg(target_os = "macos")]
 
 pub mod custom;
+#[cfg(feature = "gpu")]
+mod gpu;
 
 use std::ffi::CStr;
 use std::fs;
@@ -117,6 +119,8 @@ struct Objects {
     /// Keeps the Mac from idle sleep while the machine exists (`pmset -g assertions` lists
     /// `PreventUserIdleSystemSleep`).
     _awake: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    /// The GPU device, which its configuration's provider holds weakly.
+    _gpu: Option<Retained<NSObject>>,
 }
 
 /// A value that is only touched on the machine's serial queue.
@@ -193,14 +197,23 @@ impl Machine {
         stopped: impl Fn(Stopped) + Send + 'static,
     ) -> Result<Machine, Error> {
         let boot = matches!(start, Start::Boot);
-        let configuration =
-            configuration(hardware, efi_variables, machine_identifier, serial, boot)?;
+        let gpu = gpu()?;
+        let custom: Vec<_> = gpu.iter().map(|(_, c)| c.clone()).collect();
+        let configuration = configuration(
+            hardware,
+            efi_variables,
+            machine_identifier,
+            serial,
+            boot,
+            &custom,
+        )?;
+        let gpu = gpu.map(|(device, _)| device);
         let delegate = Delegate::new(Box::new(stopped));
         let queue = DispatchQueue::new("hypervisor.machine", DispatchQueueAttr::SERIAL);
         let (sender, receiver) = mpsc::channel();
-        let parts = OnQueue((configuration, delegate, queue.clone()));
+        let parts = OnQueue((configuration, delegate, gpu, queue.clone()));
         queue.exec_async(move || {
-            let (configuration, delegate, queue) = parts.into_inner();
+            let (configuration, delegate, gpu, queue) = parts.into_inner();
             let machine = unsafe {
                 VZVirtualMachine::initWithConfiguration_queue(
                     VZVirtualMachine::alloc(),
@@ -217,6 +230,7 @@ impl Machine {
                 machine,
                 _delegate: delegate,
                 _awake: awake,
+                _gpu: gpu,
             }));
         });
         let objects = receiver.recv().map_err(|_| unanswered("create"))?;
@@ -423,6 +437,7 @@ fn configuration(
     machine_identifier: &Path,
     serial: Serial,
     boot: bool,
+    custom: &[Retained<custom::VZCustomVirtioDeviceConfiguration>],
 ) -> Result<Retained<VZVirtualMachineConfiguration>, Error> {
     let configuration = unsafe { VZVirtualMachineConfiguration::new() };
     unsafe {
@@ -496,6 +511,12 @@ fn configuration(
         configuration.setMemoryBalloonDevices(&NSArray::from_retained_slice(&[
             VZVirtioTraditionalMemoryBalloonDeviceConfiguration::new().into_super(),
         ]));
+        if !custom.is_empty() {
+            custom::VZVirtualMachineConfigurationMacOS27::setCustomVirtioDevices(
+                &*configuration,
+                &NSArray::from_retained_slice(custom),
+            );
+        }
         configuration.setSocketDevices(&NSArray::from_retained_slice(&[
             VZVirtioSocketDeviceConfiguration::new().into_super(),
         ]));
@@ -557,6 +578,27 @@ fn configuration(
             .map_err(|error| framework("validate", &error))?;
     }
     Ok(configuration)
+}
+
+/// A custom device's implementation, and its configuration.
+type CustomDevice = (
+    Retained<NSObject>,
+    Retained<custom::VZCustomVirtioDeviceConfiguration>,
+);
+
+/// The GPU device `HYPERVISOR_GPU` asks for, and its configuration.
+#[cfg(feature = "gpu")]
+fn gpu() -> Result<Option<CustomDevice>, Error> {
+    Ok(gpu::GpuDevice::from_environment()?.map(|device| {
+        let configuration = device.configuration();
+        (device.into_super(), configuration)
+    }))
+}
+
+/// Without the `gpu` feature there is no GPU device.
+#[cfg(not(feature = "gpu"))]
+fn gpu() -> Result<Option<CustomDevice>, Error> {
+    Ok(None)
 }
 
 /// The machine identifier stored at `path`, created and stored when the file is missing.

@@ -1,0 +1,23 @@
+[package]
+name = "hypervisor-devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The virtio-gpu device over rutabaga_gfx and virglrenderer's Venus; needs virglrenderer and
+# libepoxy through pkg-config.
+gpu = ["dep:rutabaga_gfx", "dep:png", "dep:zerocopy", "dep:thiserror"]
+
+[dependencies]
+thiserror = { workspace = true, optional = true }
+zerocopy = { version = "0.8", features = ["derive"], optional = true }
+png = { version = "0.18", optional = true }
+# libkrun's rutabaga_gfx: blob resources on macOS as host pointers (`map_ptr`).
+rutabaga_gfx = { package = "krun-rutabaga-gfx", version = "=0.1.0-1.19.8", features = [
+    "virgl_renderer",
+    "virgl_renderer_next",
+], optional = true }
