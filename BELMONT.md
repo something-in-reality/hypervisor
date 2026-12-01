@@ -8,6 +8,9 @@
 > clone of `dev`'s disk to its login prompt.
 >
 > Interface changes since the first draft, newest first:
+> - 2026-12-02 06:30: no interface change. The guest module enables `fstrim.timer` (hourly,
+>   `lib.mkDefault`; util-linux's unit adds up to 100 minutes of random delay), so space the guest
+>   frees leaves `disk.raw` within a few hours.
 > - 2026-12-02 06:00: no interface change. The disk runs with caching `cached` (the Mac's page
 >   cache under `disk.raw`; synchronization stays `full`, so a guest flush still reaches the SSD);
 >   a running guest's save restores across the change.

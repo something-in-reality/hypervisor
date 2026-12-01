@@ -62,8 +62,16 @@ in
 
       # The disk is an SSD: not rotational, and no I/O scheduler.
       services.udev.extraRules = ''
-        ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="vd[a-z]|nvme[0-9]*n[0-9]*", ATTR{queue/rotational}="0", ATTR{queue/scheduler}="none"
+        ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="vd[a-z]", ATTR{queue/rotational}="0", ATTR{queue/scheduler}="none"
       '';
+
+      # Space the guest frees returns to the Mac: hourly (after util-linux's random delay of up to
+      # 100 minutes) fstrim discards the free blocks of every mounted file system, and the Mac
+      # frees them in `disk.raw`.
+      services.fstrim = {
+        enable = lib.mkDefault true;
+        interval = lib.mkDefault "hourly";
+      };
 
       # The system's sshd, its configuration and its host keys serve the vsock sessions.
       services.openssh.enable = lib.mkDefault true;

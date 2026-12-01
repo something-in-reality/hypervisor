@@ -144,7 +144,8 @@ only as the first guest, used for parity in C1.
   whose guest flush reaches the Mac's permanent storage (R9.2): under `fsync` and `none` the guest
   makes 9,000 to 17,000 fsyncs/s against the Mac's 180 to 330 `F_FULLFSYNC`/s. `cached` puts the
   Mac's page cache under the image: writes and repeated reads run from it, above the Mac's own
-  direct I/O; the cost is file cache on the Mac, which macOS reclaims first. NVMe is not used: it
+  direct I/O; the cost is file cache on the Mac (a 2 GiB guest write adds 1.8 GiB), which macOS
+  counts as available and reclaims first. NVMe is not used: it
   completes FUA writes at about 30,000/s, so ext4's commit block is not durable when fsync
   returns. A custom virtio-blk would not win: ext4 on a device without FUA flushes twice per
   fsync, and both flushes must be full syncs, which is where the guest's fsync rate stops.
@@ -283,7 +284,7 @@ and the procedure. Baselines are today's guest under vfkit (E§D).
 |---|---|---|
 | R9.1 | Within a stated factor of the Mac: fio, direct I/O, psync, queue depth 1, a 1 GiB file, the same jobs on the Mac on the same volume, medians of three interleaved rounds | A: sequential write ≥ 50% of the Mac, sequential read ≥ 50%, random 4k read ≥ 25%, 4k writes with fsync each ≥ 45% (fio's fsync on macOS is `F_FULLFSYNC`). Measured (check 66, load 3.3): 6,918 against 2,775 MiB/s; 8,827 against 2,775 MiB/s; 31,200 against 11,953 IOPS; 177 against 331/s (vfkit: 451 MiB/s, 1,161 MiB/s, 3,542 IOPS, 126/s). The owner's fsync target was 50%: an ext4 fsync is two full syncs on the Mac where fio's is one, so 50% is the limit itself; four runs gave 0.47 to 0.58 (E§O), and the check allows 45% |
 | R9.2 | Guest flushes are durable on the Mac | A: a guest flush costs one `F_FULLFSYNC`: 4k writes with fdatasync each run at most twice the Mac's `F_FULLFSYNC` rate (measured 1.00: 330 against 331/s). O (sudo): `fs_usage -f filesys` shows 1,000 or more full syncs on the image during 1,000 guest fdatasyncs |
-| R9.3 | The image file shrinks after deletes. To verify for raw and ASIF; if neither shrinks, a custom virtio-blk device that punches holes with `F_PUNCHHOLE` replaces the stock one, and R9.1 and R9.2 are run again | A: write 4 GiB, delete it, `fstrim -v /`; `du -k` of the image falls 3.5 GiB or more within 60 s |
+| R9.3 | The image file shrinks after deletes: the guest module enables `fstrim.timer`, hourly | A: `fstrim.timer` active; write 1 GiB, delete it, start `fstrim.service`; `du -k` of the image falls 0.9 GiB or more within 60 s |
 | R9.4 | The guest treats the disk as an SSD (a udev rule in the guest module) | A: `lsblk -d -o ROTA,SCHED` shows `0 none` |
 | R9.5 | Extra disks attach live as USB mass storage | A: adding `[[usb]]` makes `lsblk` list it within 5 s; removing it detaches it |
 
@@ -373,8 +374,11 @@ statement on a scratch guest; the figures are in E§M and E§O.
   `disk_size`, `du` the blocks written), so a guest write can need space the Mac no longer has;
   under `full` the write fails to the guest as an I/O error, and ext4 turns read-only once a journal
   write fails. The Mac's free space should exceed the sum of each guest's `disk_size` less its `du`.
-- **Deletes return space.** virtio-blk passes discard: after `fstrim` the image's `du` falls by
-  what the guest freed (R9.3). Check 64.
+- **Deletes return space within a few hours.** virtio-blk passes discard, and the guest module's
+  `fstrim.timer` trims every mounted file system hourly (util-linux's unit adds up to 100 minutes
+  of random delay): the image's `du` falls by what the guest freed (R9.3, check 64). fstrim takes 0.05 to 0.12 s on a 200 GiB root; ext4's `discard` mount
+  option cost as little (E§O) but belongs to each file system's entry, which the module does not
+  own.
 - **Snapshots are APFS clones.** `cp -c disk.raw` takes 3 ms for the scratch image and 10 ms for a
   200 GiB sparse file (check 65). A clone has another inode, so the saved state never restores into
   it: it boots as after a stop with an unused save. `machine.vzsave` and `machine.json` stay with

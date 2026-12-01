@@ -708,6 +708,11 @@ fsync from 180 to 331/s over the three rounds); the guest's cells moved with it.
   buffered write + `F_FULLFSYNC` 271 and 250/s; `F_NOCACHE` write + `F_FULLFSYNC` 297 and 138/s;
   `F_FULLFSYNC` alone with nothing written 695,325 and 246,506/s (APFS skips a clean file);
   `F_NOCACHE` write + `F_BARRIERFSYNC` 3,826 and 339/s.
+- **The Mac's memory under `cached`** (`vm_stat`, `memory_pressure`, load 2.8): a 2 GiB guest
+  write with direct I/O raised the Mac's file-backed memory from 1,816 to 3,583 MiB, reading it
+  back to 3,604 MiB; free memory stayed at 45 to 46% and the pressure level at 2, since macOS
+  counts file cache as available. Deleting the file and fstrim took it back to 1,597 MiB: a punched
+  hole leaves the cache too.
 - **The guests' queues.** virtio-blk: one queue, 256 requests, `max_sectors_kb` 4096, 254
   segments, read-ahead 8 MiB, discard up to 8 GiB in 512 B units. NVMe: eight queues, 127
   requests, read-ahead 128 KiB, discard up to 2 TiB.
