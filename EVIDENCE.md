@@ -400,7 +400,9 @@ KosmicKrisp, in a 2 GiB scratch guest (Linux 7.3.1, Mesa 26.2.6). Debug build. C
   | texture | 716 | 77 |
   | effect2d (edge) | 879 | 66 |
 
-  At 1920×1080: cube 1633 and phong 1579 through Venus, cube 1209 on lavapipe.
+  At 1920×1080: cube 1633 and phong 1579 through Venus, cube 1209 on lavapipe. Again on the
+  landed build (run `4f4350`, 3024×1964): Venus 925, 914, 948 and 755; lavapipe 418, 153, 85
+  and 67.
 - **MoltenVK through the Vulkan loader does not serve Venus** (run `827d8b`): the guest's Venus
   driver gets `VK_ERROR_INCOMPATIBLE_DRIVER` from `vkCreateInstance` and `vulkaninfo` lists only
   llvmpipe. MoltenVK is a portability driver, which the loader hides from an instance created
