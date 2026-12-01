@@ -465,7 +465,8 @@ impl Guest {
     }
 
     /// Stops the guest: its home is unmounted, then its machine state is saved when the file
-    /// still asks for the hardware it runs on, and otherwise the guest is asked to power off.
+    /// still asks for the hardware it runs on and that hardware can be restored, and otherwise
+    /// the guest is asked to power off.
     fn stop(mut self, events: &Receiver<Event>) -> ExitCode {
         self.unmount();
         let running = self.running.lock().unwrap().clone();
@@ -473,7 +474,7 @@ impl Guest {
             hardware(&candidate, &self.host)
         });
         let (state, record) = (running.config.saved_state(), running.config.saved_record());
-        if hardware == running.hardware {
+        if hardware == running.hardware && !hardware.nested_virtualization {
             match self.machine.save(&state) {
                 Ok(()) => {
                     if let Err(error) = self.machine.stop() {

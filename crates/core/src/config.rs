@@ -138,6 +138,8 @@ struct File {
     #[serde(default)]
     home: bool,
     #[serde(default)]
+    nested_virtualization: bool,
+    #[serde(default)]
     share: Vec<Share>,
 }
 
@@ -155,6 +157,9 @@ pub struct Config {
     pub sound: Sound,
     /// Whether the guest's home is mounted at `<home>/<name>` on the Mac.
     pub home: bool,
+    /// Whether the guest has `/dev/kvm`. A machine with it is not saved on stop: its saved state
+    /// restores into a guest that does not run.
+    pub nested_virtualization: bool,
     /// TOML key `share`.
     pub shares: Vec<Share>,
 }
@@ -185,7 +190,7 @@ pub struct Hardware {
     /// One virtiofs device each, under `Share::tag`.
     pub shares: Vec<Share>,
     pub sound: Sound,
-    /// Whether the guest has `/dev/kvm`: on wherever the Mac supports it.
+    /// Whether the guest has `/dev/kvm`: asked for, and supported by the Mac.
     pub nested_virtualization: bool,
 }
 
@@ -215,6 +220,7 @@ impl Config {
             memory: file.memory,
             sound: file.sound,
             home: file.home,
+            nested_virtualization: file.nested_virtualization,
             shares: file.share,
         })
     }
@@ -241,7 +247,7 @@ impl Config {
             disk: self.disk(),
             shares: self.shares.clone(),
             sound: self.sound,
-            nested_virtualization: host.nested_virtualization,
+            nested_virtualization: self.nested_virtualization && host.nested_virtualization,
         }
     }
 
@@ -307,6 +313,7 @@ mod tests {
                 memory: None,
                 sound: Sound::default(),
                 home: false,
+                nested_virtualization: false,
                 shares: vec![],
             }
         );
@@ -455,7 +462,7 @@ mod tests {
                     output: true,
                     input: false
                 },
-                nested_virtualization: true,
+                nested_virtualization: false,
             }
         );
     }

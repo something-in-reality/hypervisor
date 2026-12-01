@@ -68,6 +68,10 @@ in
   # The firmware loads systemd-boot from the disk's ESP; nothing installs a boot loader.
   boot.loader.grub.enable = false;
 
+  # The ESP stays unmounted: systemd-gpt-auto-generator's automount at /boot is masked, so a
+  # hard stop leaves no FAT dirty bit for the next boot's fsck to clear.
+  systemd.units."boot.automount".enable = false;
+
   # The root, last on the disk so it grows into the space after it.
   systemd.repart.partitions."20-root" = {
     Type = "root";

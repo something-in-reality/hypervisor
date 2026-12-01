@@ -218,6 +218,12 @@ pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &
             Effect::Live,
         ),
         (
+            "nested_virtualization",
+            was.nested_virtualization.to_string(),
+            is.nested_virtualization.to_string(),
+            Effect::AtRestart,
+        ),
+        (
             "share",
             shares(&was.shares),
             shares(&is.shares),

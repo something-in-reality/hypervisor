@@ -189,6 +189,7 @@ mod tests {
                 memory: None,
                 sound: Sound::default(),
                 home: true,
+                nested_virtualization: false,
                 shares: Vec::new(),
             },
             hardware: Hardware {
