@@ -455,5 +455,14 @@ built with `--features vz/gpu`.
   second: the guest's pace, not the presenter's. Full-frame transfers of 5120×2880 from the
   guest's pages took 36 ms mean (43 ms longest) in the debug build; with damage, niri transfers
   less. Not met: 60 here, 120 on the built-in panel.
+- **Display rounds** (one change each; vkcube under niri on the 5K screen, debug builds, the Mac
+  shared with `dev` and other agents' guests):
+  1. Presenting off the device's queue from staging textures, then from the guest's 2D resources
+     kept in Metal buffers (no CPU copy on present): first frames at 29.3 presented per second,
+     guest-paced; not measured apart.
+  2. A transfer row's first guest page found by binary search instead of walking the scatter
+     list from its start (O(rows × pages) per frame): 29.3 → 37.0 presented per second (37.6 in
+     another 5 s window), longest interval 83 → 50 ms; transfers 14 to 16 ms mean per frame.
+     Kept. The transfer from the guest's pages is still the device's largest cost.
 - **This Mac has two screens:** the built-in 3024×1964 panel and an external 5K (5120×2880, the
   main screen, 60 Hz). Display `i` goes on screen `i`.
