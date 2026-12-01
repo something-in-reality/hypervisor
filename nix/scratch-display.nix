@@ -5,8 +5,14 @@
   imports = [ ./scratch-gpu.nix ];
 
   programs.niri.enable = true;
+  # Firefox's GL through zink on Venus: the renderer has no GL of its own (Venus only).
   programs.firefox = {
     enable = true;
+    package = pkgs.firefox.overrideAttrs (old: {
+      buildCommand = old.buildCommand + ''
+        wrapProgram $out/bin/firefox --set MESA_LOADER_DRIVER_OVERRIDE zink
+      '';
+    });
     preferences."gfx.webrender.all" = true;
   };
   services.greetd = {
@@ -26,5 +32,7 @@
     libinput
     evtest
     wev
+    # eglinfo: GL through zink on Venus.
+    mesa-demos
   ];
 }
