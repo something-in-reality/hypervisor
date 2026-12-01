@@ -15,16 +15,6 @@
       '';
     });
   };
-  # Firefox's GL through zink on Venus: the renderer has no GL of its own (Venus only).
-  programs.firefox = {
-    enable = true;
-    package = pkgs.firefox.overrideAttrs (old: {
-      buildCommand = old.buildCommand + ''
-        wrapProgram $out/bin/firefox --set MESA_LOADER_DRIVER_OVERRIDE zink
-      '';
-    });
-    preferences."gfx.webrender.all" = true;
-  };
   # llvmpipe has no render node: niri renders on the card's primary node.
   environment.etc."niri/config.kdl".text = ''
     debug {
