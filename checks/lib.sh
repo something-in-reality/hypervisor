@@ -113,6 +113,7 @@ Host scratch
   Ciphers aes128-gcm@openssh.com
   ServerAliveInterval 2
   ServerAliveCountMax 2
+  ConnectTimeout 10
 EOF
   rm -f "$RUN/pid" "$RUN/status"
   # A separate sh waits for the hypervisor and records its status; being an exec'd program, it

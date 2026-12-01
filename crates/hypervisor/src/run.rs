@@ -468,7 +468,12 @@ impl Guest {
     /// still asks for the hardware it runs on and that hardware can be restored, and otherwise
     /// the guest is asked to power off.
     fn stop(mut self, events: &Receiver<Event>) -> ExitCode {
+        let began = Instant::now();
         self.unmount();
+        eprintln!(
+            "stopping: home unmounted after {:.1} s",
+            began.elapsed().as_secs_f32()
+        );
         let running = self.running.lock().unwrap().clone();
         let hardware = read(&self.path).map_or(running.hardware.clone(), |(candidate, _)| {
             hardware(&candidate, &self.host)
@@ -485,8 +490,9 @@ impl Guest {
                         fs::write(&record, serde_json::to_vec(&saved).unwrap()).is_ok()
                     });
                     eprintln!(
-                        "saved the machine state{}",
-                        if written { "" } else { ", without its record" }
+                        "saved the machine state{} after {:.1} s",
+                        if written { "" } else { ", without its record" },
+                        began.elapsed().as_secs_f32()
                     );
                     return ExitCode::SUCCESS;
                 }
