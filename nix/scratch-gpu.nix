@@ -11,8 +11,15 @@
   environment.systemPackages = with pkgs; [
     vulkan-tools
     vkmark
-    google-amber
+    # GCC 15's array-bounds warning in its bundled SPIRV-Tools stops the build otherwise.
+    (google-amber.overrideAttrs (old: {
+      env = (old.env or { }) // {
+        NIX_CFLAGS_COMPILE = "-Wno-error=array-bounds";
+      };
+    }))
     drm_info
+    # modetest: page flips of dumb buffers on the scanout, with the rate it reaches.
+    libdrm.bin
   ];
 
   # A triangle rendered offscreen at 1920×1080; `amber -i frame.png triangle.amber` writes it.
