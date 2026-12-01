@@ -472,5 +472,7 @@ built with `--features vz/gpu`.
      6.3 ms mean per frame (from 14 to 16), yet 30.8 to 32.2 presented per second at Mac load 10
      to 13: the rate is the guest's, whose niri composites 5120×2880 with llvmpipe on 9 vCPUs.
      R4.3 waits on GPU composition in the guest (E§J's dma-buf export), not on the device.
-- **This Mac has two screens:** the built-in 3024×1964 panel and an external 5K (5120×2880, the
-  main screen, 60 Hz). Display `i` goes on screen `i`.
+- **This Mac has two screens:** the built-in 3024×1964 panel (set to look like 1800×1169, so
+  3600×2338 pixels, 120 Hz) and an external 5K (5120×2880, the main screen, 60 Hz). Display `i`
+  goes on screen `i`. With `displays = 2` niri has two outputs, 5120×2880 and 3600×2338, one in
+  each screen's window (`75-R4.5`, run of 03:52).
