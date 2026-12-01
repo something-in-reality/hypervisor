@@ -177,7 +177,8 @@ pub struct Hardware {
     pub cpus: usize,
     /// The machine's memory, fixed at start; the balloon only takes memory away from it.
     pub memory: u64,
-    pub mac: Mac,
+    /// The NAT network device's address; `None`, no network device.
+    pub mac: Option<Mac>,
     pub disk: PathBuf,
     /// One virtiofs device each, under `Share::tag`.
     pub shares: Vec<Share>,
@@ -232,7 +233,7 @@ impl Config {
         Hardware {
             cpus: host.cpus.saturating_sub(2).max(1),
             memory: memory.min(host.maximum_guest_memory),
-            mac: self.mac(),
+            mac: Some(self.mac()),
             disk: self.disk(),
             shares: self.shares.clone(),
             sound: self.sound,
@@ -441,7 +442,7 @@ mod tests {
             Hardware {
                 cpus: 10,
                 memory: 8 * GIB,
-                mac: config.mac(),
+                mac: Some(config.mac()),
                 disk: "/Users/dyl/Library/Application Support/hypervisor/dev/disk.raw".into(),
                 shares: config.shares.clone(),
                 sound: Sound {

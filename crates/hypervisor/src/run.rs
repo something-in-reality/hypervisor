@@ -39,6 +39,16 @@ fn host() -> Host {
     host
 }
 
+/// The hardware `config` asks for; with `HYPERVISOR_TEST_NO_NETWORK` set, without its network
+/// device, for booting a copy of a guest that must not reach its network.
+fn hardware(config: &Config, host: &Host) -> Hardware {
+    let mut hardware = config.hardware(host);
+    if std::env::var_os("HYPERVISOR_TEST_NO_NETWORK").is_some() {
+        hardware.mac = None;
+    }
+    hardware
+}
+
 /// Prints the plan of the candidate file against the running guest; fails when it is refused.
 pub fn plan(path: &Path) -> Result<ExitCode, Error> {
     let (candidate, home) = read(path)?;
@@ -216,7 +226,7 @@ pub fn run(path: &Path) -> Result<ExitCode, Error> {
     let (console, reads, writes) =
         Console::open(&config.console_log()).map_err(file(&config.console_log()))?;
     let (sender, events) = mpsc::channel();
-    let hardware = config.hardware(&host);
+    let hardware = hardware(&config, &host);
     let started = Instant::now();
     let machine = Arc::new(start(&config, &hardware, &reads, &writes, &sender)?);
     drop((reads, writes));
@@ -460,7 +470,7 @@ impl Guest {
         self.unmount();
         let running = self.running.lock().unwrap().clone();
         let hardware = read(&self.path).map_or(running.hardware.clone(), |(candidate, _)| {
-            candidate.hardware(&self.host)
+            hardware(&candidate, &self.host)
         });
         let (state, record) = (running.config.saved_state(), running.config.saved_record());
         if hardware == running.hardware {
