@@ -31,6 +31,7 @@
       render-drm-device "/dev/dri/card0"
     }
   '';
+  systemd.user.services.niri.environment.NIRI_CONFIG = "/etc/niri/config.kdl";
   services.greetd = {
     enable = true;
     settings.default_session = {
