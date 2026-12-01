@@ -128,14 +128,16 @@ sound = { output = true, input = true }   # default both false. At restart.
 home = true                  # mount the guest's home at ~/<name>; the guest names the user. Live.
 nested_virtualization = true # /dev/kvm in the guest; default false. At restart. No saved state with it.
 rosetta = true               # x86-64 binaries through Rosetta, when the Mac has it; default false. At restart.
+displays = 1                 # one full-screen Mac window per display, with the GPU; default 0,
+                             # headless. At restart. No saved state with displays.
 
 [[share]]                    # a Mac directory, one virtiofs device under belmont's tag. At restart.
 path = "/Users/dyl/Downloads"
 read_only = false
 ```
 
-Unknown keys are refused. `displays`, `camera`, `[[forward]]` and `[[usb]]` arrive with their
-checkpoints ("Deferred").
+Unknown keys are refused. `camera`, `[[forward]]` and `[[usb]]` arrive with their checkpoints
+("Deferred").
 
 The directory holds:
 - `disk.raw`, `efi-variables`, `machine-identifier`;
