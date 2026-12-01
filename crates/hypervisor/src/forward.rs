@@ -29,9 +29,9 @@ pub struct Forward {
 
 /// Listens at `listen` and carries each accepted connection, both directions with half-close, to
 /// the stream `dial` returns. A connection whose dial fails is closed. Returns once listening.
-pub fn serve(
+pub fn serve<Guest: AsFd + Send + Sync + 'static>(
     listen: Listen,
-    dial: impl Fn() -> io::Result<OwnedFd> + Send + Sync + 'static,
+    dial: impl Fn() -> io::Result<Guest> + Send + Sync + 'static,
 ) -> io::Result<Forward> {
     let dial = Arc::new(dial);
     let listener = Listener::new(listen, move |client| {

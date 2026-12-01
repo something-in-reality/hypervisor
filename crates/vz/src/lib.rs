@@ -5,7 +5,7 @@ use std::ffi::CStr;
 use std::fs;
 use std::io;
 use std::mem::ManuallyDrop;
-use std::os::fd::{BorrowedFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -283,8 +283,9 @@ impl Machine {
                   pointers are null or valid, and the connection's descriptor is open while \
                   the connection lives"
     )]
-    pub fn connect(&self, port: u32) -> io::Result<OwnedFd> {
+    pub fn connect(&self, port: u32) -> io::Result<Connection> {
         let refused = |message: String| io::Error::new(io::ErrorKind::ConnectionRefused, message);
+        let queue = self.queue.clone();
         self.call(move |vm, sender| {
             let devices = unsafe { vm.socketDevices() };
             let Some(device) = devices
@@ -296,12 +297,13 @@ impl Machine {
             };
             let handler = RcBlock::new(
                 move |connection: *mut VZVirtioSocketConnection, error: *mut NSError| {
-                    let result = match unsafe { (connection.as_ref(), error.as_ref()) } {
+                    let result = match unsafe { (Retained::retain(connection), error.as_ref()) } {
                         (_, Some(error)) => Err(refused(message(error))),
-                        (Some(connection), None) => {
-                            unsafe { BorrowedFd::borrow_raw(connection.fileDescriptor()) }
-                                .try_clone_to_owned()
-                        }
+                        (Some(connection), None) => Ok(Connection {
+                            descriptor: unsafe { connection.fileDescriptor() },
+                            object: ManuallyDrop::new(OnQueue(connection)),
+                            queue: queue.clone(),
+                        }),
                         (None, None) => Err(refused("no connection".into())),
                     };
                     let _ = sender.send(result);
@@ -352,6 +354,34 @@ impl Machine {
         })
         .recv()
         .unwrap_or_else(|_| Err(unanswered(operation)))
+    }
+}
+
+/// A connection to a vsock port in the guest. Virtualization.framework ends the connection when
+/// its object is released, so the descriptor, and every duplicate of it, works only while this
+/// value lives.
+pub struct Connection {
+    queue: DispatchRetained<DispatchQueue>,
+    /// Released on `queue` when the connection is dropped.
+    object: ManuallyDrop<OnQueue<Retained<VZVirtioSocketConnection>>>,
+    descriptor: RawFd,
+}
+
+impl AsFd for Connection {
+    #[expect(
+        unsafe_code,
+        reason = "the object owns the descriptor and lives as long as `self`"
+    )]
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        unsafe { BorrowedFd::borrow_raw(self.descriptor) }
+    }
+}
+
+impl Drop for Connection {
+    #[expect(unsafe_code, reason = "`object` is not used after this")]
+    fn drop(&mut self) {
+        let object = unsafe { ManuallyDrop::take(&mut self.object) };
+        self.queue.exec_async(move || drop(object));
     }
 }
 

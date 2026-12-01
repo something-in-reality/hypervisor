@@ -65,6 +65,7 @@ struct Agent {
     writer: File,
     /// Whether the guest's clock was stepped over this connection.
     stepped: bool,
+    _connection: vz::Connection,
 }
 
 impl Agent {
@@ -76,11 +77,12 @@ impl Agent {
         ] {
             rustix::net::sockopt::set_socket_timeout(&connection, timeout, Some(TICK))?;
         }
-        let writer = File::from(connection);
+        let writer = File::from(connection.as_fd().try_clone_to_owned()?);
         Ok(Agent {
             reader: BufReader::new(writer.try_clone()?),
             writer,
             stepped: false,
+            _connection: connection,
         })
     }
 
@@ -265,8 +267,11 @@ pub fn run(path: &Path) -> Result<ExitCode, Error> {
                 }
                 Request::Console => console.attach(stream),
                 Request::Connect { port } => {
-                    if let Ok(connection) = machine.connect(port) {
-                        let _ = control::send_descriptor(&stream, connection.as_fd());
+                    // The connection lasts until the client closes the control stream.
+                    if let Ok(connection) = machine.connect(port)
+                        && control::send_descriptor(&stream, connection.as_fd()).is_ok()
+                    {
+                        let _ = std::io::copy(&mut stream, &mut std::io::sink());
                     }
                 }
             },
