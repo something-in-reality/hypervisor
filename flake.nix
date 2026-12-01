@@ -1,0 +1,52 @@
+{
+  description = "Run Linux guests on a Mac through Virtualization.framework";
+
+  inputs = {
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    crane.url = "github:ipetkov/crane";
+  };
+
+  outputs =
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+      crane,
+    }:
+    let
+      inherit (nixpkgs) lib;
+      perSystem =
+        system:
+        import ./nix/workspace.nix {
+          inherit self lib crane;
+          pkgs = nixpkgs.legacyPackages.${system};
+          toolchain =
+            pkgs: (rust-overlay.lib.mkRustBin { } pkgs).fromRustupToolchainFile ./rust-toolchain.toml;
+        };
+      systems = lib.genAttrs [
+        "aarch64-darwin"
+        "aarch64-linux"
+      ] perSystem;
+    in
+    {
+      packages = lib.mapAttrs (_: s: s.packages) systems;
+      apps = lib.mapAttrs (_: s: s.apps) systems;
+      devShells = lib.mapAttrs (_: s: s.devShells) systems;
+
+      # The guest side: sshd, the home export and the agent, each on virtio-vsock.
+      nixosModules.guest = import ./nix/guest.nix self;
+
+      # The scratch guest the harness boots; `config.system.build.image` is its raw disk image.
+      nixosConfigurations.scratch = lib.nixosSystem {
+        system = "aarch64-linux";
+        modules = [
+          self.nixosModules.guest
+          ./nix/scratch.nix
+        ];
+      };
+    };
+}

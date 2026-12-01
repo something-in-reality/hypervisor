@@ -1,0 +1,13 @@
+[package]
+name = "hypervisor-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hypervisor-core.workspace = true
+serde_json.workspace = true
+rustix = { version = "1", features = ["time"] }

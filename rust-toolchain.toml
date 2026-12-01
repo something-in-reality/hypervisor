@@ -1,0 +1,6 @@
+# The workspace's toolchain. The darwin target lets the Mac-only crates type-check on Linux.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["rustfmt", "clippy", "rust-analyzer", "rust-src"]
+targets = ["aarch64-apple-darwin"]
