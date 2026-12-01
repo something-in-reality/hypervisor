@@ -1,6 +1,8 @@
 //! A guest as Virtualization.framework runs it. The crate is empty off macOS.
 #![cfg(target_os = "macos")]
 
+pub mod custom;
+
 use std::ffi::CStr;
 use std::fs;
 use std::io;
