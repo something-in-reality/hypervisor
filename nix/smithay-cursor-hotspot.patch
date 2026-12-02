@@ -1,6 +1,6 @@
 diff -ru a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
---- a/src/backend/drm/compositor/mod.rs	2026-12-02 17:33:47.700317100 +1100
-+++ b/src/backend/drm/compositor/mod.rs	2026-12-02 19:43:27.796693972 +1100
+--- a/src/backend/drm/compositor/mod.rs	2026-12-02 23:16:15.673840027 +1100
++++ b/src/backend/drm/compositor/mod.rs	2026-12-02 23:16:15.696315206 +1100
 @@ -487,6 +487,8 @@
      pub damage_clips: Option<PlaneDamageClips>,
      pub plane_claim: PlaneClaim,
@@ -100,8 +100,8 @@ diff -ru a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
              buffer: element_config.buffer.clone(),
              damage_clips,
 diff -ru a/src/backend/drm/device/mod.rs b/src/backend/drm/device/mod.rs
---- a/src/backend/drm/device/mod.rs	2026-12-02 17:33:47.701253397 +1100
-+++ b/src/backend/drm/device/mod.rs	2026-12-02 17:34:33.334704829 +1100
+--- a/src/backend/drm/device/mod.rs	2026-12-02 23:16:15.674013361 +1100
++++ b/src/backend/drm/device/mod.rs	2026-12-02 23:16:15.696613081 +1100
 @@ -250,6 +250,9 @@
  
          Ok(
@@ -113,8 +113,8 @@ diff -ru a/src/backend/drm/device/mod.rs b/src/backend/drm/device/mod.rs
              } else {
                  info!("Falling back to LegacyDrmDevice");
 diff -ru a/src/backend/drm/surface/atomic.rs b/src/backend/drm/surface/atomic.rs
---- a/src/backend/drm/surface/atomic.rs	2026-12-02 17:33:47.701032938 +1100
-+++ b/src/backend/drm/surface/atomic.rs	2026-12-02 17:34:33.334574912 +1100
+--- a/src/backend/drm/surface/atomic.rs	2026-12-02 23:16:15.674363611 +1100
++++ b/src/backend/drm/surface/atomic.rs	2026-12-02 23:16:15.710759838 +1100
 @@ -343,6 +343,7 @@
              let plane_state = PlaneState {
                  handle: self.plane,
@@ -167,9 +167,26 @@ diff -ru a/src/backend/drm/surface/atomic.rs b/src/backend/drm/surface/atomic.rs
              if self.mapping.plane_prop_handle(handle, "IN_FENCE_FD").is_ok() {
                  if let Some(fence) = config.fence.as_ref().map(|f| f.as_raw_fd()) {
                      plane_props.insert("IN_FENCE_FD", property::Value::SignedRange(fence as i64));
+@@ -1517,6 +1527,16 @@
+                     self.request.add_property(handle, prop, property::Value::Blob(0));
+                 }
+             }
++            if let (Ok(x), Ok(y)) = (
++                self.mapping.plane_prop_handle(handle, "HOTSPOT_X"),
++                self.mapping.plane_prop_handle(handle, "HOTSPOT_Y"),
++            ) {
++                let hotspot = config.hotspot.unwrap_or_default();
++                self.request
++                    .add_property(handle, x, property::Value::SignedRange(hotspot.x as i64));
++                self.request
++                    .add_property(handle, y, property::Value::SignedRange(hotspot.y as i64));
++            }
+             if let Ok(prop) = self.mapping.plane_prop_handle(handle, "IN_FENCE_FD") {
+                 if let Some(fence) = config.fence.as_ref().map(|f| f.as_raw_fd()) {
+                     self.request
 diff -ru a/src/backend/drm/surface/gbm.rs b/src/backend/drm/surface/gbm.rs
---- a/src/backend/drm/surface/gbm.rs	2026-12-02 17:33:47.701071854 +1100
-+++ b/src/backend/drm/surface/gbm.rs	2026-12-02 17:34:33.334388702 +1100
+--- a/src/backend/drm/surface/gbm.rs	2026-12-02 23:16:15.674414069 +1100
++++ b/src/backend/drm/surface/gbm.rs	2026-12-02 23:16:15.696805081 +1100
 @@ -219,6 +219,7 @@
          let plane_state = PlaneState {
              handle: drm.plane(),
@@ -187,8 +204,8 @@ diff -ru a/src/backend/drm/surface/gbm.rs b/src/backend/drm/surface/gbm.rs
                  dst,
                  transform: Transform::Normal,
 diff -ru a/src/backend/drm/surface/mod.rs b/src/backend/drm/surface/mod.rs
---- a/src/backend/drm/surface/mod.rs	2026-12-02 17:33:47.701113105 +1100
-+++ b/src/backend/drm/surface/mod.rs	2026-12-02 17:34:22.318351483 +1100
+--- a/src/backend/drm/surface/mod.rs	2026-12-02 23:16:15.674481736 +1100
++++ b/src/backend/drm/surface/mod.rs	2026-12-02 23:16:15.696858414 +1100
 @@ -155,6 +155,8 @@
      pub fb: framebuffer::Handle,
      /// Optional fence
@@ -199,8 +216,8 @@ diff -ru a/src/backend/drm/surface/mod.rs b/src/backend/drm/surface/mod.rs
  
  /// VRR support state
 diff -ru a/src/backend/renderer/element/mod.rs b/src/backend/renderer/element/mod.rs
---- a/src/backend/renderer/element/mod.rs	2026-12-02 19:43:27.770081095 +1100
-+++ b/src/backend/renderer/element/mod.rs	2026-12-02 19:43:27.786257197 +1100
+--- a/src/backend/renderer/element/mod.rs	2026-12-02 23:16:15.675385903 +1100
++++ b/src/backend/renderer/element/mod.rs	2026-12-02 23:16:15.696952789 +1100
 @@ -492,6 +492,16 @@
      /// Not marking a cursor element as `Cursor` may result in lower performance and increased power usage.
      /// In contrast, marking elements that change frequently as `Cursor` can degrade performance significantly.
