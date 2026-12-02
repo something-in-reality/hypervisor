@@ -60,8 +60,9 @@ Host work
   ServerAliveInterval 15
 ```
 
-The machine has the Mac's cores less two and exactly its `memory`; a memory balloon returns what
-the guest frees. Stopping (`SIGTERM`) unmounts the guest's home and saves the machine; the next
+The machine has the Mac's cores less two and its `memory`, which a change to the file sets live
+through a memory balloon; that is the guest's limit, and memory the guest has touched is not
+returned to the Mac. Stopping (`SIGTERM`) unmounts the guest's home and saves the machine; the next
 `run` restores it.
 
 ## Install
