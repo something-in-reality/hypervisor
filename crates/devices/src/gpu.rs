@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::io::IoSliceMut;
 use std::ops::DerefMut;
 
+pub use hypervisor_core::config::Renderer;
+
 use rutabaga_gfx::{
     RUTABAGA_BLOB_MEM_GUEST, RUTABAGA_BLOB_MEM_HOST3D_GUEST, RUTABAGA_CAPSET_VENUS,
     RUTABAGA_CAPSET_VIRGL, RUTABAGA_CAPSET_VIRGL2, RUTABAGA_MAP_CACHE_MASK, ResourceCreate3D,
@@ -293,12 +295,13 @@ const NATIVE_SHARE_TEXTURE: u32 = 1 << 12;
 const PAGE: u64 = 16 << 10;
 
 impl<P: Pixels> Gpu<P> {
-    /// A device with one scanout per display and the Venus capset. `present` takes each flushed
+    /// A device with one scanout per display, offering the guest `renderer`'s capsets. `present` takes each flushed
     /// frame of a scanout and returns its number, by which the flush's answer waits for the
     /// display (`Wait::Shown`); `fence` is called, from the renderer's threads, for each
     /// signalled fence.
     pub fn new(
         displays: Vec<Display>,
+        renderer: Renderer,
         present: impl FnMut(usize, Frame<'_, P>) -> u64 + 'static,
         cursor: impl FnMut(Cursor) + 'static,
         fence: impl Fn(Fence) + Send + Sync + 'static,
@@ -332,7 +335,10 @@ impl<P: Pixels> Gpu<P> {
         let rutabaga = RutabagaBuilder::new(
             RutabagaComponentType::VirglRenderer,
             i32::from(flags) as u32 | NATIVE_SHARE_TEXTURE,
-            1 << RUTABAGA_CAPSET_VIRGL | 1 << RUTABAGA_CAPSET_VIRGL2 | 1 << RUTABAGA_CAPSET_VENUS,
+            match renderer {
+                Renderer::Virgl => 1 << RUTABAGA_CAPSET_VIRGL | 1 << RUTABAGA_CAPSET_VIRGL2,
+                Renderer::Venus => 1 << RUTABAGA_CAPSET_VENUS,
+            },
         )
         .build(handler, None)
         .map_err(|error| Error::Gpu(format!("rutabaga: {error}")))?;

@@ -17,7 +17,7 @@ use std::thread;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use hypervisor_devices::gpu::{self, Display, Fences, Frame, Gpu, Reply, Wait};
+use hypervisor_devices::gpu::{self, Display, Fences, Frame, Gpu, Renderer, Reply, Wait};
 use hypervisor_devices::virtio_gpu;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -118,7 +118,10 @@ impl log::Log for RendererLog {
 
 impl GpuDevice {
     /// The device with one scanout per display of `screens`; `None` without displays.
-    pub(crate) fn new(screens: Option<Screens>) -> Result<Option<Retained<Self>>, Error> {
+    pub(crate) fn new(
+        screens: Option<Screens>,
+        renderer: Renderer,
+    ) -> Result<Option<Retained<Self>>, Error> {
         let Some(screens) = screens else {
             return Ok(None);
         };
@@ -157,7 +160,7 @@ impl GpuDevice {
         thread::Builder::new()
             .name("hypervisor-gpu".into())
             .spawn(move || {
-                let gpu = match Gpu::new(displays, present, cursor, on_fence) {
+                let gpu = match Gpu::new(displays, renderer, present, cursor, on_fence) {
                     Ok(gpu) => gpu,
                     Err(error) => {
                         let _ = made.send(Err(error.to_string()));

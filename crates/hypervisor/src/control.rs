@@ -192,6 +192,7 @@ mod tests {
                 nested_virtualization: false,
                 rosetta: false,
                 displays: 0,
+                renderer: Default::default(),
                 shares: Vec::new(),
                 forwards: Vec::new(),
                 usb: Vec::new(),
@@ -206,6 +207,7 @@ mod tests {
                 nested_virtualization: false,
                 rosetta: false,
                 displays: 0,
+                renderer: Default::default(),
             },
             memory,
         }
