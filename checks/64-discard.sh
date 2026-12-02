@@ -1,7 +1,7 @@
 #!/bin/bash
 # requirement: R9.3
 # needs: A
-# threshold: fstrim.timer is active; after writing 1 GiB, deleting it and starting fstrim.service (what the timer runs), du -k of disk.raw falls by 0.9 GiB or more within 60 s
+# threshold: the guest sends no discards: discard_max_bytes of /dev/vda is 0, fstrim fails as not supported, fstrim.timer is not active, and du -k of disk.raw does not fall after a 1 GiB file is deleted
 # checkpoint: C9
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -9,15 +9,14 @@
 trap 'guest rm -f /root/discard || true' EXIT
 
 usage() { du -k "$DIR/disk.raw" | cut -f1; }
-discard=$(guest 'lsblk -dn -o DISC-GRAN,DISC-MAX /dev/vda')
-before=$(usage)
+limit=$(guest 'cat /sys/block/vda/queue/discard_max_bytes')
+timer=$(guest 'systemctl is-active fstrim.timer' || true)
 guest 'dd if=/dev/urandom of=/root/discard bs=1M count=1024 conv=fsync status=none'
 written=$(usage)
 guest 'rm /root/discard && sync'
-timer=$(guest 'systemctl is-active fstrim.timer' || true)
-trim=$(guest 'systemctl start fstrim.service && journalctl -u fstrim.service -o cat | grep trimmed | tail -n 1' || true)
-shrunk() { [ $((written - $(usage))) -ge $((900 * 1024)) ]; }
-seconds=$(elapsed wait_for 60 shrunk) || seconds=none
+trim=$(guest 'fstrim -v / 2>&1' || true)
+sleep 5
 after=$(usage)
-measured "fstrim.timer $timer; discard granularity, maximum: $discard; du -k $before, after writing $written, after deleting and '$trim' $after (shrunk within 60 s: $seconds)"
-[ "$timer" = active ] && [ "$seconds" != none ]
+measured "discard_max_bytes $limit; fstrim.timer $timer; fstrim: '$trim'; du -k after writing $written, after deleting and fstrim $after"
+[ "$limit" = 0 ] && [ "$timer" != active ] && echo "$trim" | grep -qi 'not supported' &&
+  [ "$after" -ge $((written - 64 * 1024)) ]

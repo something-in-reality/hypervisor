@@ -60,18 +60,14 @@ in
         "uinput"
       ];
 
-      # The disk is an SSD: not rotational, and no I/O scheduler.
+      # The disk is an SSD: not rotational, and no I/O scheduler. It takes no discards: a discard
+      # limit of 0 makes the block layer refuse every one (fstrim, the `discard` mount option,
+      # blkdiscard) with EOPNOTSUPP, since Virtualization.framework's virtio-blk offers discard
+      # and has no setting to withhold it.
       services.udev.extraRules = ''
-        ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="vd[a-z]", ATTR{queue/rotational}="0", ATTR{queue/scheduler}="none"
+        ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="vd[a-z]", ATTR{queue/rotational}="0", ATTR{queue/scheduler}="none", ATTR{queue/discard_max_bytes}="0"
       '';
-
-      # Space the guest frees returns to the Mac: hourly (after util-linux's random delay of up to
-      # 100 minutes) fstrim discards the free blocks of every mounted file system, and the Mac
-      # frees them in `disk.raw`.
-      services.fstrim = {
-        enable = lib.mkDefault true;
-        interval = lib.mkDefault "hourly";
-      };
+      services.fstrim.enable = false;
 
       # The system's sshd, its configuration and its host keys serve the vsock sessions.
       services.openssh.enable = lib.mkDefault true;

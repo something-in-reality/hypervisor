@@ -8,6 +8,13 @@
 > clone of `dev`'s disk to its login prompt.
 >
 > Interface changes since the first draft, newest first:
+> - 2026-12-02 13:45: **pin the commit that adds this line (`fix(nix): send the disk no discards`), or later, before `dev`'s next system switch.** The guest
+>   module no longer enables `fstrim.timer` and sets the disk's discard limit to 0, so the guest
+>   sends no discards at all. `dev`'s root reported inode checksum errors 2.5 minutes after its
+>   first fstrim (58.9 GiB at 12:58:49) and the guest panicked; discard through
+>   Virtualization.framework's virtio-blk is the prime suspect until a check shows it safe. The
+>   module now sets `services.fstrim.enable = false` without a priority: a configuration that
+>   enables it fails to evaluate rather than trimming. `disk.raw` keeps the blocks the guest frees.
 > - 2026-12-02 06:30: no interface change. The guest module enables `fstrim.timer` (hourly,
 >   `lib.mkDefault`; util-linux's unit adds up to 100 minutes of random delay), so space the guest
 >   frees leaves `disk.raw` within a few hours.
