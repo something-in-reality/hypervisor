@@ -16,8 +16,10 @@ clean=$(shutdown_evidence)
 forced=$(grep -c 'FORCED STOP' "$RUN/hypervisor.log" || true)
 echo "stop with a hardware change: $seconds s; $clean; forced stops logged $forced"
 
-# A stop the guest cannot act on: the guest is in its firmware or initrd.
+# A stop the guest cannot act on: the guest is in its firmware or initrd, with a hardware change
+# pending, so its state is not saved.
 stop
+configure sound '{ output = true }'
 rm -f "$RUN/pid" "$RUN/status"
 HOME=$HV_HOME /bin/sh -c '"$0" run "$1" & echo $! >"$2/pid"; wait $!; echo $? >"$2/status"' \
   "$HV" "$CFG" "$RUN" </dev/null >>"$RUN/hypervisor.log" 2>&1 &
@@ -25,7 +27,8 @@ wait_for 5 test -s "$RUN/pid"
 sleep 1
 early=$(elapsed stop) || true
 loud=$(grep -c 'FORCED STOP' "$RUN/hypervisor.log" || true)
-grep 'FORCED STOP' "$RUN/hypervisor.log" | tail -n 1
+grep 'FORCED STOP' "$RUN/hypervisor.log" | tail -n 1 || true
+write_config
 start
 
 measured "stop $seconds s, $clean, forced $forced; early stop $early s, forced $((loud - forced))"

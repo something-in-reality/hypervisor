@@ -798,3 +798,14 @@ Mac's unified log, read only.
 - **Discard through the framework's virtio-blk** advertises granularity 512 B and 8 GiB per
   request, and has no setting in the 27.0 SDK. The block layer takes at most 4 GiB less a sector
   from `discard_max_bytes`; 0 refuses every discard.
+- **Reproduced, and the disk was intact** (scratch guest, the hypervisor of 23:50 Dec 1 with
+  caching `automatic`, synchronization `full`, `checks/63-trim.sh`). After two online resizes and
+  before any discard, the guest logged `iget: checksum invalid` (inode #53553) and `Bad message`,
+  and 8 store files it never writes read differently after a cache drop. The disk, attached to
+  another guest with its journal replayed, passed `e2fsck -fn`, and the 8 files matched the image
+  byte for byte: `automatic` handed the running guest wrong data. Under `cached`/`full` the same
+  steps with a 52.2 GiB fstrim gave no mismatch and no ext4 error, in one run. The device reports
+  `write_zeroes_unmap_max_bytes` 0, so the guest's write-zeroes write zeroes and deallocate nothing.
+  Not run: `automatic` with and without the guest's discards, which would show whether discard is
+  the trigger; discard stays refused.
+
