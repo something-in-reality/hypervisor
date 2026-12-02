@@ -411,10 +411,12 @@ pub fn run<T: Send + 'static>(
         cover(&window);
         let size = display(&window);
         eprintln!(
-            "display {index} is on {}, {}x{} pixels at {} Hz",
+            "display {index} is on {}, {}x{} pixels, {}x{} mm at {} Hz",
             mac.localizedName(),
             size.pixels.0,
             size.pixels.1,
+            size.millimetres.0,
+            size.millimetres.1,
             size.refresh
         );
         window.setTitle(&NSString::from_str(title));
