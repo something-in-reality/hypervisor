@@ -152,7 +152,7 @@ struct RendererLog;
 
 impl log::Log for RendererLog {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.target().starts_with("rutabaga_gfx")
+        metadata.target().contains("rutabaga_gfx")
     }
 
     fn log(&self, record: &log::Record<'_>) {
