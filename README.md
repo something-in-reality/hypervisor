@@ -110,3 +110,5 @@ checks in `checks/`.
 
 Status: the headless half (reach, home, memory, saved state) is implemented; display, input and
 GPU follow. SPEC.md's checkpoints say what is proven.
+
+Licensed under the [MIT license](LICENSE-MIT).
