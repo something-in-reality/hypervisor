@@ -24,12 +24,12 @@ rm -rf $D /run/trim
 mkdir -p $D/new $D/churn /run/trim
 cd /run/trim
 find /nix/store -type f -print0 | xargs -0 sha256sum >store.sums
-# 40,000 small files of 1 to 64 KiB in 200 directories, and 16 files of 1 GiB.
+# 40,000 small files of 1 to 64 KiB in 200 directories, and 4 files of 1 GiB (the Mac's free space bounds the run).
 for d in $(seq 200); do
   mkdir $D/s$d
   for f in $(seq 200); do head -c $(((RANDOM % 64 + 1) * 1024)) /dev/urandom >$D/s$d/$f; done
 done
-for f in $(seq 16); do dd if=/dev/urandom of=$D/big$f bs=1M count=1024 status=none; done
+for f in $(seq 4); do dd if=/dev/urandom of=$D/big$f bs=1M count=1024 status=none; done
 sync
 find $D -type f -print0 | sort -z | xargs -0 sha256sum >all.sums
 awk 'NR % 2 == 0 { print $2 }' all.sums | xargs rm -f
