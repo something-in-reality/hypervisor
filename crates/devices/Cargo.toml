@@ -10,10 +10,9 @@ workspace = true
 [features]
 # The virtio-gpu device over rutabaga_gfx and virglrenderer's Venus; needs virglrenderer and
 # libepoxy through pkg-config.
-gpu = ["dep:hypervisor-core", "dep:rutabaga_gfx", "dep:zerocopy", "dep:thiserror"]
+gpu = ["dep:rutabaga_gfx", "dep:zerocopy", "dep:thiserror"]
 
 [dependencies]
-hypervisor-core = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 zerocopy = { version = "0.8", features = ["derive"], optional = true }
 # libkrun's rutabaga_gfx: blob resources on macOS as host pointers (`map_ptr`).
