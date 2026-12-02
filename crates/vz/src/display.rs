@@ -82,6 +82,8 @@ struct Screen {
     layer: Retained<CAMetalLayer>,
     /// The guest's pointer, above the frame; changed on the main thread only.
     cursor: Retained<CALayer>,
+    /// When the guest last moved the pointer, on the media clock.
+    moved: Mutex<f64>,
     /// The view's size.
     size: Mutex<Display>,
     /// Called with the new size when the view's size in pixels changes.
@@ -436,6 +438,18 @@ impl Screens {
     /// Shows the guest's pointer: a layer above display `index`'s frame, moved without waiting for
     /// a frame, as a hardware cursor plane is.
     pub fn cursor(&self, cursor: Cursor) {
+        if let Cursor::Move { scanout, .. } = cursor {
+            let now = CACurrentMediaTime();
+            let mut moved = self.0.screens[scanout].moved.lock().unwrap();
+            if now - *moved >= 1.0 {
+                eprintln!(
+                    "display {scanout}: cursor moved after {:.1} s at {:.3}",
+                    now - *moved,
+                    wall(now)
+                );
+            }
+            *moved = now;
+        }
         let screens = self.clone();
         let image = match &cursor {
             Cursor::Image { pixels, .. } => cursor_image(pixels).map(CursorImage),
@@ -707,6 +721,7 @@ pub fn run<T: Send + 'static>(
         screens.push(Screen {
             layer,
             cursor,
+            moved: Mutex::new(0.0),
             size: Mutex::new(size),
             resized: Mutex::new(None),
             mailbox: Mutex::default(),
