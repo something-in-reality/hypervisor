@@ -273,6 +273,11 @@ mod tests {
         client.read_exact(&mut buffer).unwrap();
         assert_eq!(&buffer, b"pong");
         drop(forward);
-        assert!(TcpStream::connect(address).is_err());
+        // A child another test spawns holds a copy of the listener from its fork to its exec.
+        let dropped = std::time::Instant::now();
+        while TcpStream::connect(address).is_ok() {
+            assert!(dropped.elapsed() < std::time::Duration::from_secs(1));
+            thread::yield_now();
+        }
     }
 }
