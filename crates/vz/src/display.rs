@@ -86,7 +86,7 @@ struct Screen {
     size: Mutex<Display>,
     /// Called with the new size when the view's size in pixels changes.
     resized: Mutex<Option<Resized>>,
-    /// The newest frame the presenter has not taken, and what waits for frames to be taken.
+    /// The newest frame the presenter has not taken, and what waits for frames to be copied.
     mailbox: Mutex<Mailbox>,
     /// Signalled when a frame is staged.
     staged: Condvar,
@@ -100,11 +100,14 @@ struct Mailbox {
     frame: Option<Staged>,
     /// The number of the last frame staged.
     staged: u64,
-    /// The number of the last frame taken by the presenter.
-    taken: u64,
-    /// Calls to make once the frame of their number, or a later one, is taken.
-    waiting: Vec<(u64, Box<dyn FnOnce() + Send>)>,
+    /// The number of the last frame the GPU has copied into a drawable, or dropped.
+    copied: u64,
+    /// Calls to make once the frame of their number, or a later one, is copied.
+    waiting: Vec<(u64, Done)>,
 }
+
+/// What waits for a frame to be copied: a flush's answer.
+type Done = Box<dyn FnOnce() + Send>;
 
 /// The pixels of the guest's scanouts, which the GPU copies into drawables directly: Metal buffers
 /// holding its 2D resources' pixels or the renderer's host memory behind its blob resources, or
@@ -373,20 +376,21 @@ impl Screens {
     }
 
     /// Stages `frame` for display `index`'s next refresh and returns its number. It never waits:
-    /// the guest is paced by `after`, which holds each flush's answer until its frame is taken.
+    /// the guest is paced by `after`, which holds each flush's answer until its frame is copied. A
+    /// frame that cannot be shown is number 0, which waits for nothing.
     pub fn present(&self, index: usize, frame: Frame<'_, FrameBuffer>) -> u64 {
         let flushed = CACurrentMediaTime();
         let screen = &self.0.screens[index];
         let (width, height) = (frame.width as usize, frame.height as usize);
         let (stride, offset) = (frame.stride as usize, frame.offset as usize);
         let mut mailbox = screen.mailbox.lock().unwrap();
-        mailbox.staged += 1;
-        let number = mailbox.staged;
         if matches!(frame.pixels, FrameBuffer::Buffer(_))
             && (stride < width * 4 || frame.pixels.len() < offset + stride * height)
         {
-            return number;
+            return 0;
         }
+        mailbox.staged += 1;
+        let number = mailbox.staged;
         mailbox.frame = Some(Staged {
             number,
             buffer: frame.pixels.clone(),
@@ -449,11 +453,11 @@ impl Screens {
         CATransaction::commit();
     }
 
-    /// Calls `then` once display `index` has taken frame `number`, or a later one: at once if it
-    /// has.
+    /// Calls `then` once display `index` has copied frame `number`, or a later one: at once if
+    /// it has.
     pub fn after(&self, index: usize, number: u64, then: impl FnOnce() + Send + 'static) {
         let mut mailbox = self.0.screens[index].mailbox.lock().unwrap();
-        if mailbox.taken >= number || mailbox.frame.is_none() && mailbox.staged >= number {
+        if mailbox.copied >= number {
             drop(mailbox);
             then();
         } else {
@@ -489,15 +493,7 @@ impl Screens {
                     }
                 }
             };
-            mailbox.taken = staged.number;
-            let (ready, waiting) = std::mem::take(&mut mailbox.waiting)
-                .into_iter()
-                .partition(|(number, _)| *number <= staged.number);
-            mailbox.waiting = waiting;
             drop(mailbox);
-            for (_, then) in ready {
-                then();
-            }
             if std::mem::take(&mut first) {
                 let bounds = screen.layer.bounds().size;
                 eprintln!(
@@ -506,18 +502,21 @@ impl Screens {
                 );
             }
             taken += 1;
+            let number = staged.number;
             if !self.show(index, staged) {
                 undrawn += 1;
+                self.copied(index, number);
             }
         }
     }
 
     /// Copies the frame (a texture, or at `offset` in a buffer with rows `stride` bytes apart)
-    /// into display `index`'s next drawable and presents it.
-    /// Whether a drawable took the frame.
+    /// into display `index`'s next drawable and presents it; whether a drawable took it. Once the
+    /// GPU has copied it, what waits for the frame runs, so the guest reuses no buffer the copy
+    /// still reads.
     fn show(&self, index: usize, staged: Staged) -> bool {
         let Staged {
-            number: _,
+            number,
             buffer,
             offset,
             stride,
@@ -587,11 +586,13 @@ impl Screens {
         });
         let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
         unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&shown)) };
+        let screens = self.clone();
         let copied = RcBlock::new(
             move |commands: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 if let Some(error) = unsafe { commands.as_ref() }.error() {
                     eprintln!("display {index}: Metal: {}", crate::message(&error));
                 }
+                screens.copied(index, number);
             },
         );
         unsafe { commands.addCompletedHandler(RcBlock::as_ptr(&copied)) };
@@ -599,6 +600,18 @@ impl Screens {
         commands.commit();
         drop(buffer);
         true
+    }
+
+    /// Frame `number` of display `index` is copied, or dropped: runs what waited for it.
+    fn copied(&self, index: usize, number: u64) {
+        let mut mailbox = self.0.screens[index].mailbox.lock().unwrap();
+        mailbox.copied = mailbox.copied.max(number);
+        let (ready, waiting) = std::mem::take(&mut mailbox.waiting)
+            .into_iter()
+            .partition(|(waits, _)| *waits <= number);
+        mailbox.waiting = waiting;
+        drop(mailbox);
+        ready.into_iter().for_each(|(_, then): (u64, Done)| then());
     }
 }
 
@@ -642,6 +655,8 @@ pub fn run<T: Send + 'static>(
         layer.setDevice(Some(&device));
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
         layer.setFramebufferOnly(false);
+        // One drawable on the screen and one being filled: a frame is shown at the next refresh.
+        layer.setMaximumDrawableCount(2);
         layer.setOpaque(true);
         layer.setContentsScale(window.backingScaleFactor());
         let cursor = CALayer::new();
@@ -696,11 +711,13 @@ pub fn run<T: Send + 'static>(
             delegate
         })
         .collect();
-    // A process launchd starts, not LaunchServices, is never activated cooperatively, and Stage
-    // Manager then keeps its windows off the screen: the guest's display takes the screen.
+    // Activated once, as the first windows open, and never again, so a running guest never takes
+    // the focus later. Cooperative activation (`activate`) waits for the active app to yield,
+    // which no app does for a process launchd starts; unactivated, Stage Manager keeps its
+    // windows off the screen.
     #[expect(
         deprecated,
-        reason = "the one activation that does not wait for another app to yield"
+        reason = "the one activation that needs no other app to yield, for a process launchd starts"
     )]
     app.activateIgnoringOtherApps(true);
 

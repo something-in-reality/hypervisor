@@ -93,7 +93,16 @@ define_class!(
                 let request = element
                     .readBytesWithExactLength_error(element.readBuffersAvailableByteCount())
                     .map_or_else(|_| Vec::new(), |data| data.to_vec());
-                self.job(Job::Request(request, element));
+                let screens = &self.ivars().screens;
+                match gpu::cursor_move(&request) {
+                    Some((cursor @ gpu::Cursor::Move { scanout, .. }, ok))
+                        if scanout < screens.count() =>
+                    {
+                        screens.cursor(cursor);
+                        answer(&element, &ok);
+                    }
+                    _ => self.job(Job::Request(request, element)),
+                }
             }
         }
     }

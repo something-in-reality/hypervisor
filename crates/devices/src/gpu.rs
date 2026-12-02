@@ -943,6 +943,22 @@ fn frame<'a, P: Pixels>(
     }
 }
 
+/// A cursor move in `request` and its answer: moves need none of the device's state, so they
+/// are shown without waiting behind the renderer's work.
+pub fn cursor_move(request: &[u8]) -> Option<(Cursor, Vec<u8>)> {
+    let (hdr, body) = split::<ctrl_hdr>(request)?;
+    if hdr.type_ != CMD_MOVE_CURSOR {
+        return None;
+    }
+    let (c, _) = split::<update_cursor>(body)?;
+    let cursor = Cursor::Move {
+        scanout: c.pos.scanout_id as usize,
+        x: c.pos.x,
+        y: c.pos.y,
+    };
+    Some((cursor, reply(RESP_OK_NODATA, &hdr).as_bytes().to_vec()))
+}
+
 fn now(bytes: Vec<u8>) -> Reply {
     Reply {
         bytes,
