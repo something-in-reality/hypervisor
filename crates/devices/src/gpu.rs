@@ -2,10 +2,7 @@
 //! and 2D resources (the guest's dumb buffers) in host memory for the scanout.
 
 use std::collections::HashMap;
-use std::fs;
 use std::ops::DerefMut;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use rutabaga_gfx::{
     RUTABAGA_BLOB_MEM_GUEST, RUTABAGA_BLOB_MEM_HOST3D_GUEST, RUTABAGA_CAPSET_VENUS,
@@ -245,15 +242,6 @@ pub struct Frame<'a, P> {
     pub pixels: &'a P,
 }
 
-/// Flush counts of the scanouts and transfer times of the 2D resources, reported every 5 s.
-struct Stats {
-    since: Instant,
-    flushes: u32,
-    transfers: u32,
-    transfer: Duration,
-    transfer_max: Duration,
-}
-
 /// Shows a flushed frame of a scanout.
 type Present<P> = Box<dyn FnMut(usize, Frame<'_, P>)>;
 
@@ -266,10 +254,6 @@ pub struct Gpu<P: Pixels = Vec<u8>> {
     /// 3D resources' textures, once a scanout shows them.
     textures: HashMap<u32, P>,
     scanouts: Vec<Scanout>,
-    stats: Stats,
-    /// When `<capture>/capture` exists at a flush of scanout 0, the frame is written to
-    /// `<capture>/scanout.png` and the file removed.
-    capture: Option<PathBuf>,
     /// Shows each flushed frame of a scanout.
     present: Present<P>,
 }
@@ -287,7 +271,6 @@ impl<P: Pixels> Gpu<P> {
     /// fence.
     pub fn new(
         displays: Vec<Display>,
-        capture: Option<PathBuf>,
         present: impl FnMut(usize, Frame<'_, P>) + 'static,
         fence: impl Fn(Fence) + Send + Sync + 'static,
     ) -> Result<Gpu<P>, Error> {
@@ -331,14 +314,6 @@ impl<P: Pixels> Gpu<P> {
             images: HashMap::new(),
             blobs: HashMap::new(),
             textures: HashMap::new(),
-            stats: Stats {
-                since: Instant::now(),
-                flushes: 0,
-                transfers: 0,
-                transfer: Duration::ZERO,
-                transfer_max: Duration::ZERO,
-            },
-            capture,
             present: Box::new(present),
         })
     }
@@ -585,12 +560,7 @@ impl<P: Pixels> Gpu<P> {
                     .images
                     .get_mut(&c.resource_id)
                     .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
-                let start = Instant::now();
                 transfer(image, &c, memory)?;
-                let took = start.elapsed();
-                self.stats.transfers += 1;
-                self.stats.transfer += took;
-                self.stats.transfer_max = self.stats.transfer_max.max(took);
                 nodata()
             }
             CMD_RESOURCE_CREATE_3D => {
@@ -813,8 +783,7 @@ impl<P: Pixels> Gpu<P> {
         Err(RESP_ERR_UNSPEC)
     }
 
-    /// Shows a flush of scanout `index`, counts it, reports every 5 s, and captures scanout 0's
-    /// frame when asked.
+    /// Shows a flush of scanout `index`.
     fn flushed(&mut self, index: usize) {
         let Gpu {
             scanouts,
@@ -826,36 +795,6 @@ impl<P: Pixels> Gpu<P> {
         } = self;
         if let Some(frame) = frame(scanouts[index], images, blobs, textures) {
             present(index, frame);
-        }
-        let stats = &mut self.stats;
-        stats.flushes += 1;
-        let elapsed = stats.since.elapsed();
-        if elapsed >= Duration::from_secs(5) {
-            let mean = stats.transfer.as_secs_f64() * 1e3 / stats.transfers.max(1) as f64;
-            eprintln!(
-                "gpu: {} flushes in {:.1} s ({:.1}/s), transfer to host {mean:.2} ms mean, {:.2} ms max",
-                stats.flushes,
-                elapsed.as_secs_f64(),
-                stats.flushes as f64 / elapsed.as_secs_f64(),
-                stats.transfer_max.as_secs_f64() * 1e3,
-            );
-            *stats = Stats {
-                since: Instant::now(),
-                flushes: 0,
-                transfers: 0,
-                transfer: Duration::ZERO,
-                transfer_max: Duration::ZERO,
-            };
-        }
-        let Some(directory) = self.capture.as_ref().filter(|_| index == 0) else {
-            return;
-        };
-        let request = directory.join("capture");
-        if fs::remove_file(&request).is_ok()
-            && let Some(frame) = frame(self.scanouts[0], &self.images, &self.blobs, &self.textures)
-            && let Err(error) = png(&frame, &directory.join("scanout.png"))
-        {
-            eprintln!("gpu: capture: {error}");
         }
     }
 }
@@ -974,40 +913,6 @@ fn transfer<P: Pixels>(
         }
     }
     Ok(())
-}
-
-/// Writes the frame as an RGBA PNG.
-fn png<P: Pixels>(frame: &Frame<'_, P>, path: &Path) -> Result<(), Error> {
-    let file = fs::File::create(path).map_err(|source| Error::File {
-        path: path.to_owned(),
-        source,
-    })?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), frame.width, frame.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let (stride, offset, row) = (
-        frame.stride as usize,
-        frame.offset as usize,
-        frame.width as usize * 4,
-    );
-    let rgba: Vec<u8> = (0..frame.height as usize)
-        .filter_map(|y| {
-            frame
-                .pixels
-                .get(offset + y * stride..offset + y * stride + row)
-        })
-        .flat_map(|line| line.as_chunks::<4>().0)
-        .flat_map(|p| match frame.format {
-            FORMAT_B8G8R8A8_UNORM | FORMAT_B8G8R8X8_UNORM => [p[2], p[1], p[0], 255],
-            FORMAT_A8R8G8B8_UNORM | FORMAT_X8R8G8B8_UNORM => [p[1], p[2], p[3], 255],
-            FORMAT_A8B8G8R8_UNORM | FORMAT_X8B8G8R8_UNORM => [p[3], p[2], p[1], 255],
-            _ => [p[0], p[1], p[2], 255],
-        })
-        .collect();
-    encoder
-        .write_header()
-        .and_then(|mut writer| writer.write_image_data(&rgba))
-        .map_err(|error| Error::Gpu(format!("png `{}`: {error}", path.display())))
 }
 
 #[cfg(test)]

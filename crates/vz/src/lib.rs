@@ -751,8 +751,7 @@ type CustomDevice = (
     Retained<custom::VZCustomVirtioDeviceConfiguration>,
 );
 
-/// The GPU device: presenting into `screens`, or offscreen when `HYPERVISOR_GPU` asks for one;
-/// and its configuration.
+/// The GPU device presenting into `screens`, and its configuration.
 #[cfg(feature = "gpu")]
 fn gpu(screens: Option<Screens>) -> Result<Option<CustomDevice>, Error> {
     Ok(gpu::GpuDevice::new(screens)?.map(|device| {

@@ -2,10 +2,7 @@
 //! resources mapped into its shared memory region. The renderer runs on a thread of its own,
 //! as virglrenderer's OpenGL contexts are bound to the thread that made them; the device's queue
 //! takes the guest's requests to it and its answers back.
-//!
-//! Present when `HYPERVISOR_GPU` is set to the scanout's size, `<width>x<height>`. With
-//! `HYPERVISOR_GPU_CAPTURE=<directory>`, creating `<directory>/capture` makes the next flush of
-//! the scanout write `<directory>/scanout.png`.
+
 #![expect(
     unsafe_code,
     reason = "a subclass of NSObject, without `Drop`, implementing the custom device delegates' \
@@ -15,7 +12,6 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::thread;
 
@@ -119,36 +115,17 @@ impl log::Log for RendererLog {
 }
 
 impl GpuDevice {
-    /// The device with one scanout per display of `screens`, or one offscreen at the size
-    /// `HYPERVISOR_GPU` gives; `None` with neither.
+    /// The device with one scanout per display of `screens`; `None` without displays.
     pub(crate) fn new(screens: Option<Screens>) -> Result<Option<Retained<Self>>, Error> {
-        let displays = match &screens {
-            Some(screens) => (0..screens.count())
-                .map(|index| screens.size(index))
-                .collect(),
-            None => {
-                let Ok(size) = std::env::var("HYPERVISOR_GPU") else {
-                    return Ok(None);
-                };
-                let pixels = size
-                    .split_once('x')
-                    .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
-                    .ok_or_else(|| Error::Framework {
-                        operation: "gpu",
-                        message: format!("`HYPERVISOR_GPU` is `{size}`, not `<width>x<height>`"),
-                    })?;
-                // An offscreen scanout on a 254 ppi, 60 Hz panel.
-                vec![Display {
-                    pixels,
-                    millimetres: (pixels.0 / 10, pixels.1 / 10),
-                    refresh: 60,
-                }]
-            }
+        let Some(screens) = screens else {
+            return Ok(None);
         };
+        let displays = (0..screens.count())
+            .map(|index| screens.size(index))
+            .collect();
         if log::set_logger(&RendererLog).is_ok() {
-            log::set_max_level(log::LevelFilter::Debug);
+            log::set_max_level(log::LevelFilter::Warn);
         }
-        let capture = std::env::var_os("HYPERVISOR_GPU_CAPTURE").map(PathBuf::from);
         let queue = DispatchQueue::new("hypervisor.gpu", DispatchQueueAttr::SERIAL);
         let pending: Pending = Arc::new(OnQueue(RefCell::new(Fences::default())));
         let on_fence = {
@@ -165,11 +142,7 @@ impl GpuDevice {
         };
         let present = {
             let screens = screens.clone();
-            move |index, frame: Frame<'_, FrameBuffer>| {
-                if let Some(screens) = &screens {
-                    screens.present(index, frame);
-                }
-            }
+            move |index, frame: Frame<'_, FrameBuffer>| screens.present(index, frame)
         };
         // The renderer's thread makes the device and reports its configuration space.
         let (jobs, received) = mpsc::channel::<OnQueue<Job>>();
@@ -178,7 +151,7 @@ impl GpuDevice {
         thread::Builder::new()
             .name("hypervisor-gpu".into())
             .spawn(move || {
-                let gpu = match Gpu::new(displays, capture, present, on_fence) {
+                let gpu = match Gpu::new(displays, present, on_fence) {
                     Ok(gpu) => gpu,
                     Err(error) => {
                         let _ = made.send(Err(error.to_string()));
@@ -225,15 +198,13 @@ impl GpuDevice {
                 });
             }
         });
-        if let Some(screens) = screens {
-            let device = Arc::new(OnQueue(this.clone()));
-            for index in 0..screens.count() {
-                let (device, queue) = (Arc::clone(&device), this.ivars().queue.clone());
-                screens.on_resize(index, move |size| {
-                    let device = Arc::clone(&device);
-                    queue.exec_async(move || device.0.job(Job::Resize(index, size)));
-                });
-            }
+        let device = Arc::new(OnQueue(this.clone()));
+        for index in 0..screens.count() {
+            let (device, queue) = (Arc::clone(&device), this.ivars().queue.clone());
+            screens.on_resize(index, move |size| {
+                let device = Arc::clone(&device);
+                queue.exec_async(move || device.0.job(Job::Resize(index, size)));
+            });
         }
         Ok(Some(this))
     }
