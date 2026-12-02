@@ -466,19 +466,23 @@ impl Screens {
         number
     }
 
-    /// The guest's pointer image on a display becomes the Mac cursor's image over its view.
+    /// The guest's pointer image on a display becomes the Mac cursor's image over its view; where
+    /// the guest shows none, a clear one.
     pub fn cursor(&self, cursor: Cursor) {
-        let (scanout, shown) = match cursor {
+        let (scanout, hot, pixels) = match cursor {
             Cursor::Image {
                 scanout,
                 hot,
                 pixels,
-            } => match cursor_image(&pixels) {
-                Some(image) => (scanout, Shown::Image(CursorImage(image), hot)),
-                None => (scanout, Shown::Nothing),
-            },
-            Cursor::Hidden { scanout } => (scanout, Shown::Nothing),
+            } => (scanout, hot, pixels),
+            Cursor::Hidden { scanout } => {
+                (scanout, (0, 0), vec![0; (CURSOR * CURSOR * 4) as usize])
+            }
         };
+        let Some(image) = cursor_image(&pixels) else {
+            return;
+        };
+        let shown = Shown::Image(CursorImage(image), hot);
         DispatchQueue::main().exec_async(move || {
             VIEWS.with_borrow(|views| {
                 if let Some(view) = views.get(scanout) {
@@ -1141,8 +1145,6 @@ impl WindowDelegate {
 enum Shown {
     /// The Mac's arrow: the guest has given no pointer image.
     Arrow,
-    /// Nothing: the guest hides its pointer.
-    Nothing,
     /// The guest's pointer image, with its hot spot in the image's pixels.
     Image(CursorImage, (u32, u32)),
 }
@@ -1373,8 +1375,8 @@ impl InputView {
     }
 
     /// The cursor the view gives the Mac's pointer: the guest's image, sized as the frame is
-    /// shown, or an empty one where the guest hides its pointer. `None`, the Mac's arrow, while
-    /// macOS has the pointer or the guest has given no image.
+    /// shown. `None`, the Mac's arrow, while macOS has the pointer or the guest has given no
+    /// image.
     fn cursor(&self) -> Option<Retained<NSCursor>> {
         let ivars = self.ivars();
         if !ivars.captured.get() {
@@ -1385,14 +1387,11 @@ impl InputView {
         let scale = self.bounds().size.width / f64::from(width.max(1));
         let side = f64::from(CURSOR) * scale;
         let size = CGSize::new(side, side);
-        let (image, hot) = match &*ivars.shown.borrow() {
-            Shown::Arrow => return None,
-            Shown::Nothing => (NSImage::initWithSize(NSImage::alloc(), size), (0, 0)),
-            Shown::Image(CursorImage(image), hot) => (
-                NSImage::initWithCGImage_size(NSImage::alloc(), image, size),
-                *hot,
-            ),
+        let shown = ivars.shown.borrow();
+        let Shown::Image(CursorImage(image), hot) = &*shown else {
+            return None;
         };
+        let image = NSImage::initWithCGImage_size(NSImage::alloc(), image, size);
         // The hot spot is from the image's top left, in points.
         let hot = CGPoint::new(f64::from(hot.0) * scale, f64::from(hot.1) * scale);
         Some(NSCursor::initWithImage_hotSpot(
