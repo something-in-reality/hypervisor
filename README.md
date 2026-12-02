@@ -108,7 +108,7 @@ checks in `checks/`.
 - [EVIDENCE.md](EVIDENCE.md): the SDK facts and probe results they rest on.
 - [BELMONT.md](BELMONT.md): what belmont does per guest, and what it can delete.
 
-Status: the headless half (reach, home, memory, saved state) is implemented; display, input and
-GPU follow. SPEC.md's checkpoints say what is proven.
+Status: everything but the display, live shares and the camera is implemented; SPEC.md's
+checkpoints say what is open.
 
 Licensed under the [MIT license](LICENSE-MIT).

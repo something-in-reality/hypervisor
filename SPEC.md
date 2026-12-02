@@ -92,63 +92,27 @@ only as the first guest, used for parity in C1.
     `[[forward]]`.
 
   Reaching the guest never uses a network address.
-- **Memory.** The machine has exactly the configured `memory`; the balloon only takes memory
-  away. Measured on VZ (E§H):
-  - the balloon negotiates deflate-on-OOM, so what it holds stays in the guest's `MemTotal` and
-    shows as used, and the guest can take it back under pressure. A ceiling at the Mac's maximum
-    with the balloon holding the difference gives a guest whose tools see 18 GiB with 16 GiB used
-    and whose limit is not enforced, so that design is dropped;
-  - what the stock balloon takes stays in the machine's footprint on the Mac (36 MiB came back
-    of 776 MiB). So it does not return memory, and R3.2 and R3.4 are not met with it.
-
-  The balloon's target (`targetVirtualMachineMemorySize`, set every 2 s because a target set
-  before the guest's driver is up is not kept; 1 GiB moves in about 5 s) is therefore only the
-  guest's limit: its `memory`, lowered live in the file or by the two-guest rule (R3.3), which
-  keeps the guest from touching more. Raising `memory` above the size the machine started with
-  applies at restart.
-
-  Returning freed memory to the Mac is not possible on macOS 27: the guest's memory belongs to the
-  framework's process, and a custom balloon that releases pages through `VZGuestMemoryMapping`
-  (`MADV_FREE_REUSABLE`, `MADV_ZERO`, `MADV_FREE`, `msync(MS_KILLPAGES)`) lowered that process's
-  footprint by 0 MiB of 1 GiB (E§H). Free page reporting cannot be built either: the framework
-  gives a device no address for the guest's reported pages. R3.2 and R3.4 are therefore not met,
-  and a guest keeps what it has touched until it restarts.
-- **Stopping saves the machine state when it can be restored, and otherwise shuts down cleanly.** VZ
-  refuses to restore into different hardware (verified, E§C). So hardware changes apply at restart,
-  and everything else survives hypervisor upgrades and Mac reboots.
+- **Memory.** The machine has exactly its `memory`. The stock balloon's target is the guest's
+  limit (its `memory`, lowered live or by R3.3), set every 2 s; what the balloon takes stays in
+  the framework's footprint, and no custom balloon or page reporting returns memory to the Mac on
+  macOS 27 (E§H). Raising `memory` applies at restart.
+- **Stopping saves the machine state when it can be restored, and otherwise shuts down cleanly,**
+  within launchd's 60 s (R8.4). VZ refuses to restore into different hardware (E§C), so hardware
+  changes apply at restart and everything else survives upgrades and Mac reboots.
 - **Display: one Mac window per guest display, normally full screen; niri is the only window
   manager.** C2 passed (E§J): the custom GPU (Venus on KosmicKrisp) presents into each window's
   `CAMetalLayer`, and the keyboard and trackpad reach the guest's uinput devices over vsock.
   niri composites with llvmpipe and only Vulkan clients reach the GPU (E§J, E§K, E§P); each
   window covers its screen without a full-screen space.
-- **Clipboard through the session agent**; VZ's SPICE port offers only on/off.
-  - In the guest, `hypervisor-agent session` is a clipboard manager through the compositor's
-    `ext-data-control-v1` (niri 26.04 and sway 1.12 both have it, so `wlr-data-control` is not
-    used). On the Mac, one thread owns `NSPasteboard` and reads its `changeCount` every 200 ms.
-  - One connection carries everything (`core::clipboard`): JSON lines, `offer` when a side's
-    clipboard changes, `want` and `file` requests answered in order by `data` and its bytes.
-    vsock moves about 1 GiB/s (R1.4), so bulk data needs no connection of its own.
-  - Text is `text/plain;charset=utf-8` ↔ `public.utf8-plain-text`, images `image/png` ↔
-    `public.png`, files `text/uri-list` ↔ `public.file-url`: a file is named at the same path when
-    the other side has a file there (a share at the same path), and is otherwise copied to
-    `~/Downloads/clipboard/`. A side serves only files its own clipboard named.
-  - A copy in the guest goes to the pasteboard at once; the pasteboard goes to the guest only when
-    a guest client pastes, so the Mac's clipboard is read only then.
-  - No echo: the hypervisor does not report its own writes, and the agent ignores the selection it
-    set itself.
-  - AppKit asks before a process reads the general pasteboard ("Paste from other apps", E§B); the
-    harness uses a named pasteboard (`HYPERVISOR_TEST_PASTEBOARD`), which never asks and never
-    touches the owner's clipboard.
+- **Clipboard through the session agent** (`ext-data-control-v1` in the guest, `NSPasteboard`
+  polled every 200 ms on the Mac), one vsock connection of JSON lines (`core::clipboard`): text,
+  PNG images and files (named at the same path through a share, else copied to
+  `~/Downloads/clipboard/`). The Mac's clipboard is read only when a guest client pastes; neither
+  side echoes its own writes. The harness uses a named pasteboard (`HYPERVISOR_TEST_PASTEBOARD`).
 - **Key remapping in the guest**; the hypervisor forwards raw key codes.
-- **Disk: virtio-blk, caching `cached`, synchronization `full`** (E§O). `full` is the one mode
-  whose guest flush reaches the Mac's permanent storage (R9.2): under `fsync` and `none` the guest
-  makes 9,000 to 17,000 fsyncs/s against the Mac's 180 to 330 `F_FULLFSYNC`/s. `cached` puts the
-  Mac's page cache under the image: writes and repeated reads run from it, above the Mac's own
-  direct I/O; the cost is file cache on the Mac (a 2 GiB guest write adds 1.8 GiB), which macOS
-  counts as available and reclaims first. NVMe is not used: it
-  completes FUA writes at about 30,000/s, so ext4's commit block is not durable when fsync
-  returns. A custom virtio-blk would not win: ext4 on a device without FUA flushes twice per
-  fsync, and both flushes must be full syncs, which is where the guest's fsync rate stops.
+- **Disk: virtio-blk, caching `cached`, synchronization `full`, no discards** (E§O, E§Q). `full`
+  is the one mode whose guest flush reaches the SSD (R9.2); `cached` runs writes and repeated
+  reads from the Mac's page cache; NVMe acknowledges FUA writes before they are durable.
 
 ## Configuration
 
@@ -345,61 +309,28 @@ VZ exposes only `CPUCount`, so macOS places the virtual CPUs on performance and 
 
 ## Data on the Mac
 
-A guest's data is `disk.raw`, a sparse raw file. Checks 60–62 and 64–66 (C9) measure each
-statement on a scratch guest; the figures are in E§M and E§O.
+`disk.raw` is a sparse raw file; checks 60–62, 64–66 measure each line (E§M, E§O, E§Q).
 
-- **A guest's fsync is durable on the Mac.** Synchronization `full`: "No synchronized data is lost
-  on panic or loss of power" (SDK). `fsync` "does not ensure the data is moved from the disk's
-  internal cache to permanent storage"; `none` "does not guarantee data integrity if any error
-  condition occurs such as disk full on the host, panic, power loss". A guest's 4k overwrite with
-  fdatasync (one flush) runs at the Mac's `F_FULLFSYNC` rate (330 against 331/s), and with fsync
-  at half of it (177/s): ext4 flushes twice per fsync (before and after its commit block), and
-  each flush is a full sync on the Mac (R9.2). Check 66.
-- **The Mac's page cache holds the image** (caching `cached`). A guest write completes once it is
-  in the Mac's memory and reaches the SSD when macOS writes it back or at the guest's next flush,
-  as with a disk's write cache.
-- **A hard stop is a power loss for the guest.** After `kill -9` of the hypervisor the root mounts
-  with journal replay only; every record whose fsync returned is on disk; what the guest had not
-  yet written back is lost (the last 5 s: 0.5 million of 3.1 million records written in 30 s
-  without fsync). Check 60.
-- **The ESP is not mounted** in the scratch guest (systemd's `/boot` automount masked, the boot
-  loader's random seed not installed), so a hard stop leaves nothing for fsck to repair (R1.9). A
-  guest that mounts the ESP read-write sees `fsck.fat` clear the FAT dirty bit after a hard stop.
-- **Stop syncs before it saves.** The hypervisor asks the agent to `sync(2)`, then saves. A save
-  that is not used (the disk touched or cloned, the save deleted) then boots with everything
-  written before the stop on disk: 4,768 of 3.7 million records lost, those written between the
-  sync and the pause. The sync took 0.1 s of a 4.9 s stop. Check 61.
-- **A full guest file system** leaves ssh and systemd running; deleting files recovers it. Check 62.
-- **The Mac's volume full** is not tested on the owner's Mac. `disk.raw` is sparse (`ls -l` shows
-  `disk_size`, `du` the blocks written), so a guest write can need space the Mac no longer has;
-  under `full` the write fails to the guest as an I/O error, and ext4 turns read-only once a journal
-  write fails. The Mac's free space should exceed the sum of each guest's `disk_size` less its `du`.
-- **The guest sends no discards.** On 2026-12-02 `dev`'s root reported inode checksum errors
-  2.5 minutes after its first fstrim (58.9 GiB discarded), and the guest panicked. Until a check
-  shows discard through Virtualization.framework's virtio-blk leaves every file intact, the guest
-  module sets the disk's discard limit to 0, so the block layer refuses fstrim, the `discard`
-  mount option and blkdiscard, and `fstrim.timer` is off. The framework has no setting to withhold
-  discard from the device. `disk.raw` therefore keeps the blocks the guest has freed (R9.3).
-- **Snapshots are APFS clones.** `cp -c disk.raw` takes 3 ms for the scratch image and 10 ms for a
-  200 GiB sparse file (check 65). A clone has another inode, so the saved state never restores into
-  it: it boots as after a stop with an unused save. `machine.vzsave` and `machine.json` stay with
-  the original.
-- **Time Machine** copies a changed file whole on every backup, so a 200 GiB image that changes is
-  copied whole each time, and an excluded file still sits in the volume's local snapshots. The
-  owner decides: exclude the guest's directory (System Settings or `tmutil addexclusion`) and keep
-  clones instead. On the owner's Mac today: no backup destination, no local snapshots.
-- **Sleep and wake.** Each 2 s tick, a wall clock more than 10 s ahead of the last tick steps the
-  guest's clock through the agent (R12.1). O: close the lid for five minutes, open it, and within
-  5 s `ssh g date +%s.%N` is within 0.1 s of `perl -MTime::HiRes=time -e 'printf "%.3f\n", time'`.
+- A guest's fsync is durable on the Mac: each guest flush is one `F_FULLFSYNC` (check 66).
+- A hard stop is a power loss: the root mounts with journal replay, every fsynced record is kept
+  (check 60); a damaged root is repaired at boot (`fsck.repair=yes`, check 48).
+- Stop syncs the guest before it saves, so an unused save loses only what was written after the
+  sync (check 61).
+- A full guest file system leaves ssh and systemd running (check 62).
+- The guest sends no discards (R9.3), so `disk.raw` keeps what the guest frees; the Mac's free
+  space should exceed the sum of each guest's `disk_size` less its `du`.
+- Snapshots are `cp -c disk.raw` (APFS clones, check 65); a clone never restores the saved state.
+- Time Machine copies a changed image whole; excluding the directory is the owner's choice.
+- The clock is stepped through the agent when a tick finds the wall clock 10 s ahead (R12.1).
 
 ## Architecture
 
 | Crate | Interface | Runs on |
 |---|---|---|
-| `core` | `Config::parse`; `clipboard::{connect, Peer}`, the clipboard's connection, for both sides; `Config::hardware() -> Hardware` (`Eq`, what saved state depends on); the derivations (MAC, tag, `memory::effective`); `plan(Option<&Running>, &Config, &Host, &[Peer]) -> Plan`, `Plan: Display` (R8.2); `memory::Controller::target` (not wired, see "Memory"); `protocol::{ToGuest, ToHost}` as JSON lines | Linux and Mac |
-| `vz` | `Machine::{start, save, request_stop, stop, set_memory, connect, attach, detach}` over objc2-virtualization; `host()`, `pressure()`, `power()` (IOKit's power sources), `notify()` (`UNUserNotificationCenter`); `pasteboard::Pasteboard` over objc2-app-kit | Mac |
+| `core` | `Config::parse`; `clipboard::{connect, Peer}`, the clipboard's connection, for both sides; `Config::hardware() -> Hardware` (`Eq`, what saved state depends on); the derivations (MAC, tag, `memory::effective`); `plan(Option<&Running>, &Config, &Host, &[Peer]) -> Plan`, `Plan: Display` (R8.2); `protocol::{ToGuest, ToHost}` as JSON lines | Linux and Mac |
+| `vz` | `Machine::{start, save, request_stop, stop, set_memory, connect, attach, detach}` over objc2-virtualization; `host()`, `power()` (IOKit's power sources), `notify()` (`UNUserNotificationCenter`); `pasteboard::Pasteboard` over objc2-app-kit | Mac |
 | `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick), `plan`, `console`, `connect`; the control socket, the loopback forward for SMB, the home mount, the console, the clipboard | Mac (its modules but `run` and `clipboard` are tested on Linux) |
-| `agent` | The guest side of `protocol`: memory figures, the clock, the power supplies and notifications; `notifications`, the guest's notification server; `session`, the guest side of `clipboard` | Linux |
+| `agent` | The guest side of `protocol`: memory figures, sync, the clock, the power supplies and notifications; `notifications`, the guest's notification server; `session`, the guest side of `clipboard` | Linux |
 | `harness` | The `hypervisor-test` binary | Mac |
 
 Custom virtio devices (`devices`) arrive with the display checkpoints. Unsafe code lives only in
@@ -423,15 +354,7 @@ so `rg 'expect\(unsafe_code'` is the review list.
   - installing and signing the app, and calling `hypervisor plan` from its plan.
 - **belmont hands over:** name, directory, disk size, memory, shares, home user, forwards.
 - **The hypervisor derives the rest.**
-- **Deleted from belmont:**
-  - the 90-line script in `nix/darwin/guests.nix`;
-  - vfkit and curl;
-  - the MAC and lease derivation;
-  - `shares.nix`'s tag;
-  - `nix/nixos/homes.nix`;
-  - the share mounts in `nix/nixos/configuration.nix`.
-
-  E§F maps each line of the script to its replacement.
+- belmont's vfkit script, MAC and lease derivation, share tags and home export are replaced (E§F).
 - **The guest module ships:**
   - the agent, on vsock port 1024;
   - sshd on vsock port 22 (a socket unit of its own, `sshd -i` per connection);
@@ -444,29 +367,20 @@ so `rg 'expect\(unsafe_code'` is the review list.
     the agent;
   - Rosetta when the hypervisor shares it: the virtiofs tag `rosetta` mounted at `/run/rosetta`
     and registered with binfmt_misc (a unit skipped when the tag is absent);
-  - with their checkpoints: share mounts, the SSD udev rule (no discards).
+  - the SSD udev rule with discards refused, the power button handled under any inhibitor, unit
+    stop timeouts that fit R8.4, and `fsck.repair=yes`.
 
   belmont's cluster roles are not this project's concern.
 
 ## Checkpoints
 
-Headless first: C1, C3, C4, C6 and C7 come before anything with a window. C2 and C5 (GPU, display,
-input) follow the headless set, then C8 to C11. Each checkpoint ends with the harness output of
-its checks.
+Each ends with the harness output of its checks.
 
-| | Adds | Checks | Decides or leaves |
-|---|---|---|---|
-| C1 Parity | Workspace, flake, signing and install, harness, scratch image. `run` with vfkit's devices (EFI, virtio-blk, NAT with the derived MAC, console, rng, one virtiofs per share with the derived tag), vsock forwards, the home mount over vsock, SIGTERM unmount and stop, `console`. The guest module (sshd, home export) | R1.1–R1.5, R1.7, R1.10, R2.1, R2.3, R11.1, R13.1–R13.3. A: `lspci -n` shows 1041, 1042, 1043, 1044, 105a and 1053. O: `dev` runs under the hypervisor with its shares and `~/dev`, then under vfkit again | Leaves display, sound, live memory, live changes, saved state |
-| C2 GPU spike, one session | A custom virtio-gpu (ID 16, one shared memory region), rutabaga_gfx and virglrenderer's Venus on KosmicKrisp, presented in a `CAMetalLayer` window; a scratch guest with niri and Firefox | R4.1, R4.3 and R4.4 measured and reported, pass or not | **Passed for Vulkan** (E§J): Venus on the Apple GPU in the guest, 715 to 879 frames per second offscreen at 3024×1964 against lavapipe's 66 to 391. GL (zink) and the compositor do not reach the GPU: the macOS renderer exports no dma-buf. C5 builds the custom GPU and custom input; VZ's graphics device and view are never used |
-| C3 Memory and live changes | Ceiling, balloon, controller, the two-guest rule, the agent (hello, memory), `plan`, re-reading on file change, E-mem | R3.1–R3.4, R8.1–R8.3, R11.3. O: R3.5 | Leaves saved state |
-| C4 Saved state and login | Save on stop, restore on start, the clock step, the launchd agent at login | R8.4–R8.7, R1.6, R1.8, R1.9, R12.1 (pause) | |
-| C5 Display and input | Per C2: the custom GPU (2D and 3D), custom virtio-input keyboard and touchpad, live displays, and save and restore for both devices; or the stock path | R4.1–R4.6, R5.1–R5.4, R1.7 with the display up, C4's checks with a display | |
-| C6 Sound | virtio-snd on the Mac's default devices; the first permission prompt | R6.1–R6.5, R2.2 (microphone) | |
-| C7 Clipboard | Pasteboard watching, data-control, bulk transfers | R7.1–R7.4, R2.2 (pasteboard) | |
-| C8 Shares | One virtiofs device, same paths, live; the guest moves from belmont's mounts to the module's | R10.1–R10.5, R2.2 (folders) | |
-| C9 Disk | The fio matrix and defaults, discard (and the custom blk if needed), the SSD rule, ASIF if better, USB mass storage | R9.1–R9.5 | |
-| C10 Time, power, LAN | Wake clock step, battery, the sleep assertion, notifications, TCP forwards | R12.1–R12.4, R11.2, R2.2 (notifications) | |
-| C11 Rosetta, nested, camera | The configuration booleans; the camera over vsock | R13.4–R13.6, R2.2 (camera) | |
+- **Done:** C1 parity, C3 memory and live changes, C4 saved state and stopping, C6 sound, C7
+  clipboard, C9 disk, C10 time, power and LAN, C11 Rosetta and nested virtualization; C2 (the GPU
+  spike) passed for Vulkan (E§J).
+- **Open:** C5 display and input (branch `display`), C8 live shares (one virtiofs device, same
+  paths), the camera (R13.6).
 
 ### Deferred, with the reason
 
