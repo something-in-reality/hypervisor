@@ -34,6 +34,41 @@ pub enum Ring {
     Context { ctx_id: u32, ring_idx: u8 },
 }
 
+impl Ring {
+    /// The timeline of a fence: its context's ring where it names one.
+    fn of(fence: &RutabagaFence) -> Ring {
+        if fence.flags & FLAG_INFO_RING_IDX != 0 {
+            Ring::Context {
+                ctx_id: fence.ctx_id,
+                ring_idx: fence.ring_idx,
+            }
+        } else {
+            Ring::Global
+        }
+    }
+}
+
+/// The longest side of a 2D resource: Linux's virtio-gpu offers no mode beyond it.
+pub const SIDE_MAX: u32 = 8192;
+
+/// The bytes of a 2D resource's pixels; `None` for a size no scanout or cursor has.
+fn image_size(width: u32, height: u32) -> Option<usize> {
+    let sides = 1..=SIDE_MAX;
+    (sides.contains(&width) && sides.contains(&height))
+        .then(|| width as usize * height as usize * 4)
+}
+
+/// The fence a command asks for with `FLAG_FENCE`, on its context's ring or the global one: the
+/// command is answered when the renderer signals it, once the GPU has done the command's work.
+fn fence(hdr: &ctrl_hdr) -> Option<RutabagaFence> {
+    (hdr.flags & FLAG_FENCE != 0).then_some(RutabagaFence {
+        flags: hdr.flags,
+        fence_id: hdr.fence_id,
+        ctx_id: hdr.ctx_id,
+        ring_idx: hdr.ring_idx,
+    })
+}
+
 /// A fence the renderer has signalled.
 #[derive(Clone, Copy, Debug)]
 pub struct Fence {
@@ -112,8 +147,8 @@ pub struct Reply {
 
 /// Memory for a scanout's pixels, which the host may show without copying it.
 pub trait Pixels: DerefMut<Target = [u8]> + Sized + 'static {
-    /// `len` zeroed bytes.
-    fn zeroed(len: usize) -> Self;
+    /// `len` zeroed bytes; `None` when the host has no memory for them.
+    fn zeroed(len: usize) -> Option<Self>;
     /// The `len` bytes of host memory at `address`, which the renderer keeps while the blob
     /// resource they back lives; `None` when they cannot be shown from there.
     fn host(address: u64, len: usize) -> Option<Self>;
@@ -123,8 +158,8 @@ pub trait Pixels: DerefMut<Target = [u8]> + Sized + 'static {
 }
 
 impl Pixels for Vec<u8> {
-    fn zeroed(len: usize) -> Self {
-        vec![0; len]
+    fn zeroed(len: usize) -> Option<Self> {
+        Some(vec![0; len])
     }
 
     fn host(_address: u64, _len: usize) -> Option<Self> {
@@ -303,16 +338,8 @@ impl<P: Pixels> Gpu<P> {
         fence: impl Fn(Fence) + Send + Sync + 'static,
     ) -> Result<Gpu<P>, Error> {
         let handler = RutabagaFenceHandler::new(move |f: RutabagaFence| {
-            let ring = if f.flags & FLAG_INFO_RING_IDX != 0 {
-                Ring::Context {
-                    ctx_id: f.ctx_id,
-                    ring_idx: f.ring_idx,
-                }
-            } else {
-                Ring::Global
-            };
             fence(Fence {
-                ring,
+                ring: Ring::of(&f),
                 fence_id: f.fence_id,
             });
         });
@@ -390,26 +417,11 @@ impl<P: Pixels> Gpu<P> {
                 return now(ok(type_));
             }
         };
-        if hdr.flags & FLAG_FENCE != 0
-            && hdr.flags & FLAG_INFO_RING_IDX != 0
-            && hdr.ctx_id != 0
+        if let Some(fence) = fence(&hdr)
             && matches!(reply.wait, Wait::Now)
+            && self.rutabaga.create_fence(fence).is_ok()
         {
-            let fence = RutabagaFence {
-                flags: hdr.flags,
-                fence_id: hdr.fence_id,
-                ctx_id: hdr.ctx_id,
-                ring_idx: hdr.ring_idx,
-            };
-            if self.rutabaga.create_fence(fence).is_ok() {
-                reply.wait = Wait::Fence(
-                    Ring::Context {
-                        ctx_id: hdr.ctx_id,
-                        ring_idx: hdr.ring_idx,
-                    },
-                    hdr.fence_id,
-                );
-            }
+            reply.wait = Wait::Fence(Ring::of(&fence), fence.fence_id);
         }
         reply
     }
@@ -489,17 +501,18 @@ impl<P: Pixels> Gpu<P> {
             }
             CMD_RESOURCE_CREATE_2D => {
                 let (c, _) = parse::<resource_create_2d>(body)?;
-                let size = c.width as usize * c.height as usize * 4;
                 if c.resource_id == 0 || self.images.contains_key(&c.resource_id) {
                     return Err(RESP_ERR_INVALID_RESOURCE_ID);
                 }
+                let size = image_size(c.width, c.height).ok_or(RESP_ERR_INVALID_PARAMETER)?;
+                let pixels = P::zeroed(size).ok_or(RESP_ERR_OUT_OF_MEMORY)?;
                 self.images.insert(
                     c.resource_id,
                     Image {
                         width: c.width,
                         height: c.height,
                         format: c.format,
-                        pixels: P::zeroed(size),
+                        pixels,
                         backing: Backing::default(),
                     },
                 );
@@ -1053,6 +1066,38 @@ mod tests {
         assert!(backing.read(3, &mut into, &ram));
         assert_eq!(into, [43, 8, 9, 10, 11, 20]);
         assert!(!backing.read(10, &mut into, &ram));
+    }
+
+    #[test]
+    fn a_2d_resource_is_no_larger_than_a_mode() {
+        assert_eq!(image_size(64, 64), Some(64 * 64 * 4));
+        assert_eq!(image_size(SIDE_MAX, SIDE_MAX), Some(1 << 28));
+        assert_eq!(image_size(0, 64), None);
+        assert_eq!(image_size(SIDE_MAX + 1, 1), None);
+        assert_eq!(image_size(u32::MAX, u32::MAX), None);
+    }
+
+    #[test]
+    fn every_fenced_command_has_a_fence_on_its_ring() {
+        let hdr = |flags, ctx_id, ring_idx| ctrl_hdr {
+            flags,
+            fence_id: 7,
+            ctx_id,
+            ring_idx,
+            ..Default::default()
+        };
+        assert!(fence(&hdr(0, 1, 0)).is_none());
+        // virgl's commands, and the device's own, are fenced on the global ring.
+        for ctx_id in [0, 1] {
+            let global = fence(&hdr(FLAG_FENCE, ctx_id, 0)).unwrap();
+            assert_eq!((Ring::of(&global), global.fence_id), (Ring::Global, 7));
+        }
+        let ring = fence(&hdr(FLAG_FENCE | FLAG_INFO_RING_IDX, 3, 2)).unwrap();
+        let context = Ring::Context {
+            ctx_id: 3,
+            ring_idx: 2,
+        };
+        assert_eq!(Ring::of(&ring), context);
     }
 
     #[test]

@@ -561,9 +561,7 @@ impl Machine {
             method(vm, &handler);
         });
         let Some(deadline) = deadline else {
-            return answer
-                .recv()
-                .unwrap_or_else(|_| Err(unanswered(operation)));
+            return answer.recv().unwrap_or_else(|_| Err(unanswered(operation)));
         };
         match answer.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(result) => result,

@@ -735,7 +735,10 @@ impl Guest {
         }
         eprintln!(
             "stopping: asking the guest to power off ({})",
-            why.map_or_else(|| "its state was not saved".to_owned(), |why| why.to_string())
+            why.map_or_else(
+                || "its state was not saved".to_owned(),
+                |why| why.to_string()
+            )
         );
         let reason = match self.machine.request_stop() {
             Ok(()) => {

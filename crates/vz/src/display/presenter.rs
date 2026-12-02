@@ -59,14 +59,12 @@ unsafe extern "C" {
 }
 
 impl Pixels for FrameBuffer {
-    fn zeroed(len: usize) -> Self {
-        let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
-        let buffer = device
-            .newBufferWithLength_options(len.max(1), MTLResourceOptions::StorageModeShared)
-            .expect("a Metal buffer");
+    fn zeroed(len: usize) -> Option<Self> {
+        let buffer = MTLCreateSystemDefaultDevice()?
+            .newBufferWithLength_options(len.max(1), MTLResourceOptions::StorageModeShared)?;
         let mut pixels = FrameBuffer::Buffer(buffer);
         pixels.fill(0);
-        pixels
+        Some(pixels)
     }
 
     fn host(address: u64, len: usize) -> Option<Self> {
