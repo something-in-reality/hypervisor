@@ -14,6 +14,9 @@ let
     name = "scratch-niri-session";
     runtimeInputs = [ config.systemd.package ];
     text = ''
+      # The login environment, as a login shell has it.
+      # shellcheck disable=SC1091
+      . /etc/profile
       systemctl --user reset-failed
       systemctl --user import-environment \
         PATH XDG_DATA_DIRS XDG_CONFIG_DIRS XDG_SESSION_ID XDG_SESSION_CLASS XDG_SEAT XDG_VTNR \
