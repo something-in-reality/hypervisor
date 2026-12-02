@@ -193,10 +193,9 @@ The binary every command below names is
    `at restart` line is belmont's "restarts guest `<name>`".
 
 belmont hands over: name, directory, disk size, memory, shares, whether the home is mounted. The
-hypervisor derives the rest. Without the guest module a guest still boots and is reached through belmont's daemon over the
-network; it only lacks ssh
-over vsock, the home mount and the clock step after a restore (set `home = false` until the guest
-has the module).
+hypervisor derives the rest. Without the guest module a guest still boots and is reached through
+belmont's daemon over the network; it only lacks ssh over vsock, the home mount and the clock step
+after a restore (set `home = false` until the guest has the module).
 
 ## Deletable when C8 lands (shares, after the headless set)
 

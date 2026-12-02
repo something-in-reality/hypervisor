@@ -10,15 +10,13 @@ side. The owner logs in to macOS and is in the guest seconds later, where he lef
 
 ## What living in the guest means
 
-What each item means for the code is in its rustdoc.
-
 - **Reach**: ssh in milliseconds over a direct host↔guest socket (virtio-vsock), independent of
   anything else running in the guest and of the network; a serial console when the session is down.
 - **Home**: the guest's home appears on the Mac at `~/<name>`, labelled with the guest's name, while
   the guest runs. Working files live there, on the guest's disk.
 - **Memory**: a guest has its configured memory as its limit, changed live; memory it has touched
-  stays the guest's until it stops. Two guests share the Mac by rule, and macOS keeps two cores
-  and a memory reserve.
+  stays the guest's until it stops. Running guests share the Mac's memory by rule, and macOS keeps
+  two cores and 2 GiB.
 - **Display**: a full-screen niri session at the panel's resolution, scale and refresh rate, with GPU
   acceleration and more than one display.
 - **Keyboard and pointer**: every key, including Command; the Mac's own cursor is the guest's
@@ -27,9 +25,9 @@ What each item means for the code is in its rustdoc.
 - **Clipboard**: text, images and files in both directions.
 - **Continuity**: configuration changes apply live where the platform allows it; stopping saves the
   machine, so hypervisor upgrades and Mac restarts keep the session.
-- **The rest**: a disk close to the Mac's SSD speed that shrinks after deletes; shared Mac folders at
-  the same path; correct time after sleep; battery state; notifications; ports reachable from the
-  LAN; Rosetta; KVM inside the guest; the camera.
+- **The rest**: a disk close to the Mac's SSD speed; shared Mac folders; USB disk images; correct
+  time after sleep; battery state; notifications; ports reachable from the Mac and the LAN;
+  Rosetta; KVM inside the guest.
 
 ## How it is used
 
@@ -108,7 +106,10 @@ CLAUDE.md has the layout, the invariants, and how to build, test and run a scrat
 - It uses only public Virtualization.framework and AppKit APIs.
 - Reaching a guest uses no network, so it never triggers the Local Network prompt.
 
-BELMONT.md is what belmont does per guest. Everything but the display, live shares and the camera
-is implemented.
+BELMONT.md is what belmont does per guest.
+
+Not implemented: space the guest frees returning to the Mac (the guest sends its disk no
+discards), shares changed without a restart, mounting shares at their Mac paths in the guest, and
+the camera.
 
 Licensed under the [MIT license](LICENSE-MIT).
