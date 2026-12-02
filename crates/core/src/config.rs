@@ -170,8 +170,6 @@ struct File {
     #[serde(default)]
     displays: u32,
     #[serde(default)]
-    renderer: Renderer,
-    #[serde(default)]
     share: Vec<Share>,
     #[serde(default)]
     forward: Vec<Forward>,
@@ -207,8 +205,6 @@ pub struct Config {
     #[serde(default)]
     pub displays: u32,
     /// How the guest's displays render.
-    #[serde(default)]
-    pub renderer: Renderer,
     /// TOML key `share`.
     pub shares: Vec<Share>,
     /// TOML key `forward`.
@@ -257,28 +253,6 @@ pub struct Hardware {
     /// The guest's displays; absent from records saved before displays existed.
     #[serde(default)]
     pub displays: u32,
-    #[serde(default)]
-    pub renderer: Renderer,
-}
-
-/// The guest's GPU API: what the virtio-gpu device offers it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Renderer {
-    /// OpenGL ES through virgl, on ANGLE's Metal backend.
-    #[default]
-    Virgl,
-    /// Vulkan through Venus, on KosmicKrisp; the guest's OpenGL runs on it through zink.
-    Venus,
-}
-
-impl fmt::Display for Renderer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Renderer::Virgl => "virgl",
-            Renderer::Venus => "venus",
-        })
-    }
 }
 
 /// The virtiofs tag of the Rosetta runtime's share, which the guest module mounts.
@@ -314,7 +288,6 @@ impl Config {
             nested_virtualization: file.nested_virtualization,
             rosetta: file.rosetta,
             displays: file.displays,
-            renderer: file.renderer,
             shares: file.share,
             forwards: file.forward,
             usb: file.usb,
@@ -347,7 +320,6 @@ impl Config {
             nested_virtualization: self.nested_virtualization && host.nested_virtualization,
             rosetta: self.rosetta && host.rosetta,
             displays: self.displays,
-            renderer: self.renderer,
         }
     }
 
@@ -421,7 +393,6 @@ mod tests {
                 nested_virtualization: false,
                 rosetta: false,
                 displays: 0,
-                renderer: Renderer::Virgl,
                 shares: vec![],
                 forwards: vec![],
                 usb: vec![],
@@ -613,17 +584,9 @@ mod tests {
                 nested_virtualization: false,
                 rosetta: false,
                 displays: 0,
-                renderer: Renderer::Virgl,
             }
         );
     }
-    #[test]
-    fn renderer_defaults_to_virgl() {
-        assert_eq!(parse("name = \"dev\"").unwrap().renderer, Renderer::Virgl);
-        let venus = parse("name = \"dev\"\nrenderer = \"venus\"").unwrap();
-        assert_eq!(venus.renderer, Renderer::Venus);
-    }
-
     #[test]
     fn displays_default_to_none_in_files_and_records() {
         assert_eq!(parse("name = \"dev\"\ndisplays = 2").unwrap().displays, 2);

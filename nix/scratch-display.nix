@@ -67,7 +67,7 @@ in
     libinput
     evtest
     wev
-    # eglinfo: GL through virgl; glmark2: its rate.
+    # eglinfo: GL through zink; glmark2: its rate.
     mesa-demos
     glmark2
     firefox

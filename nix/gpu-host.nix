@@ -1,15 +1,13 @@
-# The Mac's side of the GPU, as UTM ships it: virglrenderer's virgl (OpenGL ES) on ANGLE's Metal
-# backend, and Venus on the Vulkan loader, whose driver `VK_DRIVER_FILES` names (KosmicKrisp, from
-# ./kosmickrisp.nix, by default). Venus contexts run in the render server, a process of its own
-# with one worker process per context: a fault in the driver ends that context, not the
-# hypervisor.
+# The Mac's side of the GPU: virglrenderer's Venus on the Vulkan loader, whose driver
+# `VK_DRIVER_FILES` names (KosmicKrisp, from ./kosmickrisp.nix, by default). Venus contexts run in
+# the render server, a process of its own with one worker process per context: a fault in the
+# driver ends that context, not the hypervisor.
 #
 #   nix build --impure --expr 'with (builtins.getFlake "github:nixos/nixpkgs/<pin>").legacyPackages.aarch64-darwin; callPackage ./nix/gpu-host.nix { }'
 {
   lib,
   stdenv,
   fetchFromGitHub,
-  angle,
   buildPackages,
   meson,
   ninja,
@@ -17,6 +15,7 @@
   vulkan-headers,
   vulkan-loader,
   vulkan-tools,
+  libepoxy,
   callPackage,
   makeWrapper,
   moltenvk,
@@ -31,44 +30,8 @@ let
     moltenvk = "${moltenvk}/share/vulkan/icd.d/MoltenVK_icd.json";
   };
 
-  # EGL and GLES on Metal: Chromium's ANGLE.
-  angleLib = "${lib.getLib angle}/lib";
-
-  # libepoxy with EGL on macOS, loading ANGLE (UTM's fork: ANGLE's extension headers, EGL on
-  # Apple platforms).
-  epoxy = stdenv.mkDerivation {
-    pname = "libepoxy";
-    version = "1.5.10-utm";
-    src = fetchFromGitHub {
-      owner = "utmapp";
-      repo = "libepoxy";
-      rev = "bf98587477fe68d07b93319ece7b40a7d0e2eabe";
-      hash = "sha256-S+tcnL0UojdU4U3qqMQOiOwO8/6Ic2ghI3YUcUUK7DM=";
-    };
-    postPatch = ''
-      substituteInPlace src/dispatch_common.c \
-        --replace-fail '"EGL.framework/Versions/Current/EGL"' '"${angleLib}/libEGL.dylib"' \
-        --replace-fail '"GLESv1_CM.framework/Versions/Current/GLESv1_CM"' '"${angleLib}/libGLESv1_CM.dylib"' \
-        --replace-fail '"GLESv2.framework/Versions/Current/GLESv2"' '"${angleLib}/libGLESv2.dylib"'
-    '';
-    nativeBuildInputs = [
-      meson
-      ninja
-      pkg-config
-      buildPackages.python3
-    ];
-    buildInputs = [ angle ];
-    mesonBuildType = "release";
-    mesonFlags = [
-      (lib.mesonOption "egl" "yes")
-      (lib.mesonOption "glx" "no")
-      (lib.mesonBool "x11" false)
-      (lib.mesonBool "tests" false)
-    ];
-  };
-
-  # virglrenderer as UTM ships it: virgl (OpenGL) on ANGLE, whose resources the host shows as
-  # Metal textures, and Venus.
+  # UTM's virglrenderer (its macOS port), built for Venus alone: no window system for virgl,
+  # whose sources still compile against libepoxy's headers.
   virglrenderer = stdenv.mkDerivation {
     pname = "virglrenderer";
     version = "1.3.0-utm-2026-11-10";
@@ -80,23 +43,14 @@ let
       hash = "sha256-aeG65V8KwSsy2dnxJ87f6dAXHBzmJNBXNoSEsumgpqg=";
     };
 
-    # The address of a resource's mapping, which the device maps into the guest; virgl on an
-    # EGL display of its own where there is no GBM (ANGLE's Metal backend, here), as the device
-    # gives the renderer no GL callbacks; Venus importing the shm blobs it shares as dma-bufs,
-    # on memory types host memory can back; and the threads a guest waits on at
-    # user-interactive QoS.
+    # The address of a resource's mapping, which the device maps into the guest; Venus
+    # importing the shm blobs it shares as dma-bufs, on memory types host memory can back; and
+    # the threads a guest waits on at user-interactive QoS.
     patches = [
       ./virglrenderer.patch
-      # Texture uploads gather the guest's data into a pixel unpack buffer, which ANGLE copies
-      # to the texture on the GPU from a buffer it reuses; without one each upload wrote the
-      # data twice into newly allocated memory. The BGRA swizzle uses NEON.
-      ./virglrenderer-upload.patch
       ./virglrenderer-venus-shm-import.patch
       ./virglrenderer-venus-host-import-type.patch
       ./virglrenderer-latency-qos.patch
-      # vrend's fence thread starts where there is no eventfd, with a pipe as its poll
-      # descriptor: without it no fence of a virgl context or of the device itself retires.
-      ./virglrenderer-fence-pipe.patch
     ];
 
     postPatch = ''
@@ -115,19 +69,17 @@ let
       ]))
     ];
     buildInputs = [
-      epoxy
-      angle
+      libepoxy
       vulkan-headers
       vulkan-loader
     ];
 
-    # Optimised, without assertions: every guest GL command is decoded on the CPU.
+    # Optimised, without assertions.
     mesonBuildType = "release";
 
     mesonFlags = [
-      (lib.mesonOption "platforms" "egl")
+      (lib.mesonOption "platforms" "")
       (lib.mesonBool "venus" true)
-      (lib.mesonBool "check-gl-errors" false)
     ];
 
     # The render server and its workers, which the renderer spawns from this path, load
@@ -161,5 +113,5 @@ symlinkJoin {
     vulkan-loader
     env
   ];
-  passthru = { inherit virglrenderer epoxy kosmickrisp icd; };
+  passthru = { inherit virglrenderer kosmickrisp icd; };
 }

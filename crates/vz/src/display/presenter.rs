@@ -18,7 +18,7 @@ use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLOrigin, MTLPixelFormat,
-    MTLResourceOptions, MTLSize, MTLTexture,
+    MTLResourceOptions, MTLSize,
 };
 use objc2_quartz_core::{
     CACurrentMediaTime, CAMetalDrawable, CAMetalLayer, CATextLayer, CATransaction, kCAFilterLinear,
@@ -28,41 +28,20 @@ use objc2_quartz_core::{
 use super::record::record;
 use super::wall;
 
-/// The pixels of the guest's scanouts, which the GPU copies into drawables directly: Metal buffers
-/// holding its 2D resources' pixels or the renderer's host memory behind its blob resources, or
-/// the renderer's Metal textures of its 3D resources.
+/// The pixels of the guest's scanouts, which the GPU copies into drawables directly: a Metal
+/// buffer holding a 2D resource's pixels, or over the renderer's host memory behind a blob
+/// resource.
 #[derive(Clone)]
-pub enum FrameBuffer {
-    Buffer(Retained<ProtocolObject<dyn MTLBuffer>>),
-    Texture(Retained<ProtocolObject<dyn MTLTexture>>),
-}
+pub struct FrameBuffer(Retained<ProtocolObject<dyn MTLBuffer>>);
 
-#[expect(unsafe_code, reason = "Metal buffers and textures are thread-safe")]
+#[expect(unsafe_code, reason = "Metal buffers are thread-safe")]
 unsafe impl Send for FrameBuffer {}
-
-/// `VIRGL_NATIVE_HANDLE_METAL_TEXTURE`.
-const NATIVE_HANDLE_METAL_TEXTURE: u32 = 2;
-
-unsafe extern "C" {
-    /// The resource's Metal texture for a scanout of `width` by `height` pixels, retained for the
-    /// caller (UTM's virglrenderer).
-    fn virgl_renderer_create_handle_for_scanout(
-        res_id: u32,
-        width: u32,
-        height: u32,
-        virgl_format: u32,
-        padding: u32,
-        stride: u32,
-        offset: u32,
-        handle: *mut *mut c_void,
-    ) -> u32;
-}
 
 impl Pixels for FrameBuffer {
     fn zeroed(len: usize) -> Option<Self> {
         let buffer = MTLCreateSystemDefaultDevice()?
             .newBufferWithLength_options(len.max(1), MTLResourceOptions::StorageModeShared)?;
-        let mut pixels = FrameBuffer::Buffer(buffer);
+        let mut pixels = FrameBuffer(buffer);
         pixels.fill(0);
         Some(pixels)
     }
@@ -85,42 +64,13 @@ impl Pixels for FrameBuffer {
                 "display: no Metal buffer over {len:#x} bytes of host memory at {address:#x}"
             );
         }
-        buffer.map(FrameBuffer::Buffer)
-    }
-
-    fn texture(resource_id: u32, width: u32, height: u32) -> Option<Self> {
-        let mut handle = std::ptr::null_mut();
-        // A 3D resource's texture: the format, padding, stride and offset describe shared memory
-        // only.
-        let kind = unsafe {
-            virgl_renderer_create_handle_for_scanout(
-                resource_id,
-                width,
-                height,
-                0,
-                0,
-                0,
-                0,
-                &mut handle,
-            )
-        };
-        if kind != NATIVE_HANDLE_METAL_TEXTURE {
-            eprintln!("display: resource {resource_id} has no Metal texture");
-            return None;
-        }
-        // A texture retained for this caller, released when the device drops it.
-        unsafe { Retained::from_raw(handle.cast::<ProtocolObject<dyn MTLTexture>>()) }
-            .map(FrameBuffer::Texture)
+        buffer.map(FrameBuffer)
     }
 }
 
 impl FrameBuffer {
-    /// The bytes of a buffer; a texture's are the GPU's alone.
     fn bytes(&self) -> (*mut u8, usize) {
-        match self {
-            FrameBuffer::Buffer(buffer) => (buffer.contents().as_ptr().cast(), buffer.length()),
-            FrameBuffer::Texture(_) => (NonNull::dangling().as_ptr(), 0),
-        }
+        (self.0.contents().as_ptr().cast(), self.0.length())
     }
 }
 
@@ -250,9 +200,7 @@ impl Presenter {
         let flushed = CACurrentMediaTime();
         let (width, height) = (frame.width as usize, frame.height as usize);
         let (stride, offset) = (frame.stride as usize, frame.offset as usize);
-        if matches!(frame.pixels, FrameBuffer::Buffer(_))
-            && (stride < width * 4 || frame.pixels.len() < offset + stride * height)
-        {
+        if stride < width * 4 || frame.pixels.len() < offset + stride * height {
             return 0;
         }
         let index = self.index;
@@ -407,33 +355,18 @@ impl Presenter {
             depth: 1,
         };
         let origin = MTLOrigin { x: 0, y: 0, z: 0 };
-        match &buffer {
-            FrameBuffer::Buffer(source) => unsafe {
-                blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                    source,
-                    offset,
-                    stride,
-                    stride * height,
-                    size,
-                    &drawable.texture(),
-                    0,
-                    0,
-                    origin,
-                )
-            },
-            FrameBuffer::Texture(source) => unsafe {
-                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                    source,
-                    0,
-                    0,
-                    origin,
-                    size,
-                    &drawable.texture(),
-                    0,
-                    0,
-                    origin,
-                )
-            },
+        unsafe {
+            blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                &buffer.0,
+                offset,
+                stride,
+                stride * height,
+                size,
+                &drawable.texture(),
+                0,
+                0,
+                origin,
+            )
         }
         blit.endEncoding();
         let presenter = Arc::clone(self);

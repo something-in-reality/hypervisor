@@ -8,8 +8,8 @@ license.workspace = true
 workspace = true
 
 [features]
-# The virtio-gpu device over rutabaga_gfx and virglrenderer, virgl or Venus; needs virglrenderer
-# and libepoxy through pkg-config.
+# The virtio-gpu device over rutabaga_gfx and virglrenderer's Venus; needs virglrenderer and
+# libepoxy through pkg-config.
 gpu = ["dep:hypervisor-core", "dep:rutabaga_gfx", "dep:zerocopy", "dep:thiserror"]
 
 [dependencies]

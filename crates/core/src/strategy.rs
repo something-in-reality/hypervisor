@@ -7,7 +7,7 @@ use proptest::collection::vec;
 use proptest::option;
 use proptest::prelude::*;
 
-use crate::config::{Bytes, Config, Forward, GIB, Host, Renderer, Share, Sound, Usb};
+use crate::config::{Bytes, Config, Forward, GIB, Host, Share, Sound, Usb};
 use crate::memory::Peer;
 
 /// A valid guest name.
@@ -61,7 +61,6 @@ pub fn config_named(name: impl Strategy<Value = String>) -> impl Strategy<Value 
             nested_virtualization,
             rosetta,
             displays,
-            renderer: Renderer::default(),
             shares: shares
                 .into_iter()
                 .map(|(path, read_only)| Share { path, read_only })

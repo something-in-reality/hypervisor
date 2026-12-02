@@ -209,8 +209,7 @@ in
       ]
       ++ lib.optional config.services.sysstat.enable pkgs.sysstat;
 
-      # OpenGL through virgl when the device offers it, through zink on Venus when it offers
-      # Venus alone (`renderer = "venus"`).
+      # Vulkan through Venus, and OpenGL through zink on it.
       hardware.graphics.package = pkgs.callPackage ./mesa.nix { };
 
       # The window's keyboard and pointer on vsock port 1025: one `hypervisor-agent input` per

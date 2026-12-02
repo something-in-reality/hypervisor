@@ -2,16 +2,12 @@
 //! and 2D resources (the guest's dumb buffers) in host memory for the scanout.
 
 use std::collections::HashMap;
-use std::io::IoSliceMut;
 use std::ops::DerefMut;
-
-pub use hypervisor_core::config::Renderer;
 
 use rutabaga_gfx::{
     RUTABAGA_BLOB_MEM_GUEST, RUTABAGA_BLOB_MEM_HOST3D_GUEST, RUTABAGA_CAPSET_VENUS,
-    RUTABAGA_CAPSET_VIRGL, RUTABAGA_CAPSET_VIRGL2, RUTABAGA_MAP_CACHE_MASK, ResourceCreate3D,
-    ResourceCreateBlob, Rutabaga, RutabagaBuilder, RutabagaComponentType, RutabagaFence,
-    RutabagaFenceHandler, RutabagaIovec, Transfer3D, VirglRendererFlags,
+    RUTABAGA_MAP_CACHE_MASK, ResourceCreateBlob, Rutabaga, RutabagaBuilder, RutabagaComponentType,
+    RutabagaFence, RutabagaFenceHandler, RutabagaIovec, VirglRendererFlags,
 };
 use zerocopy::IntoBytes;
 
@@ -27,23 +23,18 @@ pub trait GuestMemory {
     fn read(&self, address: u64, into: &mut [u8]) -> bool;
 }
 
-/// A fence timeline: the device's global one, or a context's ring.
+/// A fence timeline: a ring of a context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Ring {
-    Global,
-    Context { ctx_id: u32, ring_idx: u8 },
+pub struct Ring {
+    pub ctx_id: u32,
+    pub ring_idx: u8,
 }
 
 impl Ring {
-    /// The timeline of a fence: its context's ring where it names one.
     fn of(fence: &RutabagaFence) -> Ring {
-        if fence.flags & FLAG_INFO_RING_IDX != 0 {
-            Ring::Context {
-                ctx_id: fence.ctx_id,
-                ring_idx: fence.ring_idx,
-            }
-        } else {
-            Ring::Global
+        Ring {
+            ctx_id: fence.ctx_id,
+            ring_idx: fence.ring_idx,
         }
     }
 }
@@ -58,10 +49,12 @@ fn image_size(width: u32, height: u32) -> Option<usize> {
         .then(|| width as usize * height as usize * 4)
 }
 
-/// The fence a command asks for with `FLAG_FENCE`, on its context's ring or the global one: the
-/// command is answered when the renderer signals it, once the GPU has done the command's work.
+/// The fence a command asks for with `FLAG_FENCE` on a ring of its context: the command is
+/// answered when the renderer signals it, once the GPU has done the command's work. A fenced
+/// command that names no ring is the device's own work, done when it is answered.
 fn fence(hdr: &ctrl_hdr) -> Option<RutabagaFence> {
-    (hdr.flags & FLAG_FENCE != 0).then_some(RutabagaFence {
+    let ring = FLAG_FENCE | FLAG_INFO_RING_IDX;
+    (hdr.flags & ring == ring).then_some(RutabagaFence {
         flags: hdr.flags,
         fence_id: hdr.fence_id,
         ctx_id: hdr.ctx_id,
@@ -152,9 +145,6 @@ pub trait Pixels: DerefMut<Target = [u8]> + Sized + 'static {
     /// The `len` bytes of host memory at `address`, which the renderer keeps while the blob
     /// resource they back lives; `None` when they cannot be shown from there.
     fn host(address: u64, len: usize) -> Option<Self>;
-    /// The renderer's texture of the 3D resource `resource_id` as a scanout of `width` by
-    /// `height` pixels; `None` when it has none to show.
-    fn texture(resource_id: u32, width: u32, height: u32) -> Option<Self>;
 }
 
 impl Pixels for Vec<u8> {
@@ -163,10 +153,6 @@ impl Pixels for Vec<u8> {
     }
 
     fn host(_address: u64, _len: usize) -> Option<Self> {
-        None
-    }
-
-    fn texture(_resource_id: u32, _width: u32, _height: u32) -> Option<Self> {
         None
     }
 }
@@ -222,17 +208,12 @@ struct Blob<P> {
     pixels: Option<P>,
 }
 
-/// What a scanout shows: nothing, a 2D resource, a 3D resource's texture, or a blob resource's
+/// What a scanout shows: nothing, a 2D resource, or a blob resource's
 /// pixels in the layout `SET_SCANOUT_BLOB` gives.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scanout {
     None,
     Image(u32),
-    Texture {
-        resource_id: u32,
-        width: u32,
-        height: u32,
-    },
     Blob {
         resource_id: u32,
         width: u32,
@@ -247,9 +228,7 @@ impl Scanout {
     fn shows(&self, id: u32) -> bool {
         match *self {
             Scanout::None => false,
-            Scanout::Image(resource_id)
-            | Scanout::Texture { resource_id, .. }
-            | Scanout::Blob { resource_id, .. } => resource_id == id,
+            Scanout::Image(resource_id) | Scanout::Blob { resource_id, .. } => resource_id == id,
         }
     }
 }
@@ -309,8 +288,6 @@ pub struct Gpu<P: Pixels = Vec<u8>> {
     displays: Vec<Display>,
     images: HashMap<u32, Image<P>>,
     blobs: HashMap<u32, Blob<P>>,
-    /// 3D resources' textures, once a scanout shows them.
-    textures: HashMap<u32, P>,
     scanouts: Vec<Scanout>,
     /// Shows each flushed frame of a scanout.
     present: Present<P>,
@@ -318,21 +295,17 @@ pub struct Gpu<P: Pixels = Vec<u8>> {
     cursor: Box<dyn FnMut(Cursor)>,
 }
 
-/// virglrenderer shares its resources' textures natively (`VIRGL_RENDERER_NATIVE_SHARE_TEXTURE`):
-/// Metal textures on macOS.
-const NATIVE_SHARE_TEXTURE: u32 = 1 << 12;
-
 /// The host's page size: the alignment of blob sizes and offsets in the host-visible region.
 const PAGE: u64 = 16 << 10;
 
 impl<P: Pixels> Gpu<P> {
-    /// A device with one scanout per display, offering the guest `renderer`'s capsets. `present` takes each flushed
+    /// A device with one scanout per display, offering the guest Venus. `present` takes each
+    /// flushed
     /// frame of a scanout and returns its number, by which the flush's answer waits for the
     /// display (`Wait::Shown`); `fence` is called, from the renderer's threads, for each
     /// signalled fence.
     pub fn new(
         displays: Vec<Display>,
-        renderer: Renderer,
         present: impl FnMut(usize, Frame<'_, P>) -> u64 + 'static,
         cursor: impl FnMut(Cursor) + 'static,
         fence: impl Fn(Fence) + Send + Sync + 'static,
@@ -343,26 +316,19 @@ impl<P: Pixels> Gpu<P> {
                 fence_id: f.fence_id,
             });
         });
-        // virgl (OpenGL ES on ANGLE, its resources' textures shared as Metal textures) and
-        // Venus, in virglrenderer's render server (a process of its own, one worker process per
-        // context, so a fault in the Vulkan driver ends the context alone); a thread of the
-        // renderer signals fences as they retire.
+        // Venus alone, in virglrenderer's render server (a process of its own, one worker
+        // process per context, so a fault in the Vulkan driver ends the context alone); each
+        // context's ring thread signals its fences as they retire.
         let flags = VirglRendererFlags::new()
-            .use_virgl(true)
-            .use_egl(true)
-            .use_gles(true)
-            .use_surfaceless(true)
+            .use_virgl(false)
             .use_venus(true)
             .use_render_server(true)
             .use_thread_sync(true)
             .use_async_fence_cb(true);
         let rutabaga = RutabagaBuilder::new(
             RutabagaComponentType::VirglRenderer,
-            i32::from(flags) as u32 | NATIVE_SHARE_TEXTURE,
-            match renderer {
-                Renderer::Virgl => 1 << RUTABAGA_CAPSET_VIRGL | 1 << RUTABAGA_CAPSET_VIRGL2,
-                Renderer::Venus => 1 << RUTABAGA_CAPSET_VENUS,
-            },
+            i32::from(flags) as u32,
+            1 << RUTABAGA_CAPSET_VENUS,
         )
         .build(handler, None)
         .map_err(|error| Error::Gpu(format!("rutabaga: {error}")))?;
@@ -372,7 +338,6 @@ impl<P: Pixels> Gpu<P> {
             displays,
             images: HashMap::new(),
             blobs: HashMap::new(),
-            textures: HashMap::new(),
             present: Box::new(present),
             cursor: Box::new(cursor),
         })
@@ -387,12 +352,6 @@ impl<P: Pixels> Gpu<P> {
         let mut bytes = self.config();
         bytes[..4].copy_from_slice(&EVENT_DISPLAY.to_le_bytes());
         bytes
-    }
-
-    /// Does the renderer's work that waits for its own thread, when its poll descriptor is
-    /// readable: reading the query results a fence is ordered after.
-    pub fn poll(&self) {
-        self.rutabaga.event_poll();
     }
 
     /// The configuration space's bytes.
@@ -528,7 +487,6 @@ impl<P: Pixels> Gpu<P> {
                 let (c, _) = parse::<resource_id>(body)?;
                 if self.images.remove(&c.resource_id).is_none() {
                     self.blobs.remove(&c.resource_id);
-                    self.textures.remove(&c.resource_id);
                     self.rutabaga
                         .unref_resource(c.resource_id)
                         .map_err(|_| RESP_ERR_INVALID_RESOURCE_ID)?;
@@ -548,19 +506,7 @@ impl<P: Pixels> Gpu<P> {
                     .ok_or(RESP_ERR_INVALID_SCANOUT_ID)? = match c.resource_id {
                     0 => Scanout::None,
                     id if self.images.contains_key(&id) => Scanout::Image(id),
-                    id => {
-                        if let std::collections::hash_map::Entry::Vacant(entry) =
-                            self.textures.entry(id)
-                        {
-                            let texture = P::texture(id, c.r.width, c.r.height);
-                            entry.insert(texture.ok_or(RESP_ERR_INVALID_RESOURCE_ID)?);
-                        }
-                        Scanout::Texture {
-                            resource_id: id,
-                            width: c.r.width,
-                            height: c.r.height,
-                        }
-                    }
+                    _ => return Err(RESP_ERR_INVALID_RESOURCE_ID),
                 };
                 nodata()
             }
@@ -619,51 +565,6 @@ impl<P: Pixels> Gpu<P> {
                     .get_mut(&c.resource_id)
                     .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
                 transfer(image, &c, memory)?;
-                nodata()
-            }
-            CMD_RESOURCE_CREATE_3D => {
-                let (c, _) = parse::<resource_create_3d>(body)?;
-                self.rutabaga
-                    .resource_create_3d(
-                        c.resource_id,
-                        ResourceCreate3D {
-                            target: c.target,
-                            format: c.format,
-                            bind: c.bind,
-                            width: c.width,
-                            height: c.height,
-                            depth: c.depth,
-                            array_size: c.array_size,
-                            last_level: c.last_level,
-                            nr_samples: c.nr_samples,
-                            flags: c.flags,
-                        },
-                    )
-                    .map_err(|_| RESP_ERR_INVALID_RESOURCE_ID)?;
-                nodata()
-            }
-            CMD_TRANSFER_TO_HOST_3D | CMD_TRANSFER_FROM_HOST_3D => {
-                let (c, _) = parse::<transfer_host_3d>(body)?;
-                let transfer = Transfer3D {
-                    x: c.b.x,
-                    y: c.b.y,
-                    z: c.b.z,
-                    w: c.b.w,
-                    h: c.b.h,
-                    d: c.b.d,
-                    level: c.level,
-                    stride: c.stride,
-                    layer_stride: c.layer_stride,
-                    offset: c.offset,
-                };
-                let result = if hdr.type_ == CMD_TRANSFER_TO_HOST_3D {
-                    self.rutabaga
-                        .transfer_write(hdr.ctx_id, c.resource_id, transfer)
-                } else {
-                    self.rutabaga
-                        .transfer_read(hdr.ctx_id, c.resource_id, transfer, None)
-                };
-                result.map_err(unspec)?;
                 nodata()
             }
             CMD_RESOURCE_ATTACH_BACKING => {
@@ -860,39 +761,23 @@ impl<P: Pixels> Gpu<P> {
         Err(RESP_ERR_UNSPEC)
     }
 
-    /// The cursor image in resource `resource_id`: a 2D resource's pixels, or a 3D resource's
-    /// read back from the renderer.
+    /// The cursor image in the 2D resource `resource_id`.
     fn cursor_pixels(&mut self, resource_id: u32) -> Result<Vec<u8>, u32> {
         let row = CURSOR as usize * 4;
-        if let Some(image) = self.images.get(&resource_id) {
-            let stride = image.width as usize * 4;
-            return Ok((0..CURSOR as usize)
-                .flat_map(|y| {
-                    let start = (y * stride).min(image.pixels.len());
-                    let end = (start + row.min(stride)).min(image.pixels.len());
-                    let mut line = image.pixels[start..end].to_vec();
-                    line.resize(row, 0);
-                    line
-                })
-                .collect());
-        }
-        let mut pixels = vec![0; row * CURSOR as usize];
-        let transfer = Transfer3D {
-            x: 0,
-            y: 0,
-            z: 0,
-            w: CURSOR,
-            h: CURSOR,
-            d: 1,
-            level: 0,
-            stride: row as u32,
-            layer_stride: 0,
-            offset: 0,
-        };
-        self.rutabaga
-            .transfer_read(0, resource_id, transfer, Some(IoSliceMut::new(&mut pixels)))
-            .map_err(|_| RESP_ERR_INVALID_RESOURCE_ID)?;
-        Ok(pixels)
+        let image = self
+            .images
+            .get(&resource_id)
+            .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
+        let stride = image.width as usize * 4;
+        Ok((0..CURSOR as usize)
+            .flat_map(|y| {
+                let start = (y * stride).min(image.pixels.len());
+                let end = (start + row.min(stride)).min(image.pixels.len());
+                let mut line = image.pixels[start..end].to_vec();
+                line.resize(row, 0);
+                line
+            })
+            .collect())
     }
 
     /// Hands a flush of scanout `index` to the display, and returns the frame's number.
@@ -901,11 +786,10 @@ impl<P: Pixels> Gpu<P> {
             scanouts,
             images,
             blobs,
-            textures,
             present,
             ..
         } = self;
-        frame(scanouts[index], images, blobs, textures).map(|frame| present(index, frame))
+        frame(scanouts[index], images, blobs).map(|frame| present(index, frame))
     }
 }
 
@@ -914,22 +798,9 @@ fn frame<'a, P: Pixels>(
     scanout: Scanout,
     images: &'a HashMap<u32, Image<P>>,
     blobs: &'a HashMap<u32, Blob<P>>,
-    textures: &'a HashMap<u32, P>,
 ) -> Option<Frame<'a, P>> {
     match scanout {
         Scanout::None => None,
-        Scanout::Texture {
-            resource_id,
-            width,
-            height,
-        } => Some(Frame {
-            width,
-            height,
-            format: FORMAT_B8G8R8A8_UNORM,
-            stride: 0,
-            offset: 0,
-            pixels: textures.get(&resource_id)?,
-        }),
         Scanout::Image(id) => images.get(&id).map(|image| Frame {
             width: image.width,
             height: image.height,
@@ -1084,7 +955,7 @@ mod tests {
     }
 
     #[test]
-    fn every_fenced_command_has_a_fence_on_its_ring() {
+    fn a_command_fenced_on_a_ring_has_a_fence_there() {
         let hdr = |flags, ctx_id, ring_idx| ctrl_hdr {
             flags,
             fence_id: 7,
@@ -1093,36 +964,38 @@ mod tests {
             ..Default::default()
         };
         assert!(fence(&hdr(0, 1, 0)).is_none());
-        // virgl's commands, and the device's own, are fenced on the global ring.
-        for ctx_id in [0, 1] {
-            let global = fence(&hdr(FLAG_FENCE, ctx_id, 0)).unwrap();
-            assert_eq!((Ring::of(&global), global.fence_id), (Ring::Global, 7));
-        }
+        assert!(fence(&hdr(FLAG_INFO_RING_IDX, 1, 0)).is_none());
+        // The device's own commands are fenced without a ring.
+        assert!(fence(&hdr(FLAG_FENCE, 0, 0)).is_none());
         let ring = fence(&hdr(FLAG_FENCE | FLAG_INFO_RING_IDX, 3, 2)).unwrap();
-        let context = Ring::Context {
+        let context = Ring {
             ctx_id: 3,
             ring_idx: 2,
         };
-        assert_eq!(Ring::of(&ring), context);
+        assert_eq!((Ring::of(&ring), ring.fence_id), (context, 7));
     }
 
     #[test]
     fn a_fence_completes_its_ring_up_to_its_id() {
-        let ring = Ring::Context {
+        let ring = Ring {
             ctx_id: 1,
             ring_idx: 1,
+        };
+        let other = Ring {
+            ctx_id: 2,
+            ring_idx: 0,
         };
         let mut fences = Fences::default();
         assert_eq!(fences.push(ring, 1, "a"), None);
         assert_eq!(fences.push(ring, 3, "b"), None);
-        assert_eq!(fences.push(Ring::Global, 2, "c"), None);
+        assert_eq!(fences.push(other, 2, "c"), None);
         assert_eq!(fences.complete(Fence { ring, fence_id: 2 }), vec!["a"]);
         assert_eq!(fences.complete(Fence { ring, fence_id: 3 }), vec!["b"]);
-        let global = Fence {
-            ring: Ring::Global,
+        let fence = Fence {
+            ring: other,
             fence_id: 9,
         };
-        assert_eq!(fences.complete(global), vec!["c"]);
+        assert_eq!(fences.complete(fence), vec!["c"]);
         // A fence that signals before its request is held answers the request at once.
         assert_eq!(fences.push(ring, 3, "d"), Some("d"));
     }

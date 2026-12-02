@@ -1,7 +1,7 @@
 //! The virtio-gpu device: `hypervisor_devices::gpu` as a custom virtio device, with blob
 //! resources mapped into its shared memory region. The renderer runs on a thread of its own,
-//! as virglrenderer's OpenGL contexts are bound to the thread that made them; the device's queue
-//! takes the guest's requests to it and its answers back.
+//! as its calls wait for the render server; the device's queue takes the guest's requests to it
+//! and its answers back.
 
 #![expect(
     unsafe_code,
@@ -12,14 +12,11 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::fs::File;
-use std::io::{ErrorKind, Read};
-use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::{Arc, mpsc};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use hypervisor_devices::gpu::{self, Display, Fences, Frame, Gpu, Renderer, Reply, Wait};
+use hypervisor_devices::gpu::{self, Display, Fences, Frame, Gpu, Reply, Wait};
 use hypervisor_devices::virtio_gpu;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -55,58 +52,6 @@ enum Job {
     Request(Vec<u8>, Retained<VZVirtioQueueElement>),
     /// A display's new size.
     Resize(usize, Display),
-    /// The renderer's own work, which it asked for through its poll descriptor.
-    Poll,
-}
-
-unsafe extern "C" {
-    /// The descriptor virglrenderer makes readable when it has work for the renderer's thread,
-    /// or -1; the renderer keeps it.
-    fn virgl_renderer_get_poll_fd() -> i32;
-}
-
-/// Sends the renderer's thread a `Job::Poll` each time virglrenderer asks for one: a fence that
-/// waits for query results is signalled once the renderer's thread has read them.
-fn polls(jobs: mpsc::Sender<OnQueue<Job>>) {
-    let descriptor = unsafe { virgl_renderer_get_poll_fd() };
-    if descriptor < 0 {
-        return;
-    }
-    // The renderer's descriptor, open while the renderer lives; the thread reads its own.
-    let Ok(descriptor) = unsafe { BorrowedFd::borrow_raw(descriptor) }.try_clone_to_owned() else {
-        return;
-    };
-    let mut wakes = File::from(descriptor);
-    let spawned = crate::qos::interactive("hypervisor-gpu-poll", move || {
-        loop {
-            let mut ready = libc::pollfd {
-                fd: wakes.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // The descriptor does not block: wait until it is readable.
-            let waited = unsafe { libc::poll(&raw mut ready, 1, -1) };
-            let read = if waited < 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                wakes.read(&mut [0; 8])
-            };
-            match read {
-                Ok(0) => return,
-                Ok(_) => {
-                    if jobs.send(OnQueue(Job::Poll)).is_err() {
-                        return;
-                    }
-                }
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                Err(_) => return,
-            }
-        }
-    });
-    if let Err(error) = spawned {
-        eprintln!("gpu: no thread for the renderer's polls: {error}");
-    }
 }
 
 pub(crate) struct Ivars {
@@ -178,10 +123,7 @@ impl log::Log for RendererLog {
 
 impl GpuDevice {
     /// The device with one scanout per display of `screens`; `None` without displays.
-    pub(crate) fn new(
-        screens: Option<Screens>,
-        renderer: Renderer,
-    ) -> Result<Option<Retained<Self>>, Error> {
+    pub(crate) fn new(screens: Option<Screens>) -> Result<Option<Retained<Self>>, Error> {
         let Some(screens) = screens else {
             return Ok(None);
         };
@@ -224,11 +166,10 @@ impl GpuDevice {
         };
         // The renderer's thread makes the device and reports its configuration space.
         let (jobs, received) = mpsc::channel::<OnQueue<Job>>();
-        let polled = jobs.clone();
         let (made, configured) = mpsc::channel();
         let (replies, answered) = mpsc::channel::<OnQueue<Answer>>();
         crate::qos::interactive("hypervisor-gpu", move || {
-            let gpu = match Gpu::new(displays, renderer, present, cursor, on_fence) {
+            let gpu = match Gpu::new(displays, present, cursor, on_fence) {
                 Ok(gpu) => gpu,
                 Err(error) => {
                     let _ = made.send(Err(error.to_string()));
@@ -236,7 +177,6 @@ impl GpuDevice {
                 }
             };
             let _ = made.send(Ok(gpu.config()));
-            polls(polled);
             render(gpu, received, replies);
         })
         .map_err(|error| Error::Framework {
@@ -460,10 +400,6 @@ fn render(
                     mappings: &mappings,
                 };
                 Answer::Request(element, gpu.process(&request, &memory))
-            }
-            Job::Poll => {
-                gpu.poll();
-                continue;
             }
             Job::Resize(index, size) => {
                 eprintln!(

@@ -159,13 +159,11 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
 - One borderless window per guest display covers a Mac screen. The GPU device (`devices::gpu`
   over rutabaga and virglrenderer) runs on one renderer thread; a presenter thread per display
   waits for a flushed frame, then for the `CAMetalLayer`'s next drawable, copies the newest frame
-  staged by then (the renderer's Metal texture, or a blob's host memory) into it and presents it
-  at once; a flush is answered once the GPU has copied its frame.
-- A request with `FLAG_FENCE` is answered when the renderer signals its fence, on its context's
-  ring (Venus) or the global one (virgl and the device's own 2D work), so a guest's swap throttle
-  follows the GPU. virglrenderer's fence thread signals over a pipe on macOS
-  (`nix/virglrenderer-fence-pipe.patch`); when it writes to that pipe (a fence ordered after
-  query results) `hypervisor-gpu-poll` has the renderer's thread run virglrenderer's poll.
+  staged by then (a blob's host memory, or a 2D resource's pixels) into it and presents it at
+  once; a flush is answered once the GPU has copied its frame.
+- A request with `FLAG_FENCE` on a ring of its context is answered when the renderer signals
+  that fence, so a guest's swap throttle follows the GPU. A fenced request that names no ring is
+  the device's own 2D work, done when it is answered.
 - Presenting on arrival into a drawable is measured (2026-12-02, built-in panel, 3600x2338,
   full-screen terminal scrolling, Mac load 3 to 5): a frame is on the screen 9.5 ms after its
   flush, of which 0.5 ms waiting for the GPU, 0.7 ms copying, and one 120 Hz refresh. A
@@ -189,7 +187,6 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
 - A guest client that renders without waiting for the compositor (glmark2, 1,700 frames/s) fills
   the GPU's queue: the copy waits 27 to 35 ms for the GPU behind the client's frames, as the
   guest compositor's pass does before it, and the layer's drawables at that latency bound the rate.
-  virgl gives every guest context one ANGLE command queue.
 - `vz::display` is `window` (the window and the guest's display as it shows it), `presenter`
   (the layer, the frames' mailbox and the thread) and `input` (the view, the key tap, the
   cursor); what they decide without macOS is `core::display`, tested on Linux. Every 5 s of
@@ -214,15 +211,12 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT` and the plane's hot spot. `nix/niri.nix` is niri with
   Smithay patched to do so, and the guest module's default `programs.niri.package`; a compositor
   without it draws its pointer into the frame, under the Mac's arrow.
-- `renderer = "venus"`: the device offers the Venus capset alone. The guest module's Mesa
-  (`nix/mesa.nix`) names zink for such a device and turns off zink's host image copies there:
+- The device offers the guest Vulkan through Venus, and nothing else: the Venus capset alone.
+  The guest's OpenGL is zink on it. The guest module's Mesa (`nix/mesa.nix`) names zink for such
+  a device and turns off zink's host image copies there:
   under Venus they are a CPU copy on the worker's ring thread, and a staging buffer is memory the
   Mac's GPU copies from. The Mac's render server runs a worker process per context on KosmicKrisp
   (`nix/kosmickrisp.nix`: Mesa main and `nix/kosmickrisp/`), so a driver fault ends one context.
-- A CPU-rendered client's buffer reaches the GPU through virgl's texture upload:
-  `nix/virglrenderer-upload.patch` gathers the guest's pages into a pixel unpack buffer, which
-  ANGLE copies to the texture on the GPU from Metal buffers it reuses: one copy on the renderer
-  thread, into memory that is already mapped.
 
 ## Build and test
 
