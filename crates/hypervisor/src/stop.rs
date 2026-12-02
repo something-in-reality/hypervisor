@@ -271,7 +271,11 @@ mod tests {
 
     #[test]
     fn changed_hardware_is_powered_off_without_a_save() {
-        for why in [Unsaved::HardwareChanges, Unsaved::NestedVirtualization] {
+        for why in [
+            Unsaved::HardwareChanges,
+            Unsaved::NestedVirtualization,
+            Unsaved::Displays,
+        ] {
             let guest = Script {
                 powers_off: Some(seconds(8)),
                 ..Script::new()
@@ -385,6 +389,7 @@ mod tests {
             Just(None),
             Just(Some(Unsaved::HardwareChanges)),
             Just(Some(Unsaved::NestedVirtualization)),
+            Just(Some(Unsaved::Displays)),
         ]
     }
 

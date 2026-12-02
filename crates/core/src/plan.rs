@@ -72,6 +72,8 @@ pub struct Plan {
     pub changes: Vec<Change>,
     /// The effective memory limit under the configuration.
     pub memory: u64,
+    /// Why no stop saves a machine built from the configuration, when none does.
+    pub unsaved: Option<Unsaved>,
 }
 
 impl Plan {
@@ -85,12 +87,16 @@ impl Plan {
 
 /// One line per change: `memory 14GiB -> 16GiB live`, `sound output -> output+input at restart`,
 /// `name a -> b refused: <reason>`, `memory 8GiB -> 4GiB reduced: <peer> holds 12GiB`. With no
-/// guest running, the one line `<name> starts` (or `memory … refused: …`).
+/// guest running, the one line `<name> starts` (or `memory … refused: …`). Then, for a
+/// configuration whose machine no stop saves, `a stop powers off instead of saving: <why>`.
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.changes
             .iter()
-            .try_for_each(|change| writeln!(f, "{change}"))
+            .try_for_each(|change| writeln!(f, "{change}"))?;
+        self.unsaved
+            .iter()
+            .try_for_each(|why| writeln!(f, "a stop powers off instead of saving: {why}"))
     }
 }
 
@@ -212,7 +218,9 @@ const MEMORY: usize = 3;
 /// Changes are ordered refused, then live, then at restart, each in configuration order.
 pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &[Peer]) -> Plan {
     let limit = candidate.memory.map(|Bytes(bytes)| bytes);
-    let ceiling = candidate.hardware(host).memory;
+    let asked = candidate.hardware(host);
+    let ceiling = asked.memory;
+    let unsaved = unsaved(&asked, &asked);
     let effective = |peers| memory::effective(limit, ceiling, host.memory, peers);
     let memory = effective(peers);
     // The peer holding the most memory.
@@ -234,14 +242,14 @@ pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &
     // The file itself asks for less than a guest runs with.
     let below = limit.is_some_and(|limit| limit < memory::MINIMUM);
     let Some(running) = running else {
-        let asked = optional(candidate.memory);
+        let old = optional(candidate.memory);
         let new = Bytes(memory).to_string();
         let changes = if memory < memory::MINIMUM {
             let reason = match holder {
                 Some(holder) if !below => format!("{minimum}, {holder}"),
                 _ => minimum,
             };
-            vec![change("memory", asked, new, Effect::Refused(reason))]
+            vec![change("memory", old, new, Effect::Refused(reason))]
         } else {
             let starts = change(
                 "name",
@@ -249,11 +257,14 @@ pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &
                 candidate.name.clone(),
                 Effect::Starts,
             );
-            let reduced =
-                reduced.map(|reason| change("memory", asked, new, Effect::Reduced(reason)));
+            let reduced = reduced.map(|reason| change("memory", old, new, Effect::Reduced(reason)));
             std::iter::once(starts).chain(reduced).collect()
         };
-        return Plan { changes, memory };
+        return Plan {
+            changes,
+            memory,
+            unsaved,
+        };
     };
     let machine = running.hardware.memory;
     // A running guest keeps at least the minimum, as the tick applies it.
@@ -291,6 +302,7 @@ pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &
     Plan {
         changes,
         memory: memory.min(machine),
+        unsaved,
     }
 }
 
@@ -341,6 +353,9 @@ pub enum Unsaved {
     /// Virtualization.framework restores a machine with nested virtualization into a guest that
     /// does not run.
     NestedVirtualization,
+    /// Virtualization.framework does not save a machine with the display's device: "Unsupported
+    /// custom virtio device in configuration".
+    Displays,
 }
 
 impl fmt::Display for Unsaved {
@@ -350,17 +365,20 @@ impl fmt::Display for Unsaved {
             Unsaved::NestedVirtualization => {
                 "a machine with nested virtualization cannot be restored"
             }
+            Unsaved::Displays => "a machine with a display cannot be saved",
         })
     }
 }
 
 /// Whether a stop saves the machine running on `running` when the file asks for `asked`: `None`
-/// saves it.
+/// saves it. Of several reasons the first of `Unsaved` is given.
 pub fn unsaved(running: &Hardware, asked: &Hardware) -> Option<Unsaved> {
     if asked != running {
         Some(Unsaved::HardwareChanges)
     } else if running.nested_virtualization {
         Some(Unsaved::NestedVirtualization)
+    } else if running.displays > 0 {
+        Some(Unsaved::Displays)
     } else {
         None
     }
@@ -789,8 +807,36 @@ mod tests {
             unsaved(&nested, &nested),
             Some(Unsaved::NestedVirtualization)
         );
+        let displays = config("displays = 1").hardware(&HOST);
+        assert_eq!(unsaved(&displays, &displays), Some(Unsaved::Displays));
         // Changed hardware is the reason given first.
         assert_eq!(unsaved(&nested, &plain), Some(Unsaved::HardwareChanges));
+        assert_eq!(unsaved(&displays, &plain), Some(Unsaved::HardwareChanges));
+    }
+
+    #[test]
+    fn a_plan_says_why_no_stop_saves_the_machine() {
+        let line =
+            "a stop powers off instead of saving: a machine with a display cannot be saved\n";
+        let displays = config("displays = 1");
+        let start = plan(None, &displays, &HOST, &[]);
+        assert_eq!(start.unsaved, Some(Unsaved::Displays));
+        assert_eq!(start.to_string(), format!("dev starts\n{line}"));
+        // It is said of the file, changed or not, and of the machine the file asks for.
+        let running = settled(displays.clone(), &HOST).unwrap();
+        assert_eq!(
+            plan(Some(&running), &displays, &HOST, &[]).to_string(),
+            line
+        );
+        let headless = plan(Some(&running), &config(""), &HOST, &[]);
+        assert_eq!(headless.to_string(), "displays 1 -> 0 at restart\n");
+        let nested = plan(None, &config("nested_virtualization = true"), &HOST, &[]);
+        assert_eq!(
+            nested.to_string(),
+            "dev starts\na stop powers off instead of saving: a machine with nested \
+             virtualization cannot be restored\n"
+        );
+        assert_eq!(plan(None, &config(""), &HOST, &[]).unsaved, None);
     }
 
     #[test]
@@ -953,7 +999,8 @@ mod tests {
             prop_assert_eq!(saved.restores(&is, Some(disk)), is == was);
             prop_assert_eq!(saved.restores(&was, Some(other)), other == disk);
             // What a stop saves, the next start of the same file restores.
-            prop_assert_eq!(unsaved(&was, &is).is_none(), is == was && !was.nested_virtualization);
+            let saveable = !was.nested_virtualization && was.displays == 0;
+            prop_assert_eq!(unsaved(&was, &is).is_none(), is == was && saveable);
             let json = serde_json::to_string(&saved).unwrap();
             prop_assert_eq!(serde_json::from_str::<Saved>(&json).unwrap(), saved);
         }

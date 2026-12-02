@@ -265,6 +265,9 @@ fn guest(
         hardware.cpus,
         Bytes(plan.memory)
     );
+    if let Some(why) = plan.unsaved {
+        eprintln!("a stop powers the guest off instead of saving: {why}");
+    }
 
     let mut signals = signal_hook::iterator::Signals::new([
         signal_hook::consts::SIGTERM,

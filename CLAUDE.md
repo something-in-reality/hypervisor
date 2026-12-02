@@ -41,13 +41,17 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
   stop ends them, waiting 2 s for a tick that is running, and goes on without one that has not
   returned (with a new connection to the agent). `Running` is locked only for a decision, never
   across a request, a command or a file. The home is unmounted, within 20 s. If the file's
-  hardware matches the running machine and there is no nested virtualization (`plan::unsaved`),
-  the guest is synced and its state saved; the state is restored once, only if the hardware
+  hardware matches the running machine, and the machine has neither nested virtualization nor a
+  display (`plan::unsaved`), the guest is synced and its state saved; the state is restored once, only if the hardware
   record and the disk's inode, size and mtime match (`Saved::restores`). Otherwise the power
   button is pressed. A guest that has not powered off by 45 s, or whose save has not finished by
   49 s, is stopped by force, logged `FORCED STOP` with why (`stop::stop`). Memory lowered in the
   file is live and is also other hardware: that guest is powered off at its stop and boots with
-  the smaller machine, and its plan says so (`Effect::Lowered`).
+  the smaller machine, and its plan says so (`Effect::Lowered`). A guest with `displays` is never
+  saved: Virtualization.framework refuses the save of a machine with the display's device
+  ("Invalid virtual machine configuration. Unsupported custom virtio device in configuration."),
+  so its stop presses the power button without trying, and its start, its plan and its stop each
+  log why.
 - Replacing the app (copy to `.new`, `rm -rf`, rename) and renaming in a new file never stop a
   running guest; hardware changes apply at the next start, live properties within 2 s.
 - Disk: virtio-blk, caching `cached`, synchronization `full` (a guest flush is an `F_FULLFSYNC`).
@@ -151,7 +155,7 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   `a connection to port 22 ended after <s> s: ssh closed it`, `the guest closed it`, or
   `` `hypervisor connect` ended without closing it``.
 - **`hypervisor plan <file>`** prints a line per changed property, `<property> <old> -> <new>`
-  then `live`, `at restart`, `reduced: <why>` or `refused: <why>`; nothing when nothing
+  then `live`, `at restart`, `reduced: <why>` or `refused: <why>`; no such line when nothing
   changes; `<name> starts` when the guest does not run. It exits 1 when a line is refused, and
   a running hypervisor applies nothing of a refused file. A line `at restart` is a change that
   needs the guest restarted. Two lines about memory:
@@ -161,6 +165,11 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   - `memory 8GiB -> 1GiB refused: below the minimum 2GiB`, for a file that asks for less than
     a guest runs with: a running guest keeps the memory it has, and none starts. A stop under a
     refused file saves the machine as it runs (`Running::asked`).
+
+  After these, a file whose machine no stop saves has the line `a stop powers off instead of
+  saving: <why>`, changed or not: `a machine with a display cannot be saved` or `a machine with
+  nested virtualization cannot be restored`. `hypervisor run` logs the same at the start, and
+  the stop logs `stopping: asking the guest to power off (<why>)`.
 - **Permissions**, each asked once per signing identity, by the owner's click: files on a
   network volume at the first mount of a home (until then the mount is cut off after 10 s,
   logged once, and tried again after 60 s and then every 5 minutes), the microphone at the
