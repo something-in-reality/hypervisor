@@ -53,6 +53,15 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   at most two builds at once).
 - Tests are in-process Rust tests of logic: config, plans, protocol framing, device state machines,
   input mapping. macOS-only units run on the Mac with `cargo test -p vz`.
+- One quiet benchmark, the same clean release build of nixpkgs' ripgrep source with nixpkgs'
+  toolchain, run unchanged on the Mac and in a guest with nothing else running:
+  ```sh
+  repo=~/code/hypervisor
+  src=$(nix build --inputs-from $repo --no-link --print-out-paths nixpkgs#ripgrep.src)
+  dir=$(mktemp -d) && cp -R "$src"/. "$dir" && chmod -R u+w "$dir" && cd "$dir" && uptime
+  nix shell --inputs-from $repo nixpkgs#hyperfine -c nix develop --inputs-from $repo nixpkgs#ripgrep \
+    -c sh -c 'cargo fetch --locked && hyperfine --runs 3 --prepare "cargo clean" "cargo build --release --locked --offline"'
+  ```
 - Mac (aarch64-darwin), one clone: `/Users/dyl/code/hypervisor`, updated with
   `git pull /Users/dyl/dev/code/hypervisor <branch>` (dev's checkout over SMB). A scratch build:
   `nix run .#install -- --identity /tmp/hv/identity --destination /tmp/hv --identifier local.hypervisor.scratch`.
