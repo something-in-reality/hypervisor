@@ -48,6 +48,9 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   over rutabaga and virglrenderer) runs on one renderer thread; a presenter thread per display
   copies the newest flushed frame (the renderer's Metal texture, or a blob's host memory) into a
   `CAMetalLayer` drawable, and a flush is answered once the GPU has copied its frame.
+- The windows open while the app is an accessory (macOS shows a regular app's windows only once
+  it has been active, and refuses activation while the user types); then the app becomes
+  regular and asks for activation once. Scratch guests stay accessories on the built-in panel.
 - The pointer is the Mac's cursor. Its position over the view goes to the guest as an absolute
   pointer (`hypervisor pointer`, uinput; axes span the displays left to right) with buttons and
   high-resolution wheels; macOS's scrolling, momentum included, is the wheel. Its image over

@@ -681,7 +681,9 @@ pub fn run<T: Send + 'static>(
 ) -> T {
     let mtm = MainThreadMarker::new().expect("`display::run` runs on the main thread");
     let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    // The windows open under the accessory policy: macOS shows an accessory app's windows
+    // whether or not it activates the app, and a regular app's only once it has been active.
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
     let queue = device.newCommandQueue().expect("a Metal command queue");
 
@@ -781,11 +783,14 @@ pub fn run<T: Send + 'static>(
             delegate
         })
         .collect();
-    // Activated once, as the first windows open, and never again, so a running guest never takes
-    // the focus later. Cooperative activation (`activate`) waits for the active app to yield,
-    // which no app does for a process launchd starts; unactivated, Stage Manager keeps its
-    // windows off the screen.
+    // With its windows on the screen the app becomes a regular one, in the Dock and the app
+    // switcher, and is activated once, never again, so a running guest never takes the focus
+    // later. Cooperative activation (`activate`) waits for the active app to yield, which no app
+    // does for a process launchd starts, and macOS refuses this one while the user types: the
+    // windows show all the same, and a click gives them the keyboard. A scratch guest stays an
+    // accessory, out of the Dock, and is never activated.
     if !scratch {
+        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
         #[expect(
             deprecated,
             reason = "the one activation that needs no other app to yield, for a process launchd starts"
