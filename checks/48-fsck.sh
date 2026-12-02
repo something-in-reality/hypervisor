@@ -9,9 +9,13 @@
 trap 'restart_default' EXIT
 
 # A directory whose first block is zeroed under the file system, then a power cut before the
-# kernel writes anything over it.
-block=$(guest 'mkdir -p /root/victim && for i in $(seq 50); do echo $i >/root/victim/f$i; done && sync &&
-  debugfs -R "blocks /root/victim" /dev/disk/by-partlabel/root 2>/dev/null | cut -d " " -f 1')
+# kernel writes anything over it. A clean reboot first, so the journal no longer holds the directory and its replay cannot restore it.
+guest 'mkdir -p /root/victim && for i in $(seq 50); do echo $i >/root/victim/f$i; done'
+id=$(boot_id)
+guest 'systemctl reboot' || true
+rebooted() { local now; now=$(boot_id 2>/dev/null) && [ -n "$now" ] && [ "$now" != "$id" ]; }
+wait_for 120 rebooted
+block=$(guest 'debugfs -R "blocks /root/victim" /dev/disk/by-partlabel/root 2>/dev/null | cut -d " " -f 1')
 guest "echo 3 >/proc/sys/vm/drop_caches; dd if=/dev/zero of=/dev/disk/by-partlabel/root bs=4096 seek=$block count=1 conv=notrunc oflag=direct status=none"
 kill -9 "$(cat "$RUN/pid")"
 wait_for 10 test -s "$RUN/status"
