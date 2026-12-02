@@ -41,26 +41,40 @@ pub struct Fence {
     pub fence_id: u64,
 }
 
-/// Requests waiting for their fence, completed in fence order per ring.
+/// Requests waiting for their fence, completed in fence order per ring, and each ring's last
+/// signalled fence.
 pub struct Fences<T> {
     pending: Vec<(Ring, u64, T)>,
+    signalled: HashMap<Ring, u64>,
 }
 
 impl<T> Default for Fences<T> {
     fn default() -> Self {
         Fences {
             pending: Vec::new(),
+            signalled: HashMap::new(),
         }
     }
 }
 
 impl<T> Fences<T> {
-    pub fn push(&mut self, ring: Ring, fence_id: u64, request: T) {
+    /// Holds `request` until its fence; returns it when the fence has already signalled.
+    pub fn push(&mut self, ring: Ring, fence_id: u64, request: T) -> Option<T> {
+        if self
+            .signalled
+            .get(&ring)
+            .is_some_and(|&last| fence_id <= last)
+        {
+            return Some(request);
+        }
         self.pending.push((ring, fence_id, request));
+        None
     }
 
     /// The requests `fence` completes: those on its ring with a fence id up to its own.
     pub fn complete(&mut self, fence: Fence) -> Vec<T> {
+        let last = self.signalled.entry(fence.ring).or_default();
+        *last = (*last).max(fence.fence_id);
         let (done, pending) = std::mem::take(&mut self.pending)
             .into_iter()
             .partition(|(ring, id, _)| *ring == fence.ring && *id <= fence.fence_id);
@@ -1039,9 +1053,9 @@ mod tests {
             ring_idx: 1,
         };
         let mut fences = Fences::default();
-        fences.push(ring, 1, "a");
-        fences.push(ring, 3, "b");
-        fences.push(Ring::Global, 2, "c");
+        assert_eq!(fences.push(ring, 1, "a"), None);
+        assert_eq!(fences.push(ring, 3, "b"), None);
+        assert_eq!(fences.push(Ring::Global, 2, "c"), None);
         assert_eq!(fences.complete(Fence { ring, fence_id: 2 }), vec!["a"]);
         assert_eq!(fences.complete(Fence { ring, fence_id: 3 }), vec!["b"]);
         let global = Fence {
@@ -1049,5 +1063,7 @@ mod tests {
             fence_id: 9,
         };
         assert_eq!(fences.complete(global), vec!["c"]);
+        // A fence that signals before its request is held answers the request at once.
+        assert_eq!(fences.push(ring, 3, "d"), Some("d"));
     }
 }
