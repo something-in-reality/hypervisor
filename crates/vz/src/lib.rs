@@ -64,9 +64,11 @@ pub enum Error {
         operation: &'static str,
         message: String,
     },
-    #[error("`{path}`: {source}")]
+    /// An operation on the file at `path` failed.
+    #[error("`{path}`")]
     File {
         path: std::path::PathBuf,
+        #[source]
         source: io::Error,
     },
 }

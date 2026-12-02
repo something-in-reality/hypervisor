@@ -184,7 +184,7 @@ fn start(
             Ok(machine)
         }
         Some(Err(error)) => {
-            eprintln!("saved machine state not restored: {error}");
+            eprintln!("saved machine state not restored: {}", chain(&error));
             launch(Start::Boot)
         }
         None => launch(Start::Boot),
@@ -218,7 +218,7 @@ fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
         &control::peers(&registry, &config.name),
     );
     if plan.refused() {
-        return Err(Error::Refused(plan.to_string().trim_end().to_owned()));
+        return Err(Error::Refused(plan));
     }
 
     // The directory, each share's directory, and the disk at its declared size.
@@ -273,7 +273,7 @@ fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
         signal_hook::consts::SIGTERM,
         signal_hook::consts::SIGINT,
     ])
-    .map_err(file(path))?;
+    .map_err(Error::Signals)?;
     std::thread::spawn(move || {
         for _ in signals.forever() {
             let _ = sender.send(Event::Terminate);
@@ -286,7 +286,7 @@ fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
             Listen::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             move || machine.connect(445),
         )
-        .map_err(file(&config.directory))?
+        .map_err(Error::Listen)?
     };
 
     let running = Arc::new(Mutex::new(Running {
@@ -410,7 +410,7 @@ impl Guest {
         self.seen = seen;
         let candidate = match read(&self.path) {
             Ok((candidate, _)) => candidate,
-            Err(error) => return eprintln!("configuration not applied: {error}"),
+            Err(error) => return eprintln!("configuration not applied: {}", chain(&error)),
         };
         let mut running = self.running.lock().unwrap();
         let peers = control::peers(&config::running(&self.home), &running.config.name);
@@ -603,13 +603,13 @@ impl Guest {
                 let image = usb.image.display();
                 let disk = machine
                     .attach(&usb.image, usb.read_only)
-                    .map_err(|error| format!("usb `{image}`: {error}"))?;
+                    .map_err(|error| format!("usb `{image}`: {}", chain(&error)))?;
                 eprintln!("attached `{image}`");
                 Ok(disk)
             },
             |disk| {
                 if let Err(error) = machine.detach(disk) {
-                    eprintln!("{error}");
+                    eprintln!("{}", chain(&error));
                 }
             },
         );
@@ -664,7 +664,7 @@ impl Guest {
             match self.machine.save(&state) {
                 Ok(()) => {
                     if let Err(error) = self.machine.stop() {
-                        eprintln!("{error}");
+                        eprintln!("{}", chain(&error));
                     }
                     let saved = stamp(&running.hardware.disk).map(|disk| Saved { hardware, disk });
                     let written = saved.is_some_and(|saved| {
@@ -678,7 +678,7 @@ impl Guest {
                     return ExitCode::SUCCESS;
                 }
                 Err(error) => {
-                    eprintln!("machine state not saved: {error}");
+                    eprintln!("machine state not saved: {}", chain(&error));
                     let _ = fs::remove_file(&state);
                 }
             }
@@ -711,7 +711,10 @@ impl Guest {
                     }
                 )
             }
-            Err(error) => format!("the guest could not be asked to power off: {error}"),
+            Err(error) => format!(
+                "the guest could not be asked to power off: {}",
+                chain(&error)
+            ),
         };
         self.sync(left(Duration::from_secs(1)));
         eprintln!(
@@ -719,7 +722,7 @@ impl Guest {
             running.config.name
         );
         if let Err(error) = self.machine.stop() {
-            eprintln!("{error}");
+            eprintln!("{}", chain(&error));
         }
         ExitCode::FAILURE
     }

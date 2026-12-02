@@ -10,9 +10,11 @@ use sha2::{Digest, Sha256};
 
 use crate::memory::RESERVE;
 
+/// Why a file's text is not a configuration.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("configuration: {0}")]
+    /// Not TOML, an unknown key, or a value of the wrong type or form.
+    #[error("invalid configuration")]
     Toml(#[from] toml::de::Error),
     #[error("invalid name `{0}`; use lowercase letters, digits and `-`")]
     Name(String),
@@ -507,7 +509,8 @@ mod tests {
     #[test]
     fn invalid_size_is_refused() {
         let error = parse("name = \"dev\"\nmemory = \"16GB\"").unwrap_err();
-        assert!(error.to_string().contains("invalid size `16GB`"), "{error}");
+        let cause = std::error::Error::source(&error).unwrap().to_string();
+        assert!(cause.contains("invalid size `16GB`"), "{cause}");
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use hypervisor_core::config::Config;
+use hypervisor_core::plan::Plan;
 
 #[cfg(target_os = "macos")]
 mod clipboard;
@@ -37,11 +38,15 @@ enum Command {
     },
 }
 
+/// Why a command failed. `main` prints the error and its sources on one line (`chain`), so no
+/// message repeats its source.
 #[derive(Debug, thiserror::Error)]
 enum Error {
-    #[error("`{path}`: {source}")]
+    /// An operation on the file or directory at `path` failed.
+    #[error("`{path}`")]
     File {
         path: PathBuf,
+        #[source]
         source: std::io::Error,
     },
     #[error(transparent)]
@@ -55,10 +60,19 @@ enum Error {
     Stopped(String),
     #[error("guest `{name}` does not answer on vsock port {port}")]
     Unanswered { name: String, port: u32 },
-    #[error("{0}")]
-    Refused(String),
+    /// The plan of a start has a refused change; the message is the plan's lines.
+    #[error("{}", .0.to_string().trim_end())]
+    Refused(Plan),
+    #[cfg(not(target_os = "macos"))]
+    #[error("guests run on macOS only")]
+    Unsupported,
     #[error("the home directory is unknown; set `HOME`")]
     Home,
+    #[error("the handlers for `SIGTERM` and `SIGINT` were not installed")]
+    Signals(#[source] std::io::Error),
+    /// The loopback listener carried to the guest's SMB server was not bound.
+    #[error("the listener for the guest's home was not bound")]
+    Listen(#[source] std::io::Error),
 }
 
 /// An error and its sources on one line, joined with `: `.
@@ -95,11 +109,11 @@ fn main() -> ExitCode {
         #[cfg(target_os = "macos")]
         Command::Plan { configuration } => run::plan(&configuration),
         #[cfg(not(target_os = "macos"))]
-        Command::Run { .. } | Command::Plan { .. } => {
-            Err(Error::Refused("guests run on macOS only".to_owned()))
-        }
+        Command::Run { .. } | Command::Plan { .. } => Err(Error::Unsupported),
         Command::Console { configuration } => read(&configuration).and_then(|(config, _)| {
             let socket = config.control_socket();
+            // No hypervisor answering at the socket is what "does not run" means, whatever the
+            // error.
             let stream = control::request(&socket, control::Request::Console)
                 .map_err(|_| Error::Stopped(config.name.clone()))?;
             console::join(stream).map_err(file(&socket))?;
@@ -131,7 +145,7 @@ fn main() -> ExitCode {
         }),
     };
     result.unwrap_or_else(|error| {
-        eprintln!("{error}");
+        eprintln!("{}", chain(&error));
         ExitCode::FAILURE
     })
 }
