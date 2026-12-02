@@ -42,13 +42,17 @@ in
 
   config = lib.mkMerge [
     {
-      # The drivers of the vsock transport, virtiofs, the memory balloon and virtio-snd.
-      boot.initrd.availableKernelModules = [
-        "vmw_vsock_virtio_transport"
-        "virtiofs"
-        "virtio_balloon"
-        "virtio_snd"
-      ];
+      # The vsock transport's driver, loaded before the system's sockets start. virtiofs and
+      # virtio-snd load from the root by their modalias; the balloon's driver is built into the
+      # kernel.
+      boot.initrd.availableKernelModules = [ "vmw_vsock_virtio_transport" ];
+
+      # systemd-boot starts the default entry at once; a key held at start shows the menu.
+      boot.loader.timeout = lib.mkDefault 0;
+
+      # systemd-networkd takes the NAT's DHCP lease without dhcpcd's ARP probe of the offered
+      # address, which held the lease about 5 s.
+      networking.useNetworkd = lib.mkDefault true;
 
       # A stop from the Mac is the ACPI power button (PNP0C0C, signalled through the PL061 GPIO
       # ARMH0061): logind powers off on it even when a session holds an inhibitor. The hypervisor
@@ -264,6 +268,12 @@ in
             browseable = "no";
           };
         };
+      };
+
+      # smbd listens on loopback alone, so it starts without waiting for the network.
+      systemd.services.samba-smbd = {
+        after = lib.mkForce [ "network.target" ];
+        wants = lib.mkForce [ ];
       };
 
       # vsock port 445 proxied to smbd on 127.0.0.1:445.
