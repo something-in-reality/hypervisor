@@ -70,8 +70,10 @@ let
       hash = "sha256-aeG65V8KwSsy2dnxJ87f6dAXHBzmJNBXNoSEsumgpqg=";
     };
 
-    # The address of a resource's mapping, which the device maps into the guest.
-    patches = [ ./virglrenderer-map-ptr.patch ];
+    # The address of a resource's mapping, which the device maps into the guest; and virgl on
+    # the platform's default EGL display where there is no GBM (ANGLE's, here), as the device
+    # gives the renderer no GL callbacks.
+    patches = [ ./virglrenderer.patch ];
 
     postPatch = ''
       substituteInPlace src/venus/vkr_library.c \
