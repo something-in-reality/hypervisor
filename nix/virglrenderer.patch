@@ -63,10 +63,20 @@ index d4c9b9e..6589db9 100644
  #else
        (void)preferred_fd;
 diff --git a/src/vrend/vrend_winsys_egl.c b/src/vrend/vrend_winsys_egl.c
-index 184a5ee..96cd9b6 100644
+index 184a5ee..1bedb72 100644
 --- a/src/vrend/vrend_winsys_egl.c
 +++ b/src/vrend/vrend_winsys_egl.c
-@@ -357,10 +357,26 @@ struct virgl_egl *virgl_egl_init(EGLNativeDisplayType display_id, bool surfacele
+@@ -301,6 +301,9 @@ static bool virgl_egl_get_display(struct virgl_egl *egl)
+ }
+ #endif /* ENABLE_GBM_ALLOCATION */
+ 
++static void
++virgl_egl_metal_init(struct virgl_egl *egl);
++
+ #ifdef ENABLE_GBM
+ struct virgl_egl *virgl_egl_init(struct virgl_gbm *gbm, bool surfaceless, bool gles)
+ #else
+@@ -357,10 +360,26 @@ struct virgl_egl *virgl_egl_init(EGLNativeDisplayType display_id, bool surfacele
     if (has_egl_base) {
        if (!has_bit(egl->extension_bits, EGL_EXT_PLATFORM_BASE))
           goto fail;
@@ -93,3 +103,12 @@ index 184a5ee..96cd9b6 100644
  #ifdef ENABLE_GBM
        else
           egl->egl_display = egl->funcs.eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR,
+@@ -442,6 +461,8 @@ struct virgl_egl *virgl_egl_init(EGLNativeDisplayType display_id, bool surfacele
+       glFlush();
+    }
+ 
++   /* the Metal device behind ANGLE, which scanouts' textures are made on */
++   virgl_egl_metal_init(egl);
+    return egl;
+ 
+  fail:
