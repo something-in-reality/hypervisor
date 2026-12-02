@@ -10,6 +10,7 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use clap::Parser;
+use hypervisor_core::chain;
 use hypervisor_core::memory::GuestMemory;
 use hypervisor_core::protocol::{BatteryStatus, NOTIFICATIONS, Power, ToGuest, ToHost};
 use rustix::time::{ClockId, Timespec, clock_settime};
@@ -45,12 +46,38 @@ fn main() -> io::Result<()> {
     }
 }
 
+/// Why a request was not carried out; the hypervisor receives it as text (`ToHost::Error`).
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    /// The file or directory at `path` was not read or written.
+    #[error("`{path}`")]
+    File {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error("`CLOCK_REALTIME` was not set")]
+    Clock(#[source] rustix::io::Errno),
+    #[error("no `{0}` in `/proc/meminfo`")]
+    Meminfo(&'static str),
+}
+
+/// Wraps an I/O error with the path it concerns.
+fn file(path: &str) -> impl FnOnce(io::Error) -> Error + '_ {
+    move |source| Error::File {
+        path: path.to_owned(),
+        source,
+    }
+}
+
 /// Answers the hypervisor's requests (vsock port 1024).
 fn system() -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let reply = match serde_json::from_str(&line?) {
-            Ok(request) => handle(request).unwrap_or_else(|message| ToHost::Error { message }),
+            Ok(request) => handle(request).unwrap_or_else(|error| ToHost::Error {
+                message: chain(&error),
+            }),
             Err(error) => ToHost::Error {
                 message: format!("invalid request: {error}"),
             },
@@ -63,11 +90,11 @@ fn system() -> io::Result<()> {
 }
 
 /// Carries out one request.
-fn handle(request: ToGuest) -> Result<ToHost, String> {
+fn handle(request: ToGuest) -> Result<ToHost, Error> {
     match request {
         ToGuest::Memory => {
-            let text = std::fs::read_to_string("/proc/meminfo")
-                .map_err(|error| format!("cannot read `/proc/meminfo`: {error}"))?;
+            let path = "/proc/meminfo";
+            let text = std::fs::read_to_string(path).map_err(file(path))?;
             meminfo(&text).map(ToHost::Memory)
         }
         ToGuest::Clock { realtime_ns } => {
@@ -75,18 +102,16 @@ fn handle(request: ToGuest) -> Result<ToHost, String> {
                 tv_sec: (realtime_ns / 1_000_000_000) as _,
                 tv_nsec: (realtime_ns % 1_000_000_000) as _,
             };
-            clock_settime(ClockId::Realtime, time)
-                .map_err(|error| format!("cannot set `CLOCK_REALTIME`: {error}"))?;
+            clock_settime(ClockId::Realtime, time).map_err(Error::Clock)?;
             Ok(ToHost::Done)
         }
         ToGuest::Notifications => notifications::collect(Path::new(NOTIFICATIONS))
             .map(ToHost::Notifications)
-            .map_err(|error| format!("cannot collect `{NOTIFICATIONS}`: {error}")),
+            .map_err(file(NOTIFICATIONS)),
         ToGuest::Power(power) => {
             for (name, value) in test_power(&power) {
                 let path = format!("/sys/module/test_power/parameters/{name}");
-                std::fs::write(&path, value)
-                    .map_err(|error| format!("cannot write `{path}`: {error}"))?;
+                std::fs::write(&path, value).map_err(file(&path))?;
             }
             Ok(ToHost::Done)
         }
@@ -122,13 +147,13 @@ fn test_power(power: &Power) -> Vec<(&'static str, String)> {
 
 /// `MemTotal`, `MemFree`, `MemAvailable` and `Balloon` of `/proc/meminfo`'s text, in bytes. A
 /// kernel without the `Balloon` line reports none.
-fn meminfo(text: &str) -> Result<GuestMemory, String> {
-    let field = |name: &str| -> Result<u64, String> {
+fn meminfo(text: &str) -> Result<GuestMemory, Error> {
+    let field = |name: &'static str| -> Result<u64, Error> {
         text.lines()
             .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
             .and_then(|value| value.trim().strip_suffix("kB")?.trim().parse::<u64>().ok())
             .map(|kib| kib * 1024)
-            .ok_or_else(|| format!("no `{name}` in `/proc/meminfo`"))
+            .ok_or(Error::Meminfo(name))
     };
     Ok(GuestMemory {
         total: field("MemTotal")?,
@@ -183,17 +208,42 @@ mod tests {
                     Buffers:            4096 kB\n\
                     Balloon:            8192 kB\n";
         assert_eq!(
-            meminfo(text),
-            Ok(GuestMemory {
+            meminfo(text).unwrap(),
+            GuestMemory {
                 total: 2014340 * 1024,
                 free: 123456 * 1024,
                 available: 1500000 * 1024,
                 balloon: 8192 * 1024,
-            })
+            }
         );
+        // A kernel without the balloon's line reports none held.
+        let without = text.replace("Balloon:            8192 kB\n", "");
+        assert_eq!(meminfo(&without).unwrap().balloon, 0);
+        for (text, missing) in [
+            ("MemTotal: 1 kB\n", "MemFree"),
+            (
+                "MemTotal: 1 kB\nMemFree: 1 kB\nMemAvailable: lots kB\n",
+                "MemAvailable",
+            ),
+            (
+                "MemTotal: 1\nMemFree: 1 kB\nMemAvailable: 1 kB\n",
+                "MemTotal",
+            ),
+        ] {
+            assert_eq!(
+                meminfo(text).unwrap_err().to_string(),
+                format!("no `{missing}` in `/proc/meminfo`")
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_request_is_answered_with_its_cause() {
+        let missing = io::Error::from(io::ErrorKind::NotFound);
+        let error = file("/sys/module/test_power/parameters/ac_online")(missing);
         assert_eq!(
-            meminfo("MemTotal: 1 kB\n"),
-            Err("no `MemFree` in `/proc/meminfo`".to_owned())
+            chain(&error),
+            "`/sys/module/test_power/parameters/ac_online`: entity not found"
         );
     }
 }

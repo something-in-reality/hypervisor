@@ -645,6 +645,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
  "wayland-client",
  "wayland-protocols",
  "zbus",

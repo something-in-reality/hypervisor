@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 hypervisor-core.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 rustix = { version = "1", features = ["fs", "time"] }
 evdev = "0.13"
 clap.workspace = true

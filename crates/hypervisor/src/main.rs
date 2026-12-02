@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
+use hypervisor_core::chain;
 use hypervisor_core::config::Config;
 use hypervisor_core::plan::Plan;
 
@@ -41,8 +42,8 @@ enum Command {
     },
 }
 
-/// Why a command failed. `main` prints the error and its sources on one line (`chain`), so no
-/// message repeats its source.
+/// Why a command failed. `main` prints the error and its sources (`chain`), so no message
+/// repeats its source.
 #[derive(Debug, thiserror::Error)]
 enum Error {
     /// An operation on the file or directory at `path` failed.
@@ -76,18 +77,6 @@ enum Error {
     /// The loopback listener carried to the guest's SMB server was not bound.
     #[error("the listener for the guest's home was not bound")]
     Listen(#[source] std::io::Error),
-}
-
-/// An error and its sources on one line, joined with `: `.
-fn chain(error: &dyn std::error::Error) -> String {
-    let mut line = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        line.push_str(": ");
-        line.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    line
 }
 
 /// Wraps an I/O error with the path it concerns.
@@ -132,7 +121,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_error_prints_with_its_sources_on_one_line() {
+    fn an_error_prints_with_its_sources() {
         let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
         let error = file(Path::new("/guests/dev.toml"))(missing);
         assert_eq!(chain(&error), "`/guests/dev.toml`: entity not found");
