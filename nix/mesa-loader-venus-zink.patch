@@ -1,0 +1,87 @@
+From 387fb50fb33dc5d1597e1c520e267621cf8f1f13 Mon Sep 17 00:00:00 2001
+From: Something in Reality <dylanphillips0000@gmail.com>
+Date: Wed, 2 Dec 2026 17:46:27 +1100
+Subject: [PATCH] loader: use zink on virtio-gpu devices that offer only Venus
+
+A virtio-gpu device can offer the Venus capset alone, as a host does
+whose GPU has a Vulkan driver but no OpenGL to forward through virgl.
+The loader still maps such a device to virtio_gpu, whose Gallium driver
+needs the virgl capsets or a DRM native context, so EGL and GBM end on
+llvmpipe unless MESA_LOADER_DRIVER_OVERRIDE=zink is set.
+
+Ask the kernel which capsets the device supports, as
+nouveau_zink_predicate() asks the kernel about the GPU, and map the
+device to zink when it offers Venus and neither virgl nor a native
+context.
+---
+ src/loader/loader.c            | 24 ++++++++++++++++++++++++
+ src/loader/pci_id_driver_map.h |  4 +++-
+ 2 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/src/loader/loader.c b/src/loader/loader.c
+index 0bbccbf5b23..656cdf7cca5 100644
+--- a/src/loader/loader.c
++++ b/src/loader/loader.c
+@@ -55,6 +55,7 @@
+ #include "git_sha1.h"
+ 
+ #include "drm-uapi/nouveau_drm.h"
++#include "drm-uapi/virtgpu_drm.h"
+ 
+ #define MAX_DRM_DEVICES 64
+ 
+@@ -209,6 +210,29 @@ nouveau_zink_predicate(int fd, const char *driver)
+ }
+ 
+ 
++/* choose zink or virtio_gpu GL: a virtio-gpu device offering Venus but neither
++ * virgl nor a native context has GL only through zink on Venus */
++bool
++virtio_gpu_zink_predicate(int fd, const char *driver)
++{
++   bool use_zink = false;
++#ifdef HAVE_LIBDRM
++   uint64_t capsets = 0;
++   struct drm_virtgpu_getparam param = {
++      .param = VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs,
++      .value = (uintptr_t)&capsets,
++   };
++   if (drmIoctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &param) == 0) {
++      const uint64_t gl = BITFIELD64_BIT(VIRTGPU_DRM_CAPSET_VIRGL) |
++                          BITFIELD64_BIT(VIRTGPU_DRM_CAPSET_VIRGL2) |
++                          BITFIELD64_BIT(VIRTGPU_DRM_CAPSET_DRM);
++      use_zink = (capsets & BITFIELD64_BIT(VIRTGPU_DRM_CAPSET_VENUS)) &&
++                 !(capsets & gl);
++   }
++#endif
++   return use_zink == !strcmp(driver, "zink");
++}
++
+ /**
+  * Goes through all the platform devices whose driver is on the given list and
+  * try to open their render node. It returns the fd of the first device that
+diff --git a/src/loader/pci_id_driver_map.h b/src/loader/pci_id_driver_map.h
+index 38c9b97f45b..80c512cc56f 100644
+--- a/src/loader/pci_id_driver_map.h
++++ b/src/loader/pci_id_driver_map.h
+@@ -47,6 +47,7 @@ static const int vmwgfx_chip_ids[] = {
+ bool amd_predicate(int fd, const char *driver);
+ bool iris_predicate(int fd, const char *driver);
+ bool nouveau_zink_predicate(int fd, const char *driver);
++bool virtio_gpu_zink_predicate(int fd, const char *driver);
+ 
+ static const struct {
+    int vendor_id;
+@@ -63,7 +64,8 @@ static const struct {
+    { 0x1002, "radeonsi", NULL, -1, amd_predicate },
+    { 0x10de, "nouveau", NULL, -1, nouveau_zink_predicate },
+    { 0x10de, "zink", NULL, -1, nouveau_zink_predicate },
+-   { 0x1af4, "virtio_gpu", virtio_gpu_chip_ids, ARRAY_SIZE(virtio_gpu_chip_ids) },
++   { 0x1af4, "virtio_gpu", virtio_gpu_chip_ids, ARRAY_SIZE(virtio_gpu_chip_ids), virtio_gpu_zink_predicate },
++   { 0x1af4, "zink", virtio_gpu_chip_ids, ARRAY_SIZE(virtio_gpu_chip_ids), virtio_gpu_zink_predicate },
+    { 0x15ad, "vmwgfx", vmwgfx_chip_ids, ARRAY_SIZE(vmwgfx_chip_ids) },
+ };
+ 
+-- 
+2.56.1
+

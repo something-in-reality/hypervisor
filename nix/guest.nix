@@ -191,6 +191,10 @@ in
       xdg.icons.fallbackCursorThemes = lib.mkDefault [ "Adwaita" ];
       environment.systemPackages = [ pkgs.adwaita-icon-theme ];
 
+      # OpenGL through virgl when the device offers it, through zink on Venus when it offers
+      # Venus alone (`renderer = "venus"`).
+      hardware.graphics.package = pkgs.callPackage ./mesa.nix { };
+
       # The window's keyboard and pointer on vsock port 1025: one `hypervisor-agent input` per
       # connection, whose uinput keyboard and pointer last as long as the connection.
       systemd.sockets.hypervisor-input = {

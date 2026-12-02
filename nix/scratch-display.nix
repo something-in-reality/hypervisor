@@ -71,5 +71,11 @@ in
     mesa-demos
     glmark2
     firefox
+    # Marionette clients that check what Firefox renders.
+    python3
   ];
+
+  # nixpkgs' Mesa beside the guest module's, for comparisons in one boot: its EGL vendor file
+  # (`__EGL_VENDOR_LIBRARY_FILENAMES`) and Vulkan driver (`VK_DRIVER_FILES`).
+  environment.etc."mesa-stock".source = pkgs.mesa;
 }
