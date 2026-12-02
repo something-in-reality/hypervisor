@@ -94,6 +94,9 @@ let
       ./virglrenderer-venus-shm-import.patch
       ./virglrenderer-venus-host-import-type.patch
       ./virglrenderer-latency-qos.patch
+      # vrend's fence thread starts where there is no eventfd, with a pipe as its poll
+      # descriptor: without it no fence of a virgl context or of the device itself retires.
+      ./virglrenderer-fence-pipe.patch
       ./virglrenderer-venus-ring-fence.patch
     ];
 

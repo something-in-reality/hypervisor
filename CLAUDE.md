@@ -64,6 +64,11 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   waits for a flushed frame, then for the `CAMetalLayer`'s next drawable, copies the newest frame
   staged by then (the renderer's Metal texture, or a blob's host memory) into it and presents it
   at once; a flush is answered once the GPU has copied its frame.
+- A request with `FLAG_FENCE` is answered when the renderer signals its fence, on its context's
+  ring (Venus) or the global one (virgl and the device's own 2D work), so a guest's swap throttle
+  follows the GPU. virglrenderer's fence thread signals over a pipe on macOS
+  (`nix/virglrenderer-fence-pipe.patch`); when it writes to that pipe (a fence ordered after
+  query results) `hypervisor-gpu-poll` has the renderer's thread run virglrenderer's poll.
 - Presenting on arrival into a drawable is measured (2026-12-02, built-in panel, 3600x2338,
   full-screen terminal scrolling, Mac load 3 to 5): a frame is on the screen 9.5 ms after its
   flush, of which 0.5 ms waiting for the GPU, 0.7 ms copying, and one 120 Hz refresh. A

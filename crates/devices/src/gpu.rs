@@ -389,6 +389,12 @@ impl<P: Pixels> Gpu<P> {
         bytes
     }
 
+    /// Does the renderer's work that waits for its own thread, when its poll descriptor is
+    /// readable: reading the query results a fence is ordered after.
+    pub fn poll(&self) {
+        self.rutabaga.event_poll();
+    }
+
     /// The configuration space's bytes.
     pub fn config(&self) -> Vec<u8> {
         config {
