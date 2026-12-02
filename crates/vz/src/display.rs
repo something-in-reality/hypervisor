@@ -16,6 +16,7 @@ use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
@@ -464,12 +465,27 @@ impl Screens {
     fn presenter(&self, index: usize) {
         let screen = &self.0.screens[index];
         let mut first = true;
+        // Frames taken and frames that got no drawable since `since`, reported every 5 s.
+        let (mut since, mut taken, mut undrawn, mut staged_since) = (Instant::now(), 0, 0, 0);
         loop {
             let mut mailbox = screen.mailbox.lock().unwrap();
             let staged = loop {
+                if since.elapsed() >= Duration::from_secs(5) {
+                    eprintln!(
+                        "display {index}: {} frames staged, {taken} taken, {undrawn} without a drawable in 5 s",
+                        mailbox.staged - staged_since
+                    );
+                    (since, taken, undrawn, staged_since) = (Instant::now(), 0, 0, mailbox.staged);
+                }
                 match mailbox.frame.take() {
                     Some(staged) => break staged,
-                    None => mailbox = screen.staged.wait(mailbox).unwrap(),
+                    None => {
+                        mailbox = screen
+                            .staged
+                            .wait_timeout(mailbox, Duration::from_secs(5))
+                            .unwrap()
+                            .0
+                    }
                 }
             };
             mailbox.taken = staged.number;
@@ -488,13 +504,17 @@ impl Screens {
                     staged.width, staged.height, bounds.width, bounds.height
                 );
             }
-            self.show(index, staged);
+            taken += 1;
+            if !self.show(index, staged) {
+                undrawn += 1;
+            }
         }
     }
 
     /// Copies the frame (a texture, or at `offset` in a buffer with rows `stride` bytes apart)
     /// into display `index`'s next drawable and presents it.
-    fn show(&self, index: usize, staged: Staged) {
+    /// Whether a drawable took the frame.
+    fn show(&self, index: usize, staged: Staged) -> bool {
         let Staged {
             number: _,
             buffer,
@@ -519,10 +539,10 @@ impl Screens {
         });
         let commands = self.0.queue.commandBuffer();
         let (Some(drawable), Some(commands)) = (screen.layer.nextDrawable(), commands) else {
-            return;
+            return false;
         };
         let Some(blit) = commands.blitCommandEncoder() else {
-            return;
+            return false;
         };
         let size = MTLSize {
             width,
@@ -577,6 +597,7 @@ impl Screens {
         commands.presentDrawable(drawable);
         commands.commit();
         drop(buffer);
+        true
     }
 }
 
