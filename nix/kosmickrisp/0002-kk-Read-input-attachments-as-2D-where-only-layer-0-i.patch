@@ -1,0 +1,263 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Willie Abrams <willie@pobox.com>
+Date: Sat, 31 Oct 2026 16:20:15 -0500
+Subject: [PATCH 02/12] kk: Read input attachments as 2D where only layer 0 is
+ rendered
+
+Pipelines are compiled whole, so whether one can render past layer 0 is
+known. One with view mask 0 or 0b1 whose last pre-rasterization stage
+doesn't write the layer can't, and now reads input attachments through
+the 2D ID: one descriptor load and a texture2d read, with no layer
+coordinate. Other pipelines read the array as before.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_descriptor_types.h  |  3 +-
+ src/kosmickrisp/vulkan/kk_image_view.c        |  7 +--
+ .../vulkan/kk_nir_lower_descriptors.c         | 43 ++++++++++++++++++-
+ src/kosmickrisp/vulkan/kk_shader.c            | 31 ++++++++++---
+ src/kosmickrisp/vulkan/kk_shader.h            | 15 ++++++-
+ 5 files changed, 87 insertions(+), 12 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_types.h b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+index 0141b36b17d..b4f8eae51fc 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_types.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+@@ -30,7 +30,8 @@ struct kk_sampled_image_descriptor {
+    uint32_t border[4];
+ 
+    /* Single-sample input attachments only: a 2D view of the first layer,
+-    * beside the array view in image_gpu_resource_id.
++    * read instead of image_gpu_resource_id by pipelines that render one layer
++    * (see kk_input_read).
+     */
+    uint64_t input_2d_gpu_resource_id;
+    uint64_t pad_to_power_2[2];
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.c b/src/kosmickrisp/vulkan/kk_image_view.c
+index e63df3219bd..e9403303268 100644
+--- a/src/kosmickrisp/vulkan/kk_image_view.c
++++ b/src/kosmickrisp/vulkan/kk_image_view.c
+@@ -223,9 +223,10 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+          if ((view->vk.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
+              image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+              view_layout.view_type != VK_IMAGE_VIEW_TYPE_3D) {
+-            /* A 2D view of the first layer. Always a view: the image's
+-             * texture has no swizzle. 3D views can't be input attachments,
+-             * and Metal has no 2D view of a 3D texture.
++            /* Read by pipelines that render one layer (see kk_input_read).
++             * Always a view: the image's texture has no swizzle. 3D views
++             * can't be input attachments, and Metal has no 2D view of a 3D
++             * texture.
+              */
+             VkImageViewType original_type = view_layout.view_type;
+             uint32_t original_len = view_layout.array_len;
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+index 3b54ffddd8e..8d166253381 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -27,6 +27,7 @@ struct lower_descriptors_ctx {
+    const struct kk_descriptor_set_layout *set_layouts[KK_MAX_SETS];
+ 
+    bool clamp_desc_array_bounds;
++   enum kk_input_read input_read;
+    nir_address_format ubo_addr_format;
+    nir_address_format ssbo_addr_format;
+ };
+@@ -550,6 +551,10 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
+    {
+       unsigned offs =
+          offsetof(struct kk_sampled_image_descriptor, image_gpu_resource_id);
++      if ((tex->backend_flags & KK_TEXTURE_FLAG_INPUT_SELECTED) &&
++          !tex->is_array)
++         offs = offsetof(struct kk_sampled_image_descriptor,
++                         input_2d_gpu_resource_id);
+ 
+       nir_def *resource_addr = load_resource_addr(
+          b, 1, 64, nir_src_as_deref(nir_src_for_ssa(texture)),
+@@ -606,6 +611,35 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
+    return true;
+ }
+ 
++/* Picks each input attachment read as a texture's 2D or array read, see
++ * kk_input_read.
++ */
++static bool
++lower_input_attachment_select(nir_builder *b, nir_tex_instr *tex, void *_data)
++{
++   const struct lower_descriptors_ctx *ctx = _data;
++
++   if (ctx->input_read != KK_INPUT_READ_2D || tex->op != nir_texop_txf ||
++       !tex->is_array || tex->is_shadow ||
++       (tex->backend_flags & KK_TEXTURE_FLAG_INPUT_SELECTED))
++      return false;
++
++   nir_deref_instr *deref = nir_get_tex_deref(tex, nir_tex_src_texture_deref);
++   if (!deref ||
++       glsl_get_sampler_dim(deref->type) != GLSL_SAMPLER_DIM_SUBPASS)
++      return false;
++
++   b->cursor = nir_before_instr(&tex->instr);
++
++   int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++   tex->backend_flags |= KK_TEXTURE_FLAG_INPUT_SELECTED;
++   tex->is_array = false;
++   tex->coord_components = 2;
++   nir_src_rewrite(&tex->src[coord].src,
++                   nir_trim_vector(b, tex->src[coord].src.ssa, 2));
++   return true;
++}
++
+ static bool
+ try_lower_descriptors_instr(nir_builder *b, nir_instr *instr, void *_data)
+ {
+@@ -778,7 +812,8 @@ bool
+ kk_nir_lower_descriptors(nir_shader *nir,
+                          const struct vk_pipeline_robustness_state *rs,
+                          uint32_t set_layout_count,
+-                         struct vk_descriptor_set_layout *const *set_layouts)
++                         struct vk_descriptor_set_layout *const *set_layouts,
++                         enum kk_input_read input_read)
+ {
+    struct lower_descriptors_ctx ctx = {
+       .clamp_desc_array_bounds =
+@@ -787,6 +822,7 @@ kk_nir_lower_descriptors(nir_shader *nir,
+          rs->uniform_buffers !=
+             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED ||
+          rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED,
++      .input_read = input_read,
+       .ssbo_addr_format = kk_buffer_addr_format(rs->storage_buffers),
+       .ubo_addr_format = kk_buffer_addr_format(rs->uniform_buffers),
+    };
+@@ -797,6 +833,9 @@ kk_nir_lower_descriptors(nir_shader *nir,
+          ctx.set_layouts[s] = vk_to_kk_descriptor_set_layout(set_layouts[s]);
+    }
+ 
++   bool pass_input_select = nir_shader_tex_pass(
++      nir, lower_input_attachment_select, nir_metadata_none, &ctx);
++
+    /* First lower everything but complex SSBOs, then lower complex SSBOs.
+     *
+     * TODO: See if we can unify this, not sure if the fast path matters on
+@@ -808,7 +847,7 @@ kk_nir_lower_descriptors(nir_shader *nir,
+    bool pass_lower_ssbo = nir_shader_intrinsics_pass(
+       nir, lower_ssbo_descriptor, nir_metadata_control_flow, &ctx);
+ 
+-   return pass_lower_descriptors || pass_lower_ssbo;
++   return pass_input_select || pass_lower_descriptors || pass_lower_ssbo;
+ }
+ 
+ static bool
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 5d47d73d5b1..5412382331f 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -695,7 +695,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+              uint32_t set_layout_count,
+              struct vk_descriptor_set_layout *const *set_layouts,
+              const struct vk_graphics_pipeline_state *state,
+-             enum kk_feature_key features)
++             enum kk_feature_key features, enum kk_input_read input_read)
+ {
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+ 
+@@ -816,7 +816,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+     * the lower descriptor pass
+     */
+    NIR_PASS(_, nir, kk_nir_lower_descriptors, rs, set_layout_count,
+-            set_layouts);
++            set_layouts, input_read);
+ 
+    /* KK_WORKAROUND_16 - must be called after kk_nir_lower_descriptors(), which
+     * lowers all image intrinsics to be bindless */
+@@ -1183,7 +1183,8 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+       msl_nir_lower_clip_cull_distance(nir, 0);
+       /* Descriptors were lowered with the GS, this lowers the system values
+        * the hardware vertex lowering added */
+-      NIR_PASS(_, nir, kk_nir_lower_descriptors, robustness, 0, NULL);
++      NIR_PASS(_, nir, kk_nir_lower_descriptors, robustness, 0, NULL,
++               KK_INPUT_READ_2D);
+    }
+ 
+    /* KK_WORKAROUND_19 Only the stage that feeds geometry will be dispatched
+@@ -1281,7 +1282,8 @@ get_empty_nir(struct kk_device *dev, mesa_shader_stage stage,
+       .null_uniform_buffer_descriptor = false,
+       .null_storage_buffer_descriptor = false,
+    };
+-   kk_lower_nir(dev, nir, false, &no_robustness, 0u, NULL, state, features);
++   kk_lower_nir(dev, nir, false, &no_robustness, 0u, NULL, state, features,
++                KK_INPUT_READ_2D);
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+ 
+    return nir;
+@@ -1719,6 +1721,24 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+    nir_shader *nir_shaders[shader_count + 1u];
+    struct kk_shader *shaders[shader_count + 1u];
+ 
++   /* Whole pipelines are compiled together, so the layers they render are
++    * known: the view mask's, or the ones a pre-rasterization stage picks.
++    */
++   enum kk_input_read input_read = KK_INPUT_READ_2D;
++   uint32_t view_mask = state && state->mv ? state->mv->view_mask : 0u;
++   if (view_mask > 1u) {
++      input_read = KK_INPUT_READ_ARRAY;
++   } else if (!view_mask) {
++      /* The last pre-rasterization stage picks the layer */
++      for (uint32_t i = shader_count; i-- > 0u;) {
++         if (infos[i].stage == MESA_SHADER_FRAGMENT)
++            continue;
++         if (infos[i].nir->info.outputs_written & VARYING_BIT_LAYER)
++            input_read = KK_INPUT_READ_ARRAY;
++         break;
++      }
++   }
++
+    /* Lower shaders, notably lowering IO. This is a prerequisite for intershader
+     * optimization. */
+    const struct vk_pipeline_robustness_state *vertex_robustness = &rs_none;
+@@ -1733,7 +1753,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+ 
+       msl_preprocess_nir_workarounds(nir, pdev->settings.disabled_workarounds);
+       kk_lower_nir(dev, nir, emulated_stage, info->robustness,
+-                   info->set_layout_count, info->set_layouts, state, features);
++                   info->set_layout_count, info->set_layouts, state, features,
++                   input_read);
+ 
+       if (nir->info.stage == MESA_SHADER_VERTEX)
+          vertex_robustness = info->robustness;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index b6039438e5c..37c89c1ea92 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -167,11 +167,22 @@ kk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
+    }
+ }
+ 
++/* How input attachments read as textures are read. They're 2D arrays, and
++ * every single-sample one also has a 2D view of its first layer.
++ */
++enum kk_input_read {
++   /* The pipeline only renders layer 0 */
++   KK_INPUT_READ_2D,
++   /* The pipeline can render other layers */
++   KK_INPUT_READ_ARRAY,
++};
++
+ bool
+ kk_nir_lower_descriptors(nir_shader *nir,
+                          const struct vk_pipeline_robustness_state *rs,
+                          uint32_t set_layout_count,
+-                         struct vk_descriptor_set_layout *const *set_layouts);
++                         struct vk_descriptor_set_layout *const *set_layouts,
++                         enum kk_input_read input_read);
+ 
+ /* KK_WORKAROUND_18 */
+ bool kk_nir_add_device_barrier_workaround(nir_shader *nir);
+@@ -186,6 +197,8 @@ bool kk_nir_lower_fs_multiview(nir_shader *nir, uint32_t view_mask);
+ 
+ /* Indicates that the sampler should be overridden to clamp to 0 instead of 1 */
+ #define KK_TEXTURE_FLAG_CLAMP_TO_0 (1 << 0)
++/* Input attachment read already turned into its 2D read */
++#define KK_TEXTURE_FLAG_INPUT_SELECTED (1 << 1)
+ 
+ bool kk_nir_lower_custom_border(nir_shader *nir);
+ bool kk_nir_lower_image_view_min_lod(nir_shader *nir);

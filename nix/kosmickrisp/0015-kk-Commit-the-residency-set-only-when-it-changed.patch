@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Something in Reality <dylanphillips0000@gmail.com>
+Date: Wed, 2 Dec 2026 17:08:09 +1100
+Subject: [PATCH] kk: Commit the residency set only when it changed
+
+Every queue submission committed the device's residency set and requested
+its residency, a cost of tens of microseconds per vkQueueSubmit even when
+no allocation was added or removed since the previous one. The queues
+hold the set, so committed allocations stay resident: commit only after
+an allocation was added or removed.
+---
+ src/kosmickrisp/vulkan/kk_device.c | 13 +++++++++++--
+ src/kosmickrisp/vulkan/kk_device.h |  2 ++
+ 2 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 356c748711c..c374c9c0bd1 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -429,6 +429,7 @@ kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_add_allocation(dev->residency_set.handle, heap);
++   dev->residency_set.dirty = true;
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+@@ -437,6 +438,7 @@ kk_device_remove_heap_from_residency_set(struct kk_device *dev, mtl_heap *heap)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_remove_allocation(dev->residency_set.handle, heap);
++   dev->residency_set.dirty = true;
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+@@ -445,6 +447,7 @@ kk_device_add_buffer_to_residency_set(struct kk_device *dev, mtl_buffer *buffer)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_add_allocation(dev->residency_set.handle, buffer);
++   dev->residency_set.dirty = true;
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+@@ -454,15 +457,21 @@ kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_remove_allocation(dev->residency_set.handle, buffer);
++   dev->residency_set.dirty = true;
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
++/* The queues hold the residency set, so its committed allocations stay
++ * resident: only additions and removals need a commit. */
+ void
+ kk_device_make_resources_resident(struct kk_device *dev)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_commit(dev->residency_set.handle);
+-   mtl_residency_set_request_residency(dev->residency_set.handle);
++   if (dev->residency_set.dirty) {
++      mtl_residency_set_commit(dev->residency_set.handle);
++      mtl_residency_set_request_residency(dev->residency_set.handle);
++      dev->residency_set.dirty = false;
++   }
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 926e6903a1f..18d2ffbc427 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -31,6 +31,8 @@ struct vk_pipeline_cache;
+ struct kk_residency_set {
+    simple_mtx_t mutex;
+    mtl_residency_set *handle;
++   /* Allocations were added or removed since the last commit */
++   bool dirty;
+ };
+ 
+ struct mtl_sampler_packed {

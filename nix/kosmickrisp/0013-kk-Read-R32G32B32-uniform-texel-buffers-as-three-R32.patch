@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Something in Reality <dylanphillips0000@gmail.com>
+Date: Wed, 2 Dec 2026 16:05:46 +1100
+Subject: [PATCH] kk: Read R32G32B32 uniform texel buffers as three R32 texels
+
+GPUs before Apple family 11 have no 96-bit texel buffer formats, so
+R32G32B32 had no UNIFORM_TEXEL_BUFFER feature there, and Zink exposes no
+ARB_texture_buffer_object_rgb32, which OpenGL 4.0 requires.
+
+On those GPUs an R32G32B32 uniform texel buffer view is an R32 texture
+buffer three times as long. Texel buffer descriptors grow to 16 bytes to
+say so, and a fetch reads three texels from it, alpha 1; a size query
+divides by three. Other texel buffers read their one texel as before.
+---
+ src/kosmickrisp/vulkan/kk_buffer_view.c       | 34 ++++++++++-
+ src/kosmickrisp/vulkan/kk_buffer_view.h       |  2 +
+ src/kosmickrisp/vulkan/kk_descriptor_set.c    |  3 +-
+ .../vulkan/kk_descriptor_set_layout.c         |  3 +
+ src/kosmickrisp/vulkan/kk_descriptor_types.h  | 13 +++++
+ .../vulkan/kk_nir_lower_descriptors.c         | 58 +++++++++++++++++++
+ 6 files changed, 111 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.c b/src/kosmickrisp/vulkan/kk_buffer_view.c
+index a25e703f2c2..dd7d470462f 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer_view.c
++++ b/src/kosmickrisp/vulkan/kk_buffer_view.c
+@@ -20,6 +20,29 @@
+ 
+ #include "vk_format.h"
+ 
++/* The R32 format an R32G32B32 uniform texel buffer is read through where the
++ * GPU has no 96-bit texel buffers, or PIPE_FORMAT_NONE.
++ */
++static enum pipe_format
++kk_rgb32_texel_buffer_format(struct kk_physical_device *pdev,
++                             enum pipe_format format)
++{
++   const struct kk_va_format *va_format = kk_get_va_format(format);
++   if (va_format && pdev->info.gpu_apple_family >= va_format->gpu_family)
++      return PIPE_FORMAT_NONE;
++
++   switch (format) {
++   case PIPE_FORMAT_R32G32B32_FLOAT:
++      return PIPE_FORMAT_R32_FLOAT;
++   case PIPE_FORMAT_R32G32B32_UINT:
++      return PIPE_FORMAT_R32_UINT;
++   case PIPE_FORMAT_R32G32B32_SINT:
++      return PIPE_FORMAT_R32_SINT;
++   default:
++      return PIPE_FORMAT_NONE;
++   }
++}
++
+ VkFormatFeatureFlags2
+ kk_get_buffer_format_features(struct kk_physical_device *pdev,
+                               VkFormat vk_format)
+@@ -44,6 +67,9 @@ kk_get_buffer_format_features(struct kk_physical_device *pdev,
+       /* Only these formats allow atomics for texel buffers */
+       if (vk_format == VK_FORMAT_R32_UINT || vk_format == VK_FORMAT_R32_SINT)
+          features |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
++   } else if (kk_rgb32_texel_buffer_format(pdev, p_format) !=
++              PIPE_FORMAT_NONE) {
++      features |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
+    }
+ 
+    if (kk_vbo_supports_format(p_format))
+@@ -58,12 +84,18 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
+                     VkBufferView *pBufferView)
+ {
+    VK_FROM_HANDLE(kk_device, dev, _device);
++   struct kk_physical_device *pdev = kk_device_physical(dev);
+    struct kk_buffer_view *view =
+       vk_buffer_view_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*view));
+    if (!view)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    enum pipe_format p_format = vk_format_to_pipe_format(view->vk.format);
++   enum pipe_format rgb32_format =
++      kk_rgb32_texel_buffer_format(pdev, p_format);
++   view->rgb32 = rgb32_format != PIPE_FORMAT_NONE;
++   if (view->rgb32)
++      p_format = rgb32_format;
+    const struct kk_va_format *supported_format = kk_get_va_format(p_format);
+ 
+    /* If we reached here, we support reading at least */
+@@ -77,7 +109,7 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
+       usage |= MTL_TEXTURE_USAGE_SHADER_ATOMIC;
+ 
+    struct kk_image_layout layout = {
+-      .width_px = view->vk.elements,
++      .width_px = view->vk.elements * (view->rgb32 ? 3u : 1u),
+       .height_px = 1u,
+       .depth_px = 1u,
+       .layers = 1u,
+diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.h b/src/kosmickrisp/vulkan/kk_buffer_view.h
+index 8a995ea5f86..877c3e6a1fd 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer_view.h
++++ b/src/kosmickrisp/vulkan/kk_buffer_view.h
+@@ -23,6 +23,8 @@ struct kk_buffer_view {
+    struct vk_buffer_view vk;
+    mtl_texture *mtl_texel_buffer_handle;
+    uint64_t texel_buffer_gpu_id;
++   /* An R32G32B32 view as an R32 one, see kk_texel_buffer_descriptor */
++   bool rgb32;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_buffer_view, vk.base, VkBufferView,
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+index 731ae81f78a..8cbf37d6768 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -232,7 +232,7 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
+                        const VkBufferView bufferView, uint32_t binding,
+                        uint32_t elem)
+ {
+-   struct kk_storage_image_descriptor desc = {};
++   struct kk_texel_buffer_descriptor desc = {};
+    if (bufferView != VK_NULL_HANDLE) {
+       VK_FROM_HANDLE(kk_buffer_view, view, bufferView);
+ 
+@@ -240,6 +240,7 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
+       assert(view->texel_buffer_gpu_id);
+ 
+       desc.image_gpu_resource_id = view->texel_buffer_gpu_id;
++      desc.rgb32 = view->rgb32;
+    }
+    write_desc(set, binding, elem, &desc, sizeof(desc));
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
+index 74f9d5edfa4..552b2d2314b 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
+@@ -44,6 +44,9 @@ kk_descriptor_stride_align_for_type(
+ 
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
++      *stride = *alignment = sizeof(struct kk_texel_buffer_descriptor);
++      break;
++
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+       *stride = *alignment = sizeof(struct kk_storage_image_descriptor);
+       break;
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_types.h b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+index f4ac79c2f43..7422a3eebbf 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_types.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+@@ -48,6 +48,19 @@ struct kk_storage_image_descriptor {
+ static_assert(sizeof(struct kk_storage_image_descriptor) == 8,
+               "kk_storage_image_descriptor has no holes");
+ 
++/* Uniform and storage texel buffers. GPUs before Apple family 11 have no
++ * 96-bit texel buffer formats: there an R32G32B32 uniform texel buffer is an
++ * R32 view three times as long, and rgb32 is nonzero.
++ */
++struct kk_texel_buffer_descriptor {
++   uint64_t image_gpu_resource_id;
++   uint32_t rgb32;
++   uint32_t pad;
++};
++
++static_assert(sizeof(struct kk_texel_buffer_descriptor) == 16,
++              "kk_texel_buffer_descriptor has no holes");
++
+ /* This has to match nir_address_format_64bit_bounded_global */
+ struct kk_buffer_address {
+    uint64_t base_addr;
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+index 6a916d591e3..0448407353a 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -469,6 +469,60 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
+    }
+ }
+ 
++/* Reads an R32G32B32 uniform texel buffer that is an R32 view (see
++ * kk_texel_buffer_descriptor): a fetch reads three texels, a size query
++ * divides by three. Other texel buffers read the one texel three times.
++ */
++static void
++lower_rgb32_texel_buffer(nir_builder *b, nir_tex_instr *tex,
++                         nir_deref_instr *texture,
++                         const struct lower_descriptors_ctx *ctx)
++{
++   if (tex->op != nir_texop_txf && tex->op != nir_texop_txs)
++      return;
++
++   b->cursor = nir_before_instr(&tex->instr);
++   nir_def *rgb32 = nir_ine_imm(
++      b,
++      load_resource_deref_desc(
++         b, 1, 32, texture,
++         offsetof(struct kk_texel_buffer_descriptor, rgb32), ctx),
++      0);
++
++   b->cursor = nir_after_instr(&tex->instr);
++   nir_def *texel = &tex->def;
++   if (tex->op == nir_texop_txs) {
++      nir_def *size = nir_bcsel(b, rgb32, nir_udiv_imm(b, texel, 3), texel);
++      nir_def_rewrite_uses_after(texel, size);
++      return;
++   }
++
++   assert(texel->num_components == 4);
++   int coord_index = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++   nir_def *coord = tex->src[coord_index].src.ssa;
++   b->cursor = nir_before_instr(&tex->instr);
++   nir_def *first = nir_bcsel(b, rgb32, nir_imul_imm(b, coord, 3), coord);
++   nir_src_rewrite(&tex->src[coord_index].src, first);
++
++   b->cursor = nir_after_instr(&tex->instr);
++   nir_def *rgb[3] = {nir_channel(b, texel, 0)};
++   for (unsigned i = 1; i < 3; i++) {
++      nir_tex_instr *next =
++         nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
++      nir_builder_instr_insert(b, &next->instr);
++      nir_src_rewrite(&next->src[coord_index].src,
++                      nir_bcsel(b, rgb32, nir_iadd_imm(b, first, i), first));
++      rgb[i] = nir_channel(b, &next->def, 0);
++   }
++   nir_def *one =
++      nir_alu_type_get_base_type(tex->dest_type) == nir_type_float
++         ? nir_imm_floatN_t(b, 1.0, texel->bit_size)
++         : nir_imm_intN_t(b, 1, texel->bit_size);
++   nir_def *result =
++      nir_bcsel(b, rgb32, nir_vec4(b, rgb[0], rgb[1], rgb[2], one), texel);
++   nir_def_rewrite_uses_after(texel, result);
++}
++
+ static bool
+ lower_tex(nir_builder *b, nir_tex_instr *tex,
+           const struct lower_descriptors_ctx *ctx)
+@@ -608,6 +662,10 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
+       nir_tex_instr_add_src(tex, nir_tex_src_max_lod_kk, lod_max);
+    }
+ 
++   if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
++      lower_rgb32_texel_buffer(b, tex,
++                               nir_src_as_deref(nir_src_for_ssa(texture)), ctx);
++
+    return true;
+ }
+ 
