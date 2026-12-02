@@ -29,7 +29,8 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSEvent,
     NSEventModifierFlags, NSEventType, NSMainMenuWindowLevel, NSNormalWindowLevel, NSResponder,
-    NSScreen, NSTouchPhase, NSTouchTypeMask, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSScreen, NSTouchPhase, NSTouchTypeMask, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_core_foundation::{
     CFData, CFMachPort, CFRetained, CFRunLoop, CGPoint, CGRect, CGSize, kCFRunLoopCommonModes,
@@ -829,6 +830,13 @@ fn cover(window: &NSWindow) {
     };
     window.setStyleMask(NSWindowStyleMask::Borderless);
     window.setLevel(NSMainMenuWindowLevel + 1);
+    // On the Space the screen shows, a full-screen app's included; on another the window is never
+    // composited and no frame reaches the screen.
+    window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Stationary,
+    );
     window.setFrame_display(screen.frame(), true);
 }
 
@@ -846,6 +854,7 @@ fn uncover(window: &NSWindow) {
         visible.origin.x + (visible.size.width - size.width) / 2.0,
         visible.origin.y + (visible.size.height - size.height) / 2.0,
     );
+    window.setCollectionBehavior(NSWindowCollectionBehavior::Default);
     window.setStyleMask(
         NSWindowStyleMask::Titled
             | NSWindowStyleMask::Miniaturizable
