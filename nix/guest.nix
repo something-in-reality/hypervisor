@@ -279,10 +279,13 @@ in
         };
       };
 
-      # smbd listens on loopback alone, so it starts without waiting for the network.
+      # smbd listens on loopback alone, so it starts without waiting for the network. A switch
+      # reloads it (smb.conf read again, connections kept) instead of restarting it, which would end
+      # the Mac's mount; a new smbd binary runs from the next boot.
       systemd.services.samba-smbd = {
         after = lib.mkForce [ "network.target" ];
         wants = lib.mkForce [ ];
+        reloadIfChanged = true;
       };
 
       # vsock port 445 proxied to smbd on 127.0.0.1:445.
@@ -291,8 +294,10 @@ in
         wantedBy = [ "sockets.target" ];
         listenStreams = [ "vsock::445" ];
       };
+      # A switch leaves the running proxy, and with it the Mac's connection, alone.
       systemd.services.hypervisor-home = {
         description = "SMB home export on vsock";
+        restartIfChanged = false;
         requires = [ "samba-smbd.service" ];
         after = [ "samba-smbd.service" ];
         serviceConfig.ExecStart = "${config.systemd.package}/lib/systemd/systemd-socket-proxyd 127.0.0.1:445";
