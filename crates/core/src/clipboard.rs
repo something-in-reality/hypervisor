@@ -25,6 +25,9 @@ pub const PNG: &str = "image/png";
 /// Files, as `file://` URIs, one per line.
 pub const URI_LIST: &str = "text/uri-list";
 
+/// The directory below the user's home where a side copies the other side's files it cannot see.
+pub const COPIES: &str = "Downloads/clipboard";
+
 /// The MIME types a Wayland client may offer text under, in order of preference.
 const TEXT_TYPES: [&str; 4] = [TEXT, "text/plain", "UTF8_STRING", "STRING"];
 
@@ -301,9 +304,30 @@ pub fn uri_list(paths: &[PathBuf]) -> Vec<u8> {
         .into_bytes()
 }
 
+/// The files a side's clipboard last named to the other side in a `text/uri-list`: the only files
+/// the other side may ask for.
+#[derive(Debug, Default)]
+pub struct Served(Mutex<Vec<PathBuf>>);
+
+impl Served {
+    /// Replaces the files named.
+    pub fn name(&self, paths: Vec<PathBuf>) {
+        *self.0.lock().unwrap() = paths;
+    }
+
+    /// Opens `path` for reading; `None` for a file that was not named or cannot be opened.
+    pub fn open(&self, path: &Path) -> Option<File> {
+        let named = self.0.lock().unwrap();
+        named
+            .iter()
+            .any(|named| named == path)
+            .then(|| File::open(path).ok())?
+    }
+}
+
 /// Where the files the other side's clipboard names are found here: each at the same path when a
-/// file is there, else copied by `peer` into `copies` (`~/Downloads/clipboard`) under its name.
-/// Files neither found nor copied are left out.
+/// file is there, else copied by `peer` into the directory `copies` under its name. Files neither
+/// found nor copied are left out.
 pub fn localize(peer: &Peer, paths: &[PathBuf], copies: &Path) -> Vec<PathBuf> {
     paths
         .iter()
@@ -418,6 +442,30 @@ mod tests {
         assert_eq!(found, [shared, copies.join("only here.bin")]);
         assert_eq!(std::fs::read(copies.join("only here.bin")).unwrap(), data);
         assert!(!copies.join("gone").exists());
+    }
+
+    #[test]
+    fn only_named_files_are_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let (named, other) = (dir.path().join("named"), dir.path().join("other"));
+        std::fs::write(&named, "named").unwrap();
+        std::fs::write(&other, "other").unwrap();
+        let served = Served::default();
+        assert!(served.open(&named).is_none());
+        served.name(vec![named.clone(), dir.path().join("missing")]);
+        let mut text = String::new();
+        served
+            .open(&named)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "named");
+        assert!(served.open(&other).is_none());
+        assert!(served.open(&dir.path().join("missing")).is_none());
+        assert!(served.open(&dir.path().join("sub/../named")).is_none());
+        served.name(vec![other.clone()]);
+        assert!(served.open(&named).is_none());
+        assert!(served.open(&other).is_some());
     }
 
     #[test]

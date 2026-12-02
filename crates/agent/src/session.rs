@@ -9,11 +9,11 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
-use hypervisor_core::clipboard::{self, Clipboard, Peer, URI_LIST};
+use hypervisor_core::clipboard::{self, COPIES, Clipboard, Peer, Served, URI_LIST};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_registry::WlRegistry, wl_seat::WlSeat};
 use wayland_client::{
@@ -41,7 +41,7 @@ pub fn run() -> io::Result<()> {
         connection: connection.clone(),
         handle,
         selection: Mutex::new(Selection::None),
-        served: Mutex::new(Vec::new()),
+        served: Served::default(),
         peer: OnceLock::new(),
     });
     let peer = clipboard::connect(io::stdin(), io::stdout(), session.clone());
@@ -77,8 +77,8 @@ struct Session {
     manager: ExtDataControlManagerV1,
     device: ExtDataControlDeviceV1,
     selection: Mutex<Selection>,
-    /// The files the last `text/uri-list` given to the Mac named: the files it may ask for.
-    served: Mutex<Vec<PathBuf>>,
+    /// The files the last `text/uri-list` given to the Mac named.
+    served: Served,
     peer: OnceLock<Arc<Peer>>,
 }
 
@@ -88,13 +88,11 @@ impl Session {
     }
 
     /// Writes the Mac's clipboard in `mime` to `to`. Files a `text/uri-list` names that the guest
-    /// does not have at the same path are copied into `~/Downloads/clipboard` first.
+    /// does not have at the same path are copied into `~/<COPIES>` first.
     fn paste(&self, mime: &str, to: OwnedFd) -> io::Result<()> {
         let data = self.peer().want(mime)?;
         let data = if mime == URI_LIST {
-            let copies = std::env::home_dir()
-                .unwrap_or_default()
-                .join("Downloads/clipboard");
+            let copies = std::env::home_dir().unwrap_or_default().join(COPIES);
             clipboard::uri_list(&clipboard::localize(
                 self.peer(),
                 &clipboard::paths(&data),
@@ -137,17 +135,13 @@ impl Clipboard for Session {
         let mut data = Vec::new();
         reader.read_to_end(&mut data).ok()?;
         if mime == URI_LIST {
-            *self.served.lock().unwrap() = clipboard::paths(&data);
+            self.served.name(clipboard::paths(&data));
         }
         Some(data)
     }
 
     fn file(&self, path: &Path) -> Option<File> {
-        let served = self.served.lock().unwrap();
-        served
-            .iter()
-            .any(|served| served == path)
-            .then(|| File::open(path).ok())?
+        self.served.open(path)
     }
 }
 

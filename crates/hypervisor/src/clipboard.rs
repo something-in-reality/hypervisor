@@ -9,7 +9,7 @@ use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use hypervisor_core::clipboard::{self, PNG, Peer, TEXT, URI_LIST};
+use hypervisor_core::clipboard::{self, COPIES, PNG, Peer, Served, TEXT, URI_LIST};
 use vz::Machine;
 use vz::pasteboard::{Contents, Kind, Pasteboard};
 
@@ -25,9 +25,9 @@ struct Mac {
     this: Weak<Mac>,
     pasteboard: Pasteboard,
     peer: Mutex<Option<Arc<Peer>>>,
-    /// The files the last `text/uri-list` given to the guest named: the files it may ask for.
-    served: Mutex<Vec<PathBuf>>,
-    /// `~/Downloads/clipboard`, where the guest's files the Mac cannot see are copied.
+    /// The files the last `text/uri-list` given to the guest named.
+    served: Served,
+    /// `~/<COPIES>`, where the guest's files the Mac cannot see are copied.
     copies: PathBuf,
     /// Held while a guest selection is copied to the pasteboard, so copies land in order.
     copying: Mutex<()>,
@@ -59,8 +59,8 @@ impl Clipboard {
             this: this.clone(),
             pasteboard,
             peer: Mutex::new(None),
-            served: Mutex::new(Vec::new()),
-            copies: home.join("Downloads/clipboard"),
+            served: Served::default(),
+            copies: home.join(COPIES),
             copying: Mutex::new(()),
         });
         let _ = owner.set(Arc::downgrade(&mac));
@@ -156,7 +156,7 @@ impl clipboard::Clipboard for Mac {
             URI_LIST => {
                 let files = self.pasteboard.read(Kind::Files).files;
                 let list = clipboard::uri_list(&files);
-                *self.served.lock().unwrap() = files;
+                self.served.name(files);
                 Some(list)
             }
             PNG => self.pasteboard.read(Kind::Png).png,
@@ -170,10 +170,6 @@ impl clipboard::Clipboard for Mac {
     }
 
     fn file(&self, path: &Path) -> Option<File> {
-        let served = self.served.lock().unwrap();
-        served
-            .iter()
-            .any(|served| served == path)
-            .then(|| File::open(path).ok())?
+        self.served.open(path)
     }
 }
