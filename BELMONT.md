@@ -161,7 +161,8 @@ The binary every command below names is
    export on vsock 445, as the share named for `networking.hostName`, which must equal `name`.
    The sshd is the unit `hypervisor-ssh@` behind `hypervisor-ssh.socket` (`Accept=yes`, the
    connection on standard input); overriding its `ExecStart` with another `sshd -i` is a supported
-   use, and the module can take the command as an option instead if that reads better: ask.
+   use, and the module can take the command as an option instead if that reads better: ask. A
+   switch that changes the unit leaves running sessions alone (`restartIfChanged = false`).
 4. **ssh on the Mac**, in place of the relay:
 
    ```
@@ -174,7 +175,9 @@ The binary every command below names is
    `connect <file> [port]` joins its standard streams to that vsock port in the guest (default
    22) and fails with one line on standard error when the guest does not run or does not answer.
    `ServerAliveInterval` ends a session to a guest that panicked or was reset; a vsock connection
-   to it does not close by itself.
+   to it does not close by itself. The hypervisor's log has one line per ended connection:
+   `a connection to port 22 ended after <s> s: ssh closed it | the guest closed it |
+   \`hypervisor connect\` ended without closing it`.
 5. **Optional**: `hypervisor plan <candidate file>` prints one line per changed property,
    `<property> <old> -> <new> live|at restart|reduced: …|refused: …` (nothing when nothing changes;
    `<name> starts` when the guest does not run) and exits 1 when something is refused. Any

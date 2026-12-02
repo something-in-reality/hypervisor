@@ -345,11 +345,25 @@ fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
                 }
                 Request::Console => console.attach(stream),
                 Request::Connect { port } => {
-                    // The connection lasts until the client closes the control stream.
+                    // The connection lasts until the client closes the control stream; the
+                    // client's first line names the side that ended first, and no line means
+                    // the client process ended on its own.
                     if let Ok(connection) = machine.connect(port)
                         && control::send_descriptor(&stream, connection.as_fd()).is_ok()
                     {
-                        let _ = std::io::copy(&mut stream, &mut std::io::sink());
+                        let opened = Instant::now();
+                        let mut reader = BufReader::new(&stream);
+                        let mut ended = String::new();
+                        let _ = reader.read_line(&mut ended);
+                        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+                        eprintln!(
+                            "a connection to port {port} ended after {:.1} s: {}",
+                            opened.elapsed().as_secs_f64(),
+                            match ended.trim_end() {
+                                "" => "`hypervisor connect` ended without closing it",
+                                side => side,
+                            }
+                        );
                     }
                 }
             },
