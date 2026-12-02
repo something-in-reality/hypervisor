@@ -1,22 +1,24 @@
-From 44db9e9c9bed9df5fc8a8fc7e0052c30a77efc12 Mon Sep 17 00:00:00 2001
+From 1510ccef9c213d6abb1f4df32c7cb2279d9393e3 Mon Sep 17 00:00:00 2001
 From: Something in Reality <dylanphillips0000@gmail.com>
 Date: Wed, 2 Dec 2026 17:29:10 +1100
 Subject: [PATCH] Run the threads guests wait on at user-interactive QoS on
  macOS
 
 A guest's fence or ring wait crosses several host threads: the Venus ring
-and queue sync threads and the render worker's dispatch and fence threads,
-then the proxy's fence thread. On macOS each inherits its process's QoS
-class, and a render server spawned from a background process runs with
-timer coalescing that stretches every short sleep and wake-up on that
-path. Mark these threads user-interactive.
+and queue sync threads, vrend's fence sync thread, and the render
+worker's dispatch and fence threads, then the proxy's fence thread. On
+macOS each inherits its process's QoS class, and a render server spawned
+from a background process runs with timer coalescing that stretches
+every short sleep and wake-up on that path. Mark these threads
+user-interactive.
 ---
- server/render_context.c   |  2 ++
- src/proxy/proxy_context.c |  2 ++
- src/venus/vkr_queue.c     |  1 +
- src/venus/vkr_ring.c      |  1 +
- src/virgl_util.h          | 19 +++++++++++++++++++
- 5 files changed, 25 insertions(+)
+ server/render_context.c    |  2 ++
+ src/proxy/proxy_context.c  |  2 ++
+ src/venus/vkr_queue.c      |  1 +
+ src/venus/vkr_ring.c       |  1 +
+ src/virgl_util.h           | 19 +++++++++++++++++++
+ src/vrend/vrend_renderer.c |  1 +
+ 6 files changed, 26 insertions(+)
 
 diff --git a/server/render_context.c b/server/render_context.c
 index 91f187c2..84d37b15 100644
@@ -105,3 +107,18 @@ index 3c502f8e..c1e2efa2 100644
  static inline bool has_bit(uint32_t mask, uint32_t bit)
  {
      return !!(mask & bit);
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 7ea111b6..1f0201b7 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -7508,6 +7508,7 @@ static int thread_sync(UNUSED void *arg)
+    virgl_gl_context gl_context = vrend_state.sync_context;
+ 
+    u_thread_setname("vrend-sync");
++   virgl_thread_set_latency_critical();
+ 
+    mtx_lock(&vrend_state.fence_mutex);
+    vrend_clicbs->make_current_surfaceless(gl_context);
+-- 
+2.56.1
+
