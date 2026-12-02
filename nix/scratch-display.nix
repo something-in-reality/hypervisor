@@ -1,6 +1,30 @@
 # The scratch guest with a desktop: the GPU scratch guest plus niri, started for the user `scratch`
 # at boot, a terminal, glmark2 and Firefox.
-{ lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  # niri's session as niri-session starts it, with the login environment's variables imported by
+  # name: systemd deprecates `import-environment` without names, which niri-session calls. niri
+  # itself gives the user's manager WAYLAND_DISPLAY, NIRI_SOCKET and the desktop's XDG variables.
+  session = pkgs.writeShellApplication {
+    name = "scratch-niri-session";
+    runtimeInputs = [ config.systemd.package ];
+    text = ''
+      systemctl --user reset-failed
+      systemctl --user import-environment \
+        PATH XDG_DATA_DIRS XDG_CONFIG_DIRS XDG_SESSION_ID XDG_SESSION_CLASS XDG_SEAT XDG_VTNR \
+        LANG LOCALE_ARCHIVE NIX_PROFILES TZDIR
+      systemctl --user --wait start niri.service
+      systemctl --user start --job-mode=replace-irreversibly niri-shutdown.target
+      systemctl --user unset-environment \
+        WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP NIRI_SOCKET
+    '';
+  };
+in
 {
   imports = [ ./scratch-gpu.nix ];
 
@@ -22,7 +46,7 @@
   services.greetd = {
     enable = true;
     settings.default_session = {
-      command = "niri-session";
+      command = lib.getExe session;
       user = "scratch";
     };
   };
