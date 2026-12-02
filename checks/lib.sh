@@ -254,3 +254,16 @@ clipboard_ready() {
 milliseconds() {
   perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'
 }
+
+# After a stop and a start: prints `poweroff yes|no fsck clean|<line>`, whether the previous boot's
+# journal ends with the power-off target and what this boot's fsck of the root said.
+shutdown_evidence() {
+  local off fsck
+  off=$(guest "journalctl -b -1 -o cat | tail -n 20 | grep -q 'Reached target System Power Off' && echo yes || echo no")
+  fsck=$(guest "journalctl -b 0 -o cat | grep -E '^root: ' | head -n 1")
+  case $fsck in
+    *': clean, '*) fsck=clean ;;
+    '') fsck=none ;;
+  esac
+  echo "poweroff $off fsck $fsck"
+}
