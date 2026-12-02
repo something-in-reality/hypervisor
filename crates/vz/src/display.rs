@@ -21,9 +21,9 @@ use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use hypervisor_core::input::{self, Mouse, Phase, Touch, Touchpad};
 use hypervisor_core::protocol::InputEvent;
-use hypervisor_devices::gpu::{Display, Frame, Pixels};
+use hypervisor_devices::gpu::{CURSOR, Cursor, Display, Frame, Pixels};
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSEvent,
@@ -31,13 +31,14 @@ use objc2_app_kit::{
     NSScreen, NSTouchPhase, NSTouchTypeMask, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_core_foundation::{
-    CFMachPort, CFRetained, CFRunLoop, CGPoint, CGRect, CGSize, kCFRunLoopCommonModes,
+    CFData, CFMachPort, CFRetained, CFRunLoop, CGPoint, CGRect, CGSize, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
-    CGAssociateMouseAndMouseCursorPosition, CGDisplayCopyAllDisplayModes, CGDisplayMode,
-    CGDisplayScreenSize, CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation,
-    CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
-    CGPreflightPostEventAccess,
+    CGAssociateMouseAndMouseCursorPosition, CGBitmapInfo, CGColorRenderingIntent, CGColorSpace,
+    CGDataProvider, CGDisplayCopyAllDisplayModes, CGDisplayMode, CGDisplayScreenSize, CGEvent,
+    CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation, CGEventTapOptions,
+    CGEventTapPlacement, CGEventTapProxy, CGEventType, CGImage, CGImageAlphaInfo,
+    CGImageByteOrderInfo, CGPreflightPostEventAccess,
 };
 use objc2_foundation::{NSNotification, NSNumber, NSObject, NSObjectProtocol, NSString};
 use objc2_metal::{
@@ -46,7 +47,8 @@ use objc2_metal::{
     MTLResourceOptions, MTLSize, MTLTexture,
 };
 use objc2_quartz_core::{
-    CACurrentMediaTime, CAMetalDrawable, CAMetalLayer, kCAFilterLinear, kCAFilterNearest,
+    CACurrentMediaTime, CALayer, CAMetalDrawable, CAMetalLayer, CATransaction, kCAFilterLinear,
+    kCAFilterNearest,
 };
 
 /// The windows' layers, which the GPU device presents into.
@@ -76,6 +78,8 @@ type Resized = Box<dyn Fn(Display) + Send>;
 
 struct Screen {
     layer: Retained<CAMetalLayer>,
+    /// The guest's pointer, above the frame; changed on the main thread only.
+    cursor: Retained<CALayer>,
     /// The view's size.
     size: Mutex<Display>,
     /// Called with the new size when the view's size in pixels changes.
@@ -228,6 +232,38 @@ struct Presented {
     slowest: f64,
 }
 
+/// A cursor image, which the main thread sets as its layer's contents.
+struct CursorImage(CFRetained<CGImage>);
+
+#[expect(unsafe_code, reason = "a CGImage is immutable and thread-safe")]
+unsafe impl Send for CursorImage {}
+
+/// A `CURSOR`-pixel square image of B8G8R8A8 rows with premultiplied alpha, as DRM's cursor
+/// planes take.
+fn cursor_image(pixels: &[u8]) -> Option<CFRetained<CGImage>> {
+    let side = CURSOR as usize;
+    let data = CFData::from_bytes(pixels);
+    let provider = CGDataProvider::with_cf_data(Some(&data))?;
+    let space = CGColorSpace::new_device_rgb()?;
+    unsafe {
+        CGImage::new(
+            side,
+            side,
+            8,
+            32,
+            side * 4,
+            Some(&space),
+            CGBitmapInfo(
+                CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
+            ),
+            Some(&provider),
+            std::ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    }
+}
+
 /// A frame handed to a display's presenter: a texture, or `height` rows `stride` bytes apart from
 /// `offset` in a buffer; `flushed` is when the guest flushed it, on the media clock.
 struct Staged {
@@ -354,6 +390,55 @@ impl Screens {
         });
         screen.staged.notify_one();
         number
+    }
+
+    /// Shows the guest's pointer: a layer above display `index`'s frame, moved without waiting for
+    /// a frame, as a hardware cursor plane is.
+    pub fn cursor(&self, cursor: Cursor) {
+        let screens = self.clone();
+        let image = match &cursor {
+            Cursor::Image { pixels, .. } => cursor_image(pixels).map(CursorImage),
+            _ => None,
+        };
+        DispatchQueue::main().exec_async(move || screens.move_cursor(&cursor, image));
+    }
+
+    /// Applies `cursor` to its display's cursor layer, on the main thread.
+    fn move_cursor(&self, cursor: &Cursor, image: Option<CursorImage>) {
+        let (Cursor::Image { scanout, x, y, .. } | Cursor::Move { scanout, x, y }) = *cursor else {
+            if let Cursor::Hidden { scanout } = *cursor {
+                self.0.screens[scanout].cursor.setHidden(true);
+            }
+            return;
+        };
+        let screen = &self.0.screens[scanout];
+        let (width, _) = screen.size.lock().unwrap().pixels;
+        // Scanout pixels, from the top left, to the layer's points, from the bottom left; the frame
+        // fills the layer.
+        let bounds = screen.layer.bounds().size;
+        let scale = bounds.width / f64::from(width.max(1));
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        if let Cursor::Image { hot, .. } = cursor {
+            let side = f64::from(CURSOR) * scale;
+            screen
+                .cursor
+                .setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(side, side)));
+            screen.cursor.setAnchorPoint(CGPoint::new(
+                f64::from(hot.0) / f64::from(CURSOR),
+                1.0 - f64::from(hot.1) / f64::from(CURSOR),
+            ));
+            if let Some(CursorImage(image)) = image {
+                let contents: &AnyObject = unsafe { &*CFRetained::as_ptr(&image).as_ptr().cast() };
+                unsafe { screen.cursor.setContents(Some(contents)) };
+            }
+            screen.cursor.setHidden(false);
+        }
+        screen.cursor.setPosition(CGPoint::new(
+            f64::from(x) * scale,
+            bounds.height - f64::from(y) * scale,
+        ));
+        CATransaction::commit();
     }
 
     /// Calls `then` once display `index` has taken frame `number`, or a later one: at once if it
@@ -523,8 +608,13 @@ pub fn run<T: Send + 'static>(
         layer.setFramebufferOnly(false);
         layer.setOpaque(true);
         layer.setContentsScale(window.backingScaleFactor());
+        let cursor = CALayer::new();
+        cursor.setHidden(true);
+        cursor.setMagnificationFilter(unsafe { kCAFilterNearest });
+        layer.addSublayer(&cursor);
         screens.push(Screen {
             layer,
+            cursor,
             size: Mutex::new(size),
             resized: Mutex::new(None),
             mailbox: Mutex::default(),

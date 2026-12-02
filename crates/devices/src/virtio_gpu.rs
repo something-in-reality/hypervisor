@@ -148,6 +148,26 @@ pub struct resource_flush {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
+pub struct cursor_pos {
+    pub scanout_id: u32,
+    pub x: u32,
+    pub y: u32,
+    pub padding: u32,
+}
+
+/// `CMD_UPDATE_CURSOR` and `CMD_MOVE_CURSOR` after the header; a move uses `pos` alone.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
+pub struct update_cursor {
+    pub pos: cursor_pos,
+    pub resource_id: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+    pub padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct transfer_to_host_2d {
     pub r: rect,
     pub offset: u64,

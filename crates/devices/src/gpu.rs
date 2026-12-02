@@ -2,6 +2,7 @@
 //! and 2D resources (the guest's dumb buffers) in host memory for the scanout.
 
 use std::collections::HashMap;
+use std::io::IoSliceMut;
 use std::ops::DerefMut;
 
 use rutabaga_gfx::{
@@ -248,6 +249,27 @@ pub struct Frame<'a, P> {
 /// Shows a flushed frame of a scanout.
 type Present<P> = Box<dyn FnMut(usize, Frame<'_, P>) -> u64>;
 
+/// The cursor's side: 64 by 64 pixels, as virtio-gpu defines it.
+pub const CURSOR: u32 = 64;
+
+/// The guest's pointer on a scanout, from the cursor queue. Positions are the pointer's in the
+/// scanout's pixels; the image's hot spot is at the position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cursor {
+    /// A new image, `CURSOR` pixels square in B8G8R8A8 rows, with its hot spot, at `x`, `y`.
+    Image {
+        scanout: usize,
+        x: u32,
+        y: u32,
+        hot: (u32, u32),
+        pixels: Vec<u8>,
+    },
+    /// No pointer on the scanout.
+    Hidden { scanout: usize },
+    /// The pointer moved to `x`, `y`.
+    Move { scanout: usize, x: u32, y: u32 },
+}
+
 pub struct Gpu<P: Pixels = Vec<u8>> {
     rutabaga: Rutabaga,
     /// The scanouts' sizes.
@@ -259,6 +281,8 @@ pub struct Gpu<P: Pixels = Vec<u8>> {
     scanouts: Vec<Scanout>,
     /// Shows each flushed frame of a scanout.
     present: Present<P>,
+    /// Shows the guest's pointer.
+    cursor: Box<dyn FnMut(Cursor)>,
 }
 
 /// virglrenderer shares its resources' textures natively (`VIRGL_RENDERER_NATIVE_SHARE_TEXTURE`):
@@ -276,6 +300,7 @@ impl<P: Pixels> Gpu<P> {
     pub fn new(
         displays: Vec<Display>,
         present: impl FnMut(usize, Frame<'_, P>) -> u64 + 'static,
+        cursor: impl FnMut(Cursor) + 'static,
         fence: impl Fn(Fence) + Send + Sync + 'static,
     ) -> Result<Gpu<P>, Error> {
         let handler = RutabagaFenceHandler::new(move |f: RutabagaFence| {
@@ -319,6 +344,7 @@ impl<P: Pixels> Gpu<P> {
             blobs: HashMap::new(),
             textures: HashMap::new(),
             present: Box::new(present),
+            cursor: Box::new(cursor),
         })
     }
 
@@ -773,7 +799,29 @@ impl<P: Pixels> Gpu<P> {
                     },
                 })
             }
-            CMD_UPDATE_CURSOR | CMD_MOVE_CURSOR => nodata(),
+            CMD_UPDATE_CURSOR | CMD_MOVE_CURSOR => {
+                let (c, _) = parse::<update_cursor>(body)?;
+                let scanout = c.pos.scanout_id as usize;
+                if scanout >= self.scanouts.len() {
+                    return Err(RESP_ERR_INVALID_SCANOUT_ID);
+                }
+                let (x, y) = (c.pos.x, c.pos.y);
+                let cursor = if hdr.type_ == CMD_MOVE_CURSOR {
+                    Cursor::Move { scanout, x, y }
+                } else if c.resource_id == 0 {
+                    Cursor::Hidden { scanout }
+                } else {
+                    Cursor::Image {
+                        scanout,
+                        x,
+                        y,
+                        hot: (c.hot_x, c.hot_y),
+                        pixels: self.cursor_pixels(c.resource_id)?,
+                    }
+                };
+                (self.cursor)(cursor);
+                nodata()
+            }
             _ => Err(RESP_ERR_UNSPEC),
         }
     }
@@ -791,6 +839,41 @@ impl<P: Pixels> Gpu<P> {
     #[cfg(not(target_os = "macos"))]
     fn map_ptr(&self, _resource_id: u32) -> Result<u64, u32> {
         Err(RESP_ERR_UNSPEC)
+    }
+
+    /// The cursor image in resource `resource_id`: a 2D resource's pixels, or a 3D resource's
+    /// read back from the renderer.
+    fn cursor_pixels(&mut self, resource_id: u32) -> Result<Vec<u8>, u32> {
+        let row = CURSOR as usize * 4;
+        if let Some(image) = self.images.get(&resource_id) {
+            let stride = image.width as usize * 4;
+            return Ok((0..CURSOR as usize)
+                .flat_map(|y| {
+                    let start = (y * stride).min(image.pixels.len());
+                    let end = (start + row.min(stride)).min(image.pixels.len());
+                    let mut line = image.pixels[start..end].to_vec();
+                    line.resize(row, 0);
+                    line
+                })
+                .collect());
+        }
+        let mut pixels = vec![0; row * CURSOR as usize];
+        let transfer = Transfer3D {
+            x: 0,
+            y: 0,
+            z: 0,
+            w: CURSOR,
+            h: CURSOR,
+            d: 1,
+            level: 0,
+            stride: row as u32,
+            layer_stride: 0,
+            offset: 0,
+        };
+        self.rutabaga
+            .transfer_read(0, resource_id, transfer, Some(IoSliceMut::new(&mut pixels)))
+            .map_err(|_| RESP_ERR_INVALID_RESOURCE_ID)?;
+        Ok(pixels)
     }
 
     /// Hands a flush of scanout `index` to the display, and returns the frame's number.

@@ -146,6 +146,10 @@ impl GpuDevice {
             let screens = screens.clone();
             move |index, frame: Frame<'_, FrameBuffer>| screens.present(index, frame)
         };
+        let cursor = {
+            let screens = screens.clone();
+            move |cursor| screens.cursor(cursor)
+        };
         // The renderer's thread makes the device and reports its configuration space.
         let (jobs, received) = mpsc::channel::<OnQueue<Job>>();
         let (made, configured) = mpsc::channel();
@@ -153,7 +157,7 @@ impl GpuDevice {
         thread::Builder::new()
             .name("hypervisor-gpu".into())
             .spawn(move || {
-                let gpu = match Gpu::new(displays, present, on_fence) {
+                let gpu = match Gpu::new(displays, present, cursor, on_fence) {
                     Ok(gpu) => gpu,
                     Err(error) => {
                         let _ = made.send(Err(error.to_string()));
