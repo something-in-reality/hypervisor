@@ -14,6 +14,7 @@ mod console;
 mod control;
 mod forward;
 mod home;
+mod reconcile;
 #[cfg(target_os = "macos")]
 mod run;
 

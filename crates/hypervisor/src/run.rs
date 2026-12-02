@@ -21,6 +21,7 @@ use crate::console::Console;
 use crate::control::{self, Request};
 use crate::forward::{self, Forward, Listen};
 use crate::home::{self, Home};
+use crate::reconcile::reconcile;
 use crate::{Error, file, read};
 
 /// How often the balloon's target is decided and the agent asked; a changed configuration file
@@ -142,42 +143,6 @@ struct Guest {
 
 fn stamp(path: &Path) -> Option<Stamp> {
     fs::metadata(path).ok().map(|metadata| Stamp::of(&metadata))
-}
-
-/// Brings `held` to `wanted`: closes each value no longer wanted and opens each one missing. A
-/// value that failed to open is tried again on the next call, and its error logged when it changes.
-fn reconcile<K: PartialEq + Clone, V>(
-    held: &mut Vec<(K, Result<V, String>)>,
-    wanted: &[K],
-    mut open: impl FnMut(&K) -> Result<V, String>,
-    mut close: impl FnMut(V),
-) {
-    let (kept, gone) = std::mem::take(held)
-        .into_iter()
-        .partition(|(key, _)| wanted.contains(key));
-    *held = kept;
-    gone.into_iter()
-        .filter_map(|(_, value)| value.ok())
-        .for_each(&mut close);
-    for key in wanted {
-        let index = held.iter().position(|(held, _)| held == key);
-        if let Some(index) = index
-            && held[index].1.is_ok()
-        {
-            continue;
-        }
-        let opened = open(key);
-        let logged = index.and_then(|index| held[index].1.as_ref().err());
-        if let Err(message) = &opened
-            && logged != Some(message)
-        {
-            eprintln!("{message}");
-        }
-        match index {
-            Some(index) => held[index].1 = opened,
-            None => held.push((key.clone(), opened)),
-        }
-    }
 }
 
 /// Starts the machine: from the saved state when it matches the hardware and the disk, else by a
