@@ -1,9 +1,9 @@
 //! The guest's home on the Mac: an SMB mount at `~/<name>` through a loopback forward.
 
-use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,8 +11,10 @@ use crate::forward::Forward;
 
 /// How long `mount_smbfs` may take.
 const MOUNT: Duration = Duration::from_secs(10);
-/// How long `mount` and `umount` may take.
+/// How long each other command may take: `mount`, `umount`, `ls`, `mkdir` and `rmdir`.
 const LIST: Duration = Duration::from_secs(5);
+/// How often a running command is asked whether it has ended.
+const POLL: Duration = Duration::from_millis(5);
 
 /// The waits before mounting again after a mount timed out: after the first, then after every
 /// other in a row.
@@ -24,7 +26,11 @@ pub enum Error {
     /// The mount point is a directory with entries, which a mount would hide.
     #[error("`{0}` holds files; the guest's home stays unmounted")]
     Occupied(PathBuf),
-    /// The mount point could not be created, or `mount_smbfs` could not be run.
+    /// The mount point holds a file system that does not answer, as a mount whose server is
+    /// gone does: `ls` was killed at `LIST`.
+    #[error("`{0}` does not answer; the guest's home stays unmounted")]
+    Dead(PathBuf),
+    /// The mount point could not be listed or created, or `mount_smbfs` could not be run.
     #[error("mount of `{point}` failed")]
     Io {
         point: PathBuf,
@@ -43,13 +49,14 @@ pub enum Error {
     TimedOut(PathBuf),
 }
 
-/// How long the next mount waits after a mount ended with `result`: after a timeout, as when
-/// macOS waits for the owner to allow access to network volumes, 60 s, and 5 minutes when the
-/// mount before had `waited` too. `None`, the next mount may start at once.
+/// How long the next mount waits after a mount ended with `result`: after a command was killed
+/// at its limit, as when macOS waits for the owner to allow access to network volumes or the
+/// point does not answer, 60 s, and 5 minutes when the mount before had `waited` too. `None`,
+/// the next mount may start at once.
 fn backoff(result: &Result<(), Error>, waited: bool) -> Option<Duration> {
     match (result, waited) {
-        (Err(Error::TimedOut(_)), false) => Some(BACKOFF[0]),
-        (Err(Error::TimedOut(_)), true) => Some(BACKOFF[1]),
+        (Err(Error::TimedOut(_) | Error::Dead(_)), false) => Some(BACKOFF[0]),
+        (Err(Error::TimedOut(_) | Error::Dead(_)), true) => Some(BACKOFF[1]),
         _ => None,
     }
 }
@@ -151,6 +158,10 @@ impl Mount {
 }
 
 /// The mount of the guest's home at a mount point on the Mac.
+///
+/// Every question about the point and every change to it is a command with a limit (`run`): a
+/// file-system call on a point whose server is gone blocks its thread for as long as the kernel
+/// likes, and a thread cannot be killed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Home {
     /// `~/<name>`
@@ -160,30 +171,41 @@ pub struct Home {
 }
 
 impl Home {
-    /// Whether a file system is mounted at the point, by `/sbin/mount`'s listing.
+    /// Whether a file system is mounted at the point, by `/sbin/mount`'s listing, which is read
+    /// from the kernel's table without asking any file system.
     pub fn mounted(&self) -> bool {
         run(Command::new("/sbin/mount"), LIST)
             .is_ok_and(|output| listed(&String::from_utf8_lossy(&output.stdout), &self.point))
     }
 
     /// Mounts `//guest:@127.0.0.1:<port>/<share>` at the point with `mount_smbfs -N -o
-    /// nobrowse,soft` (never asking for a password), creating the point.
+    /// nobrowse,soft` (never asking for a password), creating the point. A file system already
+    /// mounted there, which an earlier run left, is unmounted first.
     ///
     /// # Errors
     ///
-    /// A point that holds files is left alone: `Error::Occupied`. A mount that takes longer
-    /// than `MOUNT` is killed: `Error::TimedOut`. After every other error the empty point is
-    /// removed.
+    /// A point that holds files is left alone: `Error::Occupied`. A point that cannot be listed
+    /// within `LIST` is unmounted by force and not mounted: `Error::Dead`. A mount that takes
+    /// longer than `MOUNT` is killed: `Error::TimedOut`. After every other error the empty point
+    /// is removed.
     pub fn mount(&self, port: u16) -> Result<(), Error> {
-        if occupied(&self.point) {
-            return Err(Error::Occupied(self.point.clone()));
-        }
         let failed = |source| Error::Io {
             point: self.point.clone(),
             source,
         };
-        fs::create_dir_all(&self.point).map_err(failed)?;
-        let error = match run(mount_smbfs(port, &self.share, &self.point), MOUNT) {
+        self.clear();
+        match run(command("ls", &["-A"], &self.point), LIST) {
+            Ok(entries) if entries.stdout.is_empty() => {}
+            Ok(_) => return Err(Error::Occupied(self.point.clone())),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                let _ = run(umount(&self.point, true), LIST);
+                return Err(Error::Dead(self.point.clone()));
+            }
+            Err(error) => return Err(failed(error)),
+        }
+        let error = match run(command("mkdir", &["-p"], &self.point), LIST)
+            .and_then(|_| run(mount_smbfs(port, &self.share, &self.point), MOUNT))
+        {
             Ok(output) if output.status.success() => return Ok(()),
             Ok(output) => Error::Refused {
                 point: self.point.clone(),
@@ -195,13 +217,13 @@ impl Home {
             }
             Err(error) => failed(error),
         };
-        let _ = fs::remove_dir(&self.point);
+        let _ = run(command("rmdir", &[], &self.point), LIST);
         Err(error)
     }
 
-    /// Unmounts the point, by force when a file is open, and removes the empty mount point. Also
-    /// clears a mount a killed run left. `mount` and each `umount` may take 5 s.
-    pub fn unmount(&self) {
+    /// Unmounts the file system the Mac lists at the point, by force when a file is open or its
+    /// server is gone. The listing and each `umount` may take `LIST`.
+    fn clear(&self) {
         if self.mounted() {
             let unmounted =
                 run(umount(&self.point, false), LIST).is_ok_and(|output| output.status.success());
@@ -209,23 +231,49 @@ impl Home {
                 let _ = run(umount(&self.point, true), LIST);
             }
         }
-        let _ = fs::remove_dir(&self.point);
+    }
+
+    /// Unmounts the point (`clear`) and removes the empty mount point, within four times `LIST`.
+    pub fn unmount(&self) {
+        self.clear();
+        let _ = run(command("rmdir", &[], &self.point), LIST);
     }
 }
 
 /// Runs `command` with its output captured; after `limit` it is killed and the run fails with
-/// `TimedOut`.
+/// `TimedOut`. Neither a killed command that does not die nor a pipe a child of the command
+/// keeps open is waited for.
 fn run(mut command: Command, limit: Duration) -> io::Result<Output> {
+    fn read(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
+        let (sender, bytes) = mpsc::channel();
+        thread::spawn(move || {
+            let mut read = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut read);
+            }
+            let _ = sender.send(read);
+        });
+        bytes
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let (stdout, stderr) = (read(child.stdout.take()), read(child.stderr.take()));
     let deadline = Instant::now() + limit;
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
+    let left = || deadline.saturating_duration_since(Instant::now());
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Output {
+                status,
+                stdout: stdout.recv_timeout(left()).unwrap_or_default(),
+                stderr: stderr.recv_timeout(left()).unwrap_or_default(),
+            });
+        }
+        if left().is_zero() {
             let _ = child.kill();
-            let _ = child.wait();
+            thread::spawn(move || child.wait());
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
@@ -235,9 +283,8 @@ fn run(mut command: Command, limit: Duration) -> io::Result<Output> {
                 ),
             ));
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(POLL.min(left()));
     }
-    child.wait_with_output()
 }
 
 /// Whether `/sbin/mount`'s `listing` has a file system mounted at `point`.
@@ -246,9 +293,11 @@ fn listed(listing: &str, point: &Path) -> bool {
     listing.lines().any(|line| line.contains(&needle))
 }
 
-/// Whether `point` is a directory that holds any entry.
-fn occupied(point: &Path) -> bool {
-    fs::read_dir(point).is_ok_and(|mut entries| entries.next().is_some())
+/// `program`, found on `PATH`, with `arguments` and then `point`.
+fn command(program: &str, arguments: &[&str], point: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.args(arguments).arg("--").arg(point);
+    command
 }
 
 fn mount_smbfs(port: u16, share: &str, point: &Path) -> Command {
@@ -287,6 +336,7 @@ fn said(status: &ExitStatus, stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::fs;
     use std::net::TcpStream;
     use std::os::unix::net::UnixStream;
 
@@ -351,13 +401,40 @@ mod tests {
         assert_eq!(arguments(&umount(point, true)), ["-f", "/Users/dyl/dev"]);
     }
 
+    /// `mount_smbfs` is not on this machine, so a mount that gets as far as running it fails
+    /// with `Io`, having made the point and removed it again.
     #[test]
-    fn occupied_points() {
+    fn mount_makes_a_missing_or_empty_point_and_removes_it_when_the_mount_fails() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!occupied(&dir.path().join("missing")));
-        assert!(!occupied(dir.path()));
-        fs::write(dir.path().join("file"), "").unwrap();
-        assert!(occupied(dir.path()));
+        for point in [dir.path().join("missing"), dir.path().join("my dev")] {
+            let home = Home {
+                point,
+                share: "dev".into(),
+            };
+            assert!(matches!(home.mount(40445), Err(Error::Io { .. })));
+            assert!(!home.point.exists());
+            fs::create_dir(&home.point).unwrap();
+            assert!(matches!(home.mount(40445), Err(Error::Io { .. })));
+            assert!(!home.point.exists());
+        }
+    }
+
+    #[test]
+    fn unmount_removes_only_an_empty_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home {
+            point: dir.path().join("-dev"),
+            share: "dev".into(),
+        };
+        home.unmount();
+        fs::create_dir(&home.point).unwrap();
+        home.unmount();
+        assert!(!home.point.exists());
+        fs::create_dir(&home.point).unwrap();
+        fs::write(home.point.join(".hidden"), "kept").unwrap();
+        home.unmount();
+        assert!(home.point.join(".hidden").exists());
+        assert!(matches!(home.mount(40445), Err(Error::Occupied(_))));
     }
 
     #[test]
@@ -466,6 +543,33 @@ mod tests {
         assert_eq!(output.stdout, b"listed\n");
     }
 
+    /// Output larger than a pipe holds is read while the command runs.
+    #[test]
+    fn run_reads_more_than_a_pipe_holds() {
+        let mut yes = Command::new("sh");
+        yes.args([
+            "-c",
+            "head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2",
+        ]);
+        let output = run(yes, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            (output.stdout.len(), output.stderr.len()),
+            (300_000, 300_000)
+        );
+    }
+
+    /// A child of the command that outlives it and keeps its pipes open does not hold the run
+    /// past the limit.
+    #[test]
+    fn run_does_not_wait_for_a_pipe_left_open() {
+        let mut shell = Command::new("sh");
+        shell.args(["-c", "sleep 10 & echo started"]);
+        let started = Instant::now();
+        let output = run(shell, Duration::from_millis(300)).unwrap();
+        assert!(output.status.success());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
     #[test]
     fn a_refused_mount_says_what_mount_smbfs_said_or_its_status() {
         use std::os::unix::process::ExitStatusExt;
@@ -486,10 +590,12 @@ mod tests {
 
     #[test]
     fn only_a_timeout_backs_off_and_longer_the_second_time() {
-        let timed_out = || Err(Error::TimedOut("/Users/dyl/dev".into()));
         let occupied = || Err(Error::Occupied("/Users/dyl/dev".into()));
-        assert_eq!(backoff(&timed_out(), false), Some(BACKOFF[0]));
-        assert_eq!(backoff(&timed_out(), true), Some(BACKOFF[1]));
+        for timed_out in [Error::TimedOut, Error::Dead] {
+            let timed_out = || Err(timed_out("/Users/dyl/dev".into()));
+            assert_eq!(backoff(&timed_out(), false), Some(BACKOFF[0]));
+            assert_eq!(backoff(&timed_out(), true), Some(BACKOFF[1]));
+        }
         assert!(BACKOFF[0] < BACKOFF[1]);
         for waited in [false, true] {
             assert_eq!(backoff(&Ok(()), waited), None);

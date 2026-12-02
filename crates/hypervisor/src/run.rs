@@ -222,15 +222,6 @@ fn guest(
 
     prepare(&config)?;
 
-    // A mount the last run left.
-    if config.home {
-        Home {
-            point: config.home_mount(&home),
-            share: config.name.clone(),
-        }
-        .unmount();
-    }
-
     let (console, reads, writes) =
         Console::open(&config.console_log()).map_err(file(&config.console_log()))?;
     let (sender, events) = mpsc::channel();

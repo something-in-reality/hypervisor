@@ -56,7 +56,14 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
   (SIGHUP, connections kept; a new binary runs from the next boot).
 - The home's mount is held to be there while the SMB forward carries a connection, which is the
   mount's own. Once it carries none the Mac's listing is asked each tick (`/sbin/mount`): a mount
-  it no longer lists is unmounted and mounted again (`home::Mount`).
+  it no longer lists is unmounted and mounted again (`home::Mount`). Nothing in the process makes a
+  file-system call on the mount point: a point whose server is gone (a mount a killed run left)
+  blocks `open` for minutes. The point is listed, created, mounted, unmounted and removed by
+  commands that are killed at a limit (`ls`, `mkdir`, `mount_smbfs`, `umount`, `rmdir`; 10 s for
+  the mount, 5 s each other), and whether it is mounted is read from `/sbin/mount`, which asks
+  the kernel's table and no file system. Before a mount, a file system the Mac lists at the point
+  is unmounted, by force if it must be; a point that cannot be listed is unmounted by force and
+  tried again after 60 s, then every 5 minutes.
 - Memory: the balloon target is the limit; nothing returns a guest's touched memory to the Mac on
   macOS 27.
 
