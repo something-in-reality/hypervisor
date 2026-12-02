@@ -384,26 +384,19 @@ Each ends with the harness output of its checks.
 
 ### Deferred, with the reason
 
-- **GPU composition and GL (R4.3 at the panel's rate, R4.4's hardware WebRender)**: zink on
-  Venus runs on KosmicKrisp, but KosmicKrisp renders into no linear image and a dma-buf is
-  linear, so niri cannot composite on the GPU (E§P).
-- **Live shares (R8.3's share, R10)**: C1 keeps belmont's one device per share so `dev` boots
-  unchanged; C8 replaces them with one device and makes shares live.
-- **Returning memory to the Mac (R3.2, R3.4, E-mem)**: not possible on macOS 27 (see "Memory").
-- **Raising `memory` live**: no hot-add, and a balloon held under a higher ceiling is not a limit
-  (see "Memory"); it applies at restart, which saved state makes cheap for everything but the size.
-- **`hypervisor.log`**: standard error is the log; launchd names the file.
-- **Clipboard without a graphical session**: data-control needs a Wayland compositor in the
-  guest. In a terminal the clipboard is the terminal's (OSC 52), which needs nothing from the
-  hypervisor. The scratch guest runs a headless sway session for the C7 checks.
-- **R1.9 under launchd, R1.6 at login**: the harness adds no launchd job on the owner's Mac; it
-  restarts the process itself. The launchd agent is belmont's (BELMONT.md).
+- **GPU composition and GL (R4.3 at the panel's rate, R4.4)**: KosmicKrisp renders into no
+  linear image, so niri cannot composite on the GPU (E§P).
+- **Live shares (R8.3's share, R10)**: one virtiofs device per share until C8.
+- **Returning memory to the Mac (R3.2, R3.4) and raising `memory` live**: see "Memory".
+- **Clipboard without a graphical session**: the terminal's OSC 52 needs nothing from the
+  hypervisor.
 
 ## Steering
 
 **Rules for an implementing agent.**
-1. **Done is the output of `hypervisor-test run <checks>` on the Mac, pasted unedited.** O checks are
-   listed as waiting.
+1. **Done is the output of `hypervisor-test run <checks>` on the Mac, pasted unedited**, for the
+   checks that cover what the change touches. The full gate runs once per release, when the owner
+   asks. O checks are listed as waiting.
 2. **Only scratch guests**, under `/tmp/hypervisor-test/<run>/` (short: a Unix socket's path is at
    most 104 bytes). Never start, stop or read a guest
    the owner uses, and never touch `/var/lib/belmont`.
@@ -416,8 +409,8 @@ Each ends with the harness output of its checks.
 6. **The SDK is ground truth.** Use an API only after reading it in the 27.0 SDK headers. Settle any
    doubt with a probe, and keep the probe in the harness as a check.
 7. **Builds.** Linux crates are built and tested on a Linux guest. The Mac binary is built only with
-   Nix on the Mac (`belmont exec laptop -- …`).
-8. **Commits.** Conventional commits, no attribution trailers, one checkpoint per branch.
+   Nix on the Mac (`belmont ssh laptop -- …`), one build or scratch run at a time.
+8. **Commits.** Conventional commits on `main`, no attribution trailers.
 
 **Harness (built in C1).**
 - `hypervisor-test run [CHECK…]`:
@@ -427,7 +420,7 @@ Each ends with the harness output of its checks.
      of the run, so a scratch guest registers and mounts its home there, never beside the owner's
      guests;
   4. waits for ssh over vsock;
-  5. runs `checks/<ID>.sh` for each named check, or for every check up to the current checkpoint.
+  5. runs `checks/<ID>.sh` for each named check, or every A check.
 - Each script has a header (`requirement`, `needs: A|O`, `threshold`). It gets `$GUEST` (an ssh
   command), `$HV` and `$CFG`, prints `measured: <value>`, and exits 0 on a pass.
 - Output: a table of check, result, measured value, threshold and log, plus `results.json`.
