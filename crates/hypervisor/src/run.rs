@@ -30,9 +30,14 @@ const TICK: Duration = Duration::from_secs(2);
 const WATCH: Duration = Duration::from_millis(250);
 /// The waits before mounting the home again after a mount timed out: the first, then every other.
 const BACKOFF: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(300)];
-/// How long a guest has to power off when asked.
-const STOP: Duration = Duration::from_secs(90);
-/// How long the agent has to write the guest's dirty data before its machine state is saved.
+/// How long a stop may take from SIGTERM: launchd sends SIGKILL 60 s after SIGTERM whatever the
+/// job's `ExitTimeOut` (it lowers larger values to 60), and a SIGKILL cuts the guest's power.
+const STOP: Duration = Duration::from_secs(50);
+/// Of `STOP`, what a save is given after the sync.
+const SAVE: Duration = Duration::from_secs(15);
+/// Of `STOP`, what is kept after a guest that did not power off, for its sync and the forced stop.
+const FORCE: Duration = Duration::from_secs(5);
+/// How long the agent has to write the guest's dirty data.
 const SYNC: Duration = Duration::from_secs(30);
 
 /// The Mac's limits; `HYPERVISOR_TEST_HOST_MEMORY` replaces its memory, for the harness.
@@ -116,12 +121,12 @@ impl Agent {
         Ok(serde_json::from_str(&line)?)
     }
 
-    /// Asks the guest to write its dirty data to its disks, waiting up to `SYNC`.
-    fn sync(&mut self) -> std::io::Result<ToHost> {
+    /// Asks the guest to write its dirty data to its disks, waiting up to `wait`.
+    fn sync(&mut self, wait: Duration) -> std::io::Result<ToHost> {
         rustix::net::sockopt::set_socket_timeout(
             &self.writer,
             rustix::net::sockopt::Timeout::Recv,
-            Some(SYNC),
+            Some(wait.max(Duration::from_millis(100))),
         )?;
         self.ask(&ToGuest::Sync)
     }
@@ -671,15 +676,15 @@ impl Guest {
         }
     }
 
-    /// Writes the guest's dirty data to its disk through the agent, so a save that is never
-    /// restored loses nothing the guest wrote before the stop.
-    fn sync(&mut self) {
+    /// Writes the guest's dirty data to its disk through the agent, waiting up to `wait`, so a
+    /// save that is never restored, or a forced stop, loses nothing the guest wrote before.
+    fn sync(&mut self, wait: Duration) {
         let asked = Instant::now();
         let agent = self
             .agent
             .take()
             .or_else(|| Agent::connect(&self.machine).ok());
-        match agent.map(|mut agent| agent.sync()) {
+        match agent.map(|mut agent| agent.sync(wait)) {
             Some(Ok(ToHost::Done)) => {
                 eprintln!("synced the guest in {:.1} s", asked.elapsed().as_secs_f64());
             }
@@ -689,11 +694,15 @@ impl Guest {
         }
     }
 
-    /// Stops the guest: its home is unmounted, then its machine state is saved when the file
-    /// still asks for the hardware it runs on and that hardware can be restored, and otherwise
-    /// the guest is asked to power off.
+    /// Stops the guest within `STOP`: its home is unmounted, then its machine state is saved when
+    /// the file still asks for the hardware it runs on and that hardware can be restored, and
+    /// otherwise the guest is asked to power off. Only a guest that has not powered off near the
+    /// end of `STOP`, or that cannot be asked, is stopped by force, and that is logged with why.
     fn stop(mut self, events: &Receiver<Event>) -> ExitCode {
         let began = Instant::now();
+        let deadline = began + STOP;
+        let left = |reserve: Duration| deadline.saturating_duration_since(Instant::now() + reserve);
+        let answering = self.agent.is_some();
         self.unmount();
         eprintln!(
             "stopping: home unmounted after {:.1} s",
@@ -704,8 +713,15 @@ impl Guest {
             hardware(&candidate, &self.host)
         });
         let (state, record) = (running.config.saved_state(), running.config.saved_record());
-        if hardware == running.hardware && !hardware.nested_virtualization {
-            self.sync();
+        let why = if hardware != running.hardware {
+            Some("its hardware changes at restart")
+        } else if hardware.nested_virtualization {
+            Some("a machine with nested virtualization cannot be restored")
+        } else {
+            None
+        };
+        if why.is_none() {
+            self.sync(left(SAVE).min(SYNC));
             match self.machine.save(&state) {
                 Ok(()) => {
                     if let Err(error) = self.machine.stop() {
@@ -728,25 +744,45 @@ impl Guest {
                 }
             }
         }
-        let asked = Instant::now();
-        match self.machine.request_stop() {
+        eprintln!(
+            "stopping: asking the guest to power off ({})",
+            why.unwrap_or("its state was not saved")
+        );
+        let reason = match self.machine.request_stop() {
             Ok(()) => {
-                while let Some(left) = STOP.checked_sub(asked.elapsed()) {
+                while !left(FORCE).is_zero() {
                     if let Ok(Event::Stopped(_)) | Err(RecvTimeoutError::Disconnected) =
-                        events.recv_timeout(left)
+                        events.recv_timeout(left(FORCE))
                     {
-                        eprintln!("the guest powered off");
+                        eprintln!(
+                            "the guest powered off {:.1} s after the stop began",
+                            began.elapsed().as_secs_f32()
+                        );
                         return ExitCode::SUCCESS;
                     }
                 }
-                eprintln!("the guest did not power off in {} s", STOP.as_secs());
+                format!(
+                    "the guest did not power off within {:.0} s of the request{}",
+                    began.elapsed().as_secs_f32(),
+                    if answering {
+                        ""
+                    } else {
+                        "; its agent was not answering, so it was booting, in its initrd or \
+                         hung, where nothing handles the power button"
+                    }
+                )
             }
-            Err(error) => eprintln!("{error}"),
-        }
+            Err(error) => format!("the guest could not be asked to power off: {error}"),
+        };
+        self.sync(left(Duration::from_secs(1)));
+        eprintln!(
+            "FORCED STOP of guest `{}`: {reason}. Its power is cut: what it had not written is lost",
+            running.config.name
+        );
         if let Err(error) = self.machine.stop() {
             eprintln!("{error}");
         }
-        ExitCode::SUCCESS
+        ExitCode::FAILURE
     }
 }
 
