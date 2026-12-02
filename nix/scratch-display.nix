@@ -14,13 +14,16 @@ let
     name = "scratch-niri-session";
     runtimeInputs = [ config.systemd.package ];
     text = ''
-      # The login environment, as a login shell has it.
-      # shellcheck disable=SC1091
-      . /etc/profile
+      # Every exported variable but the shell's own.
+      names=()
+      for name in $(compgen -e); do
+        case $name in
+          PWD | OLDPWD | SHLVL | _) ;;
+          *) names+=("$name") ;;
+        esac
+      done
       systemctl --user reset-failed
-      systemctl --user import-environment \
-        PATH XDG_DATA_DIRS XDG_CONFIG_DIRS XDG_SESSION_ID XDG_SESSION_CLASS XDG_SEAT XDG_VTNR \
-        LANG LOCALE_ARCHIVE NIX_PROFILES TZDIR
+      systemctl --user import-environment "''${names[@]}"
       systemctl --user --wait start niri.service
       systemctl --user start --job-mode=replace-irreversibly niri-shutdown.target
       systemctl --user unset-environment \
@@ -49,7 +52,8 @@ in
   services.greetd = {
     enable = true;
     settings.default_session = {
-      command = lib.getExe session;
+      # A login shell, which reads the profile for the environment the session imports.
+      command = "${lib.getExe pkgs.bash} -l ${lib.getExe session}";
       user = "scratch";
     };
   };
