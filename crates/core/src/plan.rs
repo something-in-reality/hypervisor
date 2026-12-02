@@ -36,6 +36,9 @@ pub enum Effect {
     /// No guest runs: the configuration starts one.
     Starts,
     Live,
+    /// Memory lowered below the machine's size: live, and other hardware than the machine's
+    /// from then on, so the next stop powers the guest off instead of saving it.
+    Lowered,
     AtRestart,
     /// Applied live below what was asked, with the reason: `<peer> holds 12GiB`.
     Reduced(String),
@@ -99,12 +102,16 @@ impl fmt::Display for Effect {
         match self {
             Effect::Starts => write!(f, "starts"),
             Effect::Live => write!(f, "live"),
+            Effect::Lowered => write!(f, "live: {UNSAVED}"),
             Effect::AtRestart => write!(f, "at restart"),
             Effect::Reduced(reason) => write!(f, "reduced: {reason}"),
             Effect::Refused(reason) => write!(f, "refused: {reason}"),
         }
     }
 }
+
+/// What memory lowered below the machine's size costs (`unsaved`).
+const UNSAVED: &str = "the next stop powers off instead of saving";
 
 /// A value as the configuration writes it; `none` when absent.
 fn optional(value: Option<impl fmt::Display>) -> String {
@@ -180,15 +187,17 @@ const MEMORY: usize = 3;
 
 /// Plans `candidate` against the running guest, or against none.
 ///
-/// With no guest running the plan is the start, refused when the peers leave the guest less than
-/// `memory::MINIMUM`. Against a running guest each property that differs is one change: what the
+/// A configuration that asks for less memory than `memory::MINIMUM` is refused. With no guest
+/// running the plan is the start, refused too when the peers leave the guest less than that. Against a running guest each property that differs is one change: what the
 /// machine is built from (`Hardware`, the directory, the disk's size) takes effect at restart,
 /// what the hypervisor holds beside the machine (the home's mount, forwards, USB disks) live, and
 /// the name, which identifies the guest, never.
 ///
-/// Memory is live up to the running machine's size and at restart above it. A limit the peers
-/// leave less than is `Reduced` to what they leave, and never below `memory::MINIMUM`, which is
-/// what the hypervisor's tick applies (`memory::running`).
+/// Memory is live up to the running machine's size and at restart above it. Below the machine's
+/// size it is `Lowered`, shown against the machine's size for as long as the file asks for less:
+/// the file then asks for other hardware, which a stop does not save (`unsaved`). A limit the
+/// peers leave less than is `Reduced` to what they leave, and never below `memory::MINIMUM`,
+/// which is what the hypervisor's tick applies (`memory::running`).
 ///
 /// Changes are ordered refused, then live, then at restart, each in configuration order.
 pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &[Peer]) -> Plan {
@@ -211,12 +220,17 @@ pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &
         new,
         effect,
     };
+    let minimum = format!("below the minimum {}", Bytes(memory::MINIMUM));
+    // The file itself asks for less than a guest runs with.
+    let below = limit.is_some_and(|limit| limit < memory::MINIMUM);
     let Some(running) = running else {
         let asked = optional(candidate.memory);
         let new = Bytes(memory).to_string();
         let changes = if memory < memory::MINIMUM {
-            let minimum = format!("below the minimum {}", Bytes(memory::MINIMUM));
-            let reason = holder.map_or(minimum.clone(), |holder| format!("{minimum}, {holder}"));
+            let reason = match holder {
+                Some(holder) if !below => format!("{minimum}, {holder}"),
+                _ => minimum,
+            };
             vec![change("memory", asked, new, Effect::Refused(reason))]
         } else {
             let starts = change(
@@ -241,8 +255,14 @@ pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &
     // A guest the peers reduce shows what it asks for against what it gets, for as long as it
     // is reduced.
     let (old, new, effect) = match reduced {
+        _ if below => (running.memory, ceiling, Effect::Refused(minimum)),
         _ if ceiling > machine => (running.memory, ceiling, Effect::AtRestart),
+        Some(reason) if ceiling < machine => {
+            let reason = format!("{reason}; {UNSAVED}");
+            (ceiling, memory, Effect::Reduced(reason))
+        }
         Some(reason) => (ceiling, memory, Effect::Reduced(reason)),
+        None if ceiling < machine => (machine, memory, Effect::Lowered),
         None => (running.memory, memory, Effect::Live),
     };
     let (old, new) = (Bytes(old).to_string(), Bytes(new).to_string());
@@ -255,7 +275,7 @@ pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &
     changes.retain(|change| change.old != change.new);
     changes.sort_by_key(|change| match change.effect {
         Effect::Refused(_) | Effect::Starts => 0,
-        Effect::Live | Effect::Reduced(_) => 1,
+        Effect::Live | Effect::Lowered | Effect::Reduced(_) => 1,
         Effect::AtRestart => 2,
     });
     Plan {
@@ -461,12 +481,68 @@ mod tests {
 
     #[test]
     fn memory_is_live() {
-        let plan = change("memory = \"16GiB\"", 16, "memory = \"14GiB\"");
-        assert_eq!(plan.to_string(), "memory 16GiB -> 14GiB live\n");
-        assert_eq!(plan.memory, 14 * GIB);
+        // A guest the peers reduced is given more, up to what it asks for.
+        let plan = change("memory = \"16GiB\"", 12, "memory = \"16GiB\"");
+        assert_eq!(plan.to_string(), "memory 12GiB -> 16GiB live\n");
+        assert_eq!(plan.memory, 16 * GIB);
         // A guest running reduced grows back once its peer stops.
         let plan = change("memory = \"8GiB\"", 4, "memory = \"8GiB\"");
         assert_eq!(plan.to_string(), "memory 4GiB -> 8GiB live\n");
+    }
+
+    #[test]
+    fn memory_below_the_machine_is_live_and_costs_the_save() {
+        let plan = change("memory = \"16GiB\"", 16, "memory = \"14GiB\"");
+        assert_eq!(
+            plan.to_string(),
+            "memory 16GiB -> 14GiB live: the next stop powers off instead of saving\n"
+        );
+        assert_eq!(plan.memory, 14 * GIB);
+        assert!(!plan.refused());
+        // Applied, and for as long as the file asks for less than the machine has.
+        let mut running = running("memory = \"16GiB\"", 16);
+        let lower = config("memory = \"14GiB\"");
+        running.apply(&lower);
+        running.memory = 14 * GIB;
+        let later = super::plan(Some(&running), &lower, &HOST, &[]);
+        assert_eq!(later.to_string(), plan.to_string());
+        assert_eq!(
+            unsaved(&running.hardware, &lower.hardware(&HOST)),
+            Some(Unsaved::HardwareChanges)
+        );
+        // Back at the machine's size nothing is left of it.
+        let plan = super::plan(Some(&running), &config("memory = \"16GiB\""), &HOST, &[]);
+        assert_eq!(plan.to_string(), "memory 14GiB -> 16GiB live\n");
+        // Lowered and reduced by a peer below that: both are said.
+        let plan = super::plan(Some(&running), &lower, &HOST, &[peer("first", 12)]);
+        assert_eq!(
+            plan.to_string(),
+            "memory 14GiB -> 4GiB reduced: first holds 12GiB; \
+             the next stop powers off instead of saving\n"
+        );
+    }
+
+    #[test]
+    fn memory_below_the_minimum_is_refused() {
+        // A running guest keeps what it has: a refused file is not applied.
+        let plan = change("memory = \"8GiB\"", 8, "memory = \"1GiB\"\nhome = true");
+        assert_eq!(
+            plan.to_string(),
+            "memory 8GiB -> 1GiB refused: below the minimum 2GiB\nhome false -> true live\n"
+        );
+        assert!(plan.refused());
+        // The minimum itself is asked for freely.
+        let plan = change("memory = \"8GiB\"", 8, "memory = \"2GiB\"");
+        assert!(!plan.refused());
+        assert_eq!(plan.memory, 2 * GIB);
+        // A start says the same, and does not name a peer for what the file asks.
+        let low = config("memory = \"1GiB\"");
+        let plan = super::plan(None, &low, &HOST, &[peer("first", 12)]);
+        assert_eq!(
+            plan.to_string(),
+            "memory 1GiB -> 1GiB refused: below the minimum 2GiB\n"
+        );
+        assert!(plan.refused());
     }
 
     #[test]
@@ -631,14 +707,15 @@ mod tests {
         );
         assert_eq!(
             plan.to_string(),
-            "memory 16GiB -> 14GiB live\nhome false -> true live\nsound off -> output at restart\n"
+            "memory 16GiB -> 14GiB live: the next stop powers off instead of saving\n\
+             home false -> true live\nsound off -> output at restart\n"
         );
         let effects: Vec<_> = plan
             .changes
             .iter()
             .map(|change| change.effect.to_string())
             .collect();
-        assert_eq!(effects, ["live", "live", "at restart"]);
+        assert_eq!(effects[1..], ["live", "at restart"]);
         assert!(!plan.refused());
     }
 
@@ -720,7 +797,7 @@ mod tests {
     fn rank(effect: &Effect) -> u8 {
         match effect {
             Effect::Refused(_) | Effect::Starts => 0,
-            Effect::Live | Effect::Reduced(_) => 1,
+            Effect::Live | Effect::Lowered | Effect::Reduced(_) => 1,
             Effect::AtRestart => 2,
         }
     }
@@ -753,7 +830,9 @@ mod tests {
             let mut properties: Vec<_> = plan.changes.iter().map(|c| &c.property).collect();
             properties.sort();
             prop_assert!(properties.windows(2).all(|pair| pair[0] != pair[1]));
-            prop_assert!(!plan.refused());
+            // One guest's files differ in nothing that is refused but memory below the minimum.
+            let below = is.memory.is_some_and(|Bytes(asked)| asked < memory::MINIMUM);
+            prop_assert_eq!(plan.refused(), below);
             prop_assert!(plan.memory >= memory::MINIMUM);
         }
 
@@ -781,8 +860,8 @@ mod tests {
             prop_assert_eq!(running.hardware, hardware);
         }
 
-        /// A stop that does not save for changed hardware was planned: a line at restart, or
-        /// memory lowered live below the machine's size.
+        /// A stop that does not save for changed hardware was planned: a line at restart, a
+        /// line that says what memory below the machine's size costs, or a refusal.
         #[test]
         fn hardware_a_stop_would_not_save_shows_in_the_plan(
             (was, is) in two(),
@@ -793,10 +872,16 @@ mod tests {
             };
             let asked = is.hardware(&host);
             let plan = plan(Some(&running), &is, &host, &[]);
-            let at_restart = plan.changes.iter().any(|c| c.effect == Effect::AtRestart);
+            let said = plan.changes.iter().any(|change| match &change.effect {
+                Effect::AtRestart | Effect::Lowered | Effect::Refused(_) => true,
+                Effect::Reduced(reason) => reason.ends_with(UNSAVED),
+                Effect::Live | Effect::Starts => false,
+            });
             if unsaved(&running.hardware, &asked) == Some(Unsaved::HardwareChanges) {
-                prop_assert!(at_restart || asked.memory < running.hardware.memory);
+                prop_assert!(said, "{plan}");
             }
+            let lowered = asked.memory < running.hardware.memory && !plan.refused();
+            prop_assert_eq!(plan.to_string().contains(UNSAVED), lowered, "{}", plan);
             if plan.changes.is_empty() {
                 prop_assert_eq!(&asked, &running.hardware);
             }

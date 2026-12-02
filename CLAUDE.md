@@ -42,7 +42,7 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
   button is pressed. A guest that has not powered off by 45 s, or whose save has not finished by
   49 s, is stopped by force, logged `FORCED STOP` with why (`stop::stop`). Memory lowered in the
   file is live and is also other hardware: that guest is powered off at its stop and boots with
-  the smaller machine.
+  the smaller machine, and its plan says so (`Effect::Lowered`).
 - Replacing the app (copy to `.new`, `rm -rf`, rename) and renaming in a new file never stop a
   running guest; hardware changes apply at the next start, live properties within 2 s.
 - Disk: virtio-blk, caching `cached`, synchronization `full` (a guest flush is an `F_FULLFSYNC`).
@@ -139,8 +139,14 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   `` `hypervisor connect` ended without closing it``.
 - **`hypervisor plan <file>`** prints a line per changed property, `<property> <old> -> <new>`
   then `live`, `at restart`, `reduced: <why>` or `refused: <why>`; nothing when nothing
-  changes; `<name> starts` when the guest does not run. It exits 1 when a line is refused. A
-  line `at restart` is a change that needs the guest restarted.
+  changes; `<name> starts` when the guest does not run. It exits 1 when a line is refused, and
+  a running hypervisor applies nothing of a refused file. A line `at restart` is a change that
+  needs the guest restarted. Two lines about memory:
+  - `memory 16GiB -> 14GiB live: the next stop powers off instead of saving`, for as long as
+    the file asks for less than the machine was started with (after `reduced: <why>` the same
+    words follow a `;`);
+  - `memory 8GiB -> 1GiB refused: below the minimum 2GiB`, for a file that asks for less than
+    a guest runs with: a running guest keeps the memory it has, and none starts.
 - **Permissions**, each asked once per signing identity, by the owner's click: files on a
   network volume at the first mount of a home (until then the mount is cut off after 10 s,
   logged once, and tried again after 60 s and then every 5 minutes), the microphone at the
