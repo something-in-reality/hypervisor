@@ -22,6 +22,7 @@ mod reconcile;
 mod run;
 mod saved;
 mod stop;
+mod ticker;
 
 #[derive(Parser)]
 #[command(version, about)]

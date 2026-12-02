@@ -10,7 +10,7 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
 |---|---|---|
 | `core` | Configuration (`Config`, `Hardware`, the derivations), `plan` (live / at restart / refused, and whether a stop saves and a start restores), `memory` (the limit among peers), the agent `protocol`, `clipboard`'s connection, `input` mapping, `display` (the guest's mode on a screen, the frame mailbox, frame figures) | Linux and Mac |
 | `vz` | Everything that touches macOS: `Machine` over objc2-virtualization, the pasteboard, IOKit power, notifications, display windows and the custom GPU device (feature `gpu`) | Mac |
-| `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick; also `plan`), `console`, `connect`; `stop` (a stop's sequence within 50 s), `saved` (the saved state and its record), `agent` (the tick's exchange with the guest), `control` (the socket), `home` (the mount), `forward`, `reconcile`, `clipboard` | Mac (its modules but `run` and `clipboard` test on Linux) |
+| `hypervisor` | The binary: `run` (one wait for a signal or the machine's stop, beside a 2 s tick on its own thread; also `plan`), `console`, `connect`; `stop` (a stop's sequence within 50 s), `saved` (the saved state and its record), `agent` (the tick's exchange with the guest), `ticker` (the tick's thread), `control` (the socket), `home` (the mount), `forward`, `reconcile`, `clipboard` | Mac (its modules but `run` and `clipboard` test on Linux) |
 | `agent` | The guest side: sync, clock, battery, notifications, uinput devices, the session clipboard | Linux |
 | `devices` | The virtio-gpu device's state machine over a `gpu::Renderer`, tested with a recording one; `gpu::Venus` (feature `gpu`) is rutabaga and virglrenderer | Linux and Mac; `Venus` links on the Mac |
 
@@ -35,7 +35,12 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
 - Host↔guest is virtio-vsock only, dialled by the hypervisor: 22 sshd, 1024 agent, 1025 input,
   1026 session clipboard, 445 the home over SMB; `[[forward]]` reaches any other port.
 - Stop (SIGTERM) ends within 50 s, because launchd caps `ExitTimeOut` at 60 s (the agent sets 60;
-  without the key launchd allows 5 s) and then sends SIGKILL. The home is unmounted. If the file's
+  without the key launchd allows 5 s) and then sends SIGKILL. The thread that waits for SIGTERM
+  and for the machine's stop does nothing else: the ticks, which ask the guest, the other guests
+  and macOS and may be kept waiting by any of them, run on a thread of their own (`Ticker`). A
+  stop ends them, waiting 2 s for a tick that is running, and goes on without one that has not
+  returned (with a new connection to the agent). `Running` is locked only for a decision, never
+  across a request, a command or a file. The home is unmounted, within 20 s. If the file's
   hardware matches the running machine and there is no nested virtualization (`plan::unsaved`),
   the guest is synced and its state saved; the state is restored once, only if the hardware
   record and the disk's inode, size and mtime match (`Saved::restores`). Otherwise the power

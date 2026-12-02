@@ -13,6 +13,8 @@ use crate::forward::Forward;
 const MOUNT: Duration = Duration::from_secs(10);
 /// How long each other command may take: `mount`, `umount`, `ls`, `mkdir` and `rmdir`.
 const LIST: Duration = Duration::from_secs(5);
+/// How long `Home::unmount` may take.
+pub const UNMOUNT: Duration = Duration::from_secs(4 * LIST.as_secs());
 /// How often a running command is asked whether it has ended.
 const POLL: Duration = Duration::from_millis(5);
 
@@ -150,7 +152,7 @@ impl Mount {
     }
 
     /// Unmounts the mount this run made.
-    pub fn unmount(&mut self) {
+    fn unmount(&mut self) {
         if let Some(home) = self.held.take() {
             home.unmount();
         }
@@ -233,7 +235,7 @@ impl Home {
         }
     }
 
-    /// Unmounts the point (`clear`) and removes the empty mount point, within four times `LIST`.
+    /// Unmounts the point (`clear`) and removes the empty mount point, within `UNMOUNT`.
     pub fn unmount(&self) {
         self.clear();
         let _ = run(command("rmdir", &[], &self.point), LIST);
