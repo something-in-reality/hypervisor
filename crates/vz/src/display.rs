@@ -534,8 +534,9 @@ impl Screens {
         }
     }
 
-    /// Display `index`'s presenter: takes each newest frame, answers what waited for it, and
-    /// copies it into the layer's next drawable, which waits for the display to free one.
+    /// Display `index`'s presenter: waits for a staged frame, then for the layer's next drawable,
+    /// and copies into it the newest frame staged by then, so a frame never ages while the
+    /// display or the GPU holds the drawables.
     fn presenter(&self, index: usize) {
         let screen = &self.0.screens[index];
         interactive();
@@ -546,7 +547,7 @@ impl Screens {
         let (mut since, mut taken, mut undrawn, mut staged_since) = (Instant::now(), 0, 0, 0);
         loop {
             let mut mailbox = screen.mailbox.lock().unwrap();
-            let staged = loop {
+            let (width, height) = loop {
                 if since.elapsed() >= Duration::from_secs(5) {
                     eprintln!(
                         "display {index}: {} frames staged, {taken} taken, {undrawn} without a drawable in 5 s",
@@ -554,8 +555,8 @@ impl Screens {
                     );
                     (since, taken, undrawn, staged_since) = (Instant::now(), 0, 0, mailbox.staged);
                 }
-                match mailbox.frame.take() {
-                    Some(staged) => break staged,
+                match &mailbox.frame {
+                    Some(staged) => break (staged.width, staged.height),
                     None => {
                         mailbox = screen
                             .staged
@@ -569,23 +570,21 @@ impl Screens {
             if std::mem::take(&mut first) {
                 let bounds = screen.layer.bounds().size;
                 eprintln!(
-                    "display {index}: first frame {}x{} into a layer of {}x{} points",
-                    staged.width, staged.height, bounds.width, bounds.height
+                    "display {index}: first frame {width}x{height} into a layer of {}x{} points",
+                    bounds.width, bounds.height
                 );
             }
-            taken += 1;
-            let number = staged.number;
             // The layer's drawable size and filter follow the frame: a frame the window shows at
             // a whole multiple of its pixels keeps them sharp. They change in a transaction of
             // their own, as this thread has no run loop to commit an implicit one.
             let backing = screen.layer.bounds().size.width * screen.layer.contentsScale();
-            let whole = backing % staged.width as f64 == 0.0;
-            if layout != Some((staged.width, staged.height, whole)) {
-                layout = Some((staged.width, staged.height, whole));
+            let whole = backing % width as f64 == 0.0;
+            if layout != Some((width, height, whole)) {
+                layout = Some((width, height, whole));
                 CATransaction::begin();
                 screen.layer.setDrawableSize(CGSize {
-                    width: staged.width as f64,
-                    height: staged.height as f64,
+                    width: width as f64,
+                    height: height as f64,
                 });
                 screen.layer.setMagnificationFilter(if whole {
                     unsafe { kCAFilterNearest }
@@ -595,7 +594,21 @@ impl Screens {
                 CATransaction::commit();
                 CATransaction::flush();
             }
-            if !self.show(index, staged) {
+            // Waits while the display and the GPU hold every drawable, a second at most.
+            let drawable = screen.layer.nextDrawable();
+            // The newest frame; one of another size waits for a drawable of its own.
+            let staged = screen
+                .mailbox
+                .lock()
+                .unwrap()
+                .frame
+                .take_if(|staged| (staged.width, staged.height) == (width, height));
+            let Some(staged) = staged else {
+                continue;
+            };
+            taken += 1;
+            let number = staged.number;
+            if !drawable.is_some_and(|drawable| self.show(index, staged, &drawable)) {
                 undrawn += 1;
                 self.copied(index, number);
             }
@@ -603,10 +616,14 @@ impl Screens {
     }
 
     /// Copies the frame (a texture, or at `offset` in a buffer with rows `stride` bytes apart)
-    /// into display `index`'s next drawable and presents it; whether a drawable took it. Once the
-    /// GPU has copied it, what waits for the frame runs, so the guest reuses no buffer the copy
-    /// still reads.
-    fn show(&self, index: usize, staged: Staged) -> bool {
+    /// into `drawable` and presents it; whether the copy was committed. Once the GPU has copied
+    /// it, what waits for the frame runs, so the guest reuses no buffer the copy still reads.
+    fn show(
+        &self,
+        index: usize,
+        staged: Staged,
+        drawable: &ProtocolObject<dyn CAMetalDrawable>,
+    ) -> bool {
         let Staged {
             number,
             buffer,
@@ -617,8 +634,7 @@ impl Screens {
             flushed,
         } = staged;
         let screen = &self.0.screens[index];
-        let commands = self.0.queue.commandBuffer();
-        let (Some(drawable), Some(commands)) = (screen.layer.nextDrawable(), commands) else {
+        let Some(commands) = self.0.queue.commandBuffer() else {
             return false;
         };
         let Some(blit) = commands.blitCommandEncoder() else {
@@ -664,7 +680,7 @@ impl Screens {
             let time = unsafe { drawable.as_ref() }.presentedTime();
             presented.lock().unwrap().record(index, flushed, time);
         });
-        let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
+        let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(drawable);
         unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&shown)) };
         let screens = self.clone();
         let copied = RcBlock::new(

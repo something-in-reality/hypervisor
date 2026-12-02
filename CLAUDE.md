@@ -46,8 +46,19 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
 
 - One borderless window per guest display covers a Mac screen. The GPU device (`devices::gpu`
   over rutabaga and virglrenderer) runs on one renderer thread; a presenter thread per display
-  copies the newest flushed frame (the renderer's Metal texture, or a blob's host memory) into a
-  `CAMetalLayer` drawable, and a flush is answered once the GPU has copied its frame.
+  waits for a flushed frame, then for the `CAMetalLayer`'s next drawable, copies the newest frame
+  staged by then (the renderer's Metal texture, or a blob's host memory) into it and presents it
+  at once; a flush is answered once the GPU has copied its frame.
+- Presenting on arrival into a drawable is measured (2026-12-02, built-in panel, 3600x2338,
+  full-screen terminal scrolling, Mac load 3 to 5): a frame is on the screen 9.5 ms after its
+  flush, of which 0.5 ms waiting for the GPU, 0.7 ms copying, and one 120 Hz refresh. A
+  presenter driven by `CAMetalDisplayLink` shows the same frames after 29 ms. The renderer's
+  textures have no IOSurface a layer could show, and the copy is what orders a frame after the
+  renderer's own GPU work on it.
+- A guest client that renders without waiting for the compositor (glmark2, 1,700 frames/s) fills
+  the GPU's queue: the copy waits 27 to 35 ms for the GPU behind the client's frames, as the
+  guest compositor's pass does before it, and the layer's two drawables then bound the rate at
+  about 50 frames/s. virgl gives every guest context one ANGLE command queue.
 - The windows open while the app is an accessory (macOS shows a regular app's windows only once
   it has been active, and refuses activation while the user types); then the app becomes
   regular and asks for activation once. Scratch guests stay accessories on the built-in panel.
