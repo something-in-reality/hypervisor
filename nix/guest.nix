@@ -185,6 +185,12 @@ in
       # cursor shows over the window.
       programs.niri.package = lib.mkDefault (pkgs.callPackage ./niri.nix { });
 
+      # The pointer's images: without a cursor theme niri draws its one built-in arrow, 64 pixels
+      # taken as an image of the output's scale rounded up, a third of the size it draws a
+      # theme's at scale 2.25, and shows it for every shape.
+      xdg.icons.fallbackCursorThemes = lib.mkDefault [ "Adwaita" ];
+      environment.systemPackages = [ pkgs.adwaita-icon-theme ];
+
       # The window's keyboard and pointer on vsock port 1025: one `hypervisor-agent input` per
       # connection, whose uinput keyboard and pointer last as long as the connection.
       systemd.sockets.hypervisor-input = {
