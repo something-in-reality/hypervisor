@@ -226,7 +226,7 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
 - Tests are in-process Rust tests of logic, with property tests (proptest) where a law holds:
   configuration and its errors, plans, the memory limit, a stop's sequence and budget, the saved
   state, the agent's exchange and wire, reconcile, the control socket, forwards, the console, the
-  clipboard's connection, input mapping, the display's model. The suite runs in under 2 s. What
+  clipboard's connection, input mapping, the display's model. The suite runs in under a second. What
   touches Virtualization.framework, AppKit or IOKit (`vz`, and `run` and `clipboard` of the
   binary) has no tests: what it decides is a function of `core` or of a module above.
 - One quiet benchmark, the same clean release build of nixpkgs' ripgrep source with nixpkgs'

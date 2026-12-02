@@ -202,12 +202,12 @@ mod tests {
     }
 
     #[test]
-    fn carries_64_mib_intact() {
+    fn carries_many_buffers_intact() {
         let dir = tempfile::tempdir().unwrap();
         let (_forward, path, guests) = forward(dir.path());
         let client = UnixStream::connect(&path).unwrap();
         let mut guest = guests.recv().unwrap();
-        let data: Vec<u8> = (0..64u32 << 20).map(|i| (i % 251) as u8).collect();
+        let data: Vec<u8> = (0..8u32 << 20).map(|i| (i % 251) as u8).collect();
         let sent = data.clone();
         let mut writer = client.try_clone().unwrap();
         let writing = thread::spawn(move || {

@@ -139,10 +139,14 @@ pub fn receive_descriptor(socket: impl AsFd) -> io::Result<OwnedFd> {
         .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionRefused))
 }
 
-/// The running guest behind `socket`; `None` when nothing answers there.
+/// The running guest behind `socket`; `None` when nothing answers there within `TIMEOUT`.
 pub fn state(socket: &Path) -> Option<Running> {
+    state_within(socket, TIMEOUT)
+}
+
+fn state_within(socket: &Path, wait: Duration) -> Option<Running> {
     let stream = request(socket, Request::State).ok()?;
-    stream.set_read_timeout(Some(TIMEOUT)).ok()?;
+    stream.set_read_timeout(Some(wait)).ok()?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).ok()?;
     serde_json::from_str(&line).ok()
@@ -242,7 +246,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("silent.sock");
         let _listener = UnixListener::bind(&socket).unwrap();
-        assert_eq!(state(&socket), None);
+        let asked = std::time::Instant::now();
+        assert_eq!(state_within(&socket, Duration::from_millis(50)), None);
+        assert!(asked.elapsed() >= Duration::from_millis(50));
     }
 
     #[test]

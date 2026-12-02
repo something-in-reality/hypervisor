@@ -396,11 +396,11 @@ mod tests {
                 sleep.arg("10");
                 sleep
             },
-            Duration::from_millis(200),
+            Duration::from_millis(60),
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(error.to_string(), "`sleep` timed out after 0.2 s");
+        assert_eq!(error.to_string(), "`sleep` timed out after 0.06 s");
         assert!(started.elapsed() < Duration::from_secs(2));
 
         let mut echo = Command::new("echo");
