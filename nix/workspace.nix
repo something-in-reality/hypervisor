@@ -11,7 +11,7 @@ let
   craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
   inherit (pkgs.stdenv) hostPlatform;
 
-  # The Mac's side of the GPU: the renderer the `vz/gpu` feature links, and KosmicKrisp.
+  # The Mac's side of the GPU: the renderer the `vz/gpu` feature links, with its render server.
   gpu = pkgs.callPackage ./gpu-host.nix { };
   gpuFeature = lib.optionalString hostPlatform.isDarwin " --features vz/gpu";
 
@@ -49,7 +49,6 @@ let
   app = import ./app.nix {
     inherit lib pkgs;
     hypervisor = binary "hypervisor";
-    vulkanDriver = gpu.icd.kosmickrisp;
   };
 in
 {

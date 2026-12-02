@@ -3,9 +3,6 @@
   lib,
   pkgs,
   hypervisor,
-  # The Vulkan driver's manifest, which the loader finds in the bundle's
-  # `Contents/Resources/vulkan/icd.d`.
-  vulkanDriver,
 }:
 let
   plist = lib.generators.toPlist { escape = true; };
@@ -37,7 +34,6 @@ let
         contents=$out/Applications/Hypervisor.app/Contents
         install -D -m 0644 ${info} $contents/Info.plist
         install -D -m 0755 ${lib.getExe hypervisor} $contents/MacOS/hypervisor
-        install -D -m 0644 ${vulkanDriver} $contents/Resources/vulkan/icd.d/$(basename ${vulkanDriver})
         mkdir -p $out/bin
         ln -s $contents/MacOS/hypervisor $out/bin/hypervisor
       '';

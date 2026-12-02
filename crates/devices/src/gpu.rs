@@ -317,7 +317,8 @@ impl<P: Pixels> Gpu<P> {
             });
         });
         // virgl (OpenGL ES on ANGLE, its resources' textures shared as Metal textures) and
-        // Venus, in virglrenderer's render server (a thread of this process); a thread of the
+        // Venus, in virglrenderer's render server (a process of its own, one worker process per
+        // context, so a fault in the Vulkan driver ends the context alone); a thread of the
         // renderer signals fences as they retire.
         let flags = VirglRendererFlags::new()
             .use_virgl(true)

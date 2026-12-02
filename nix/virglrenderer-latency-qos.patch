@@ -1,0 +1,107 @@
+From 44db9e9c9bed9df5fc8a8fc7e0052c30a77efc12 Mon Sep 17 00:00:00 2001
+From: Something in Reality <dylanphillips0000@gmail.com>
+Date: Wed, 2 Dec 2026 17:29:10 +1100
+Subject: [PATCH] Run the threads guests wait on at user-interactive QoS on
+ macOS
+
+A guest's fence or ring wait crosses several host threads: the Venus ring
+and queue sync threads and the render worker's dispatch and fence threads,
+then the proxy's fence thread. On macOS each inherits its process's QoS
+class, and a render server spawned from a background process runs with
+timer coalescing that stretches every short sleep and wake-up on that
+path. Mark these threads user-interactive.
+---
+ server/render_context.c   |  2 ++
+ src/proxy/proxy_context.c |  2 ++
+ src/venus/vkr_queue.c     |  1 +
+ src/venus/vkr_ring.c      |  1 +
+ src/virgl_util.h          | 19 +++++++++++++++++++
+ 5 files changed, 25 insertions(+)
+
+diff --git a/server/render_context.c b/server/render_context.c
+index 91f187c2..84d37b15 100644
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -76,6 +76,7 @@ render_context_fence_thread(void *arg)
+    struct render_context *ctx = arg;
+ 
+    u_thread_setname("virgl-fence");
++   virgl_thread_set_latency_critical();
+ 
+    for (;;) {
+       struct render_context_op_submit_fence_request req;
+@@ -390,6 +391,7 @@ render_context_set_thread_name(uint32_t ctx_id, UNUSED const char *ctx_name)
+ #pragma GCC diagnostic pop
+ 
+    u_thread_setname(thread_name);
++   virgl_thread_set_latency_critical();
+ }
+ 
+ static const char *ctx_name_expansions[] = {
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+index 11e2187e..f93667ba 100644
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -191,6 +191,8 @@ proxy_context_sync_thread(void *arg)
+ 
+    assert(proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB);
+ 
++   virgl_thread_set_latency_critical();
++
+    /* macOS never reports POLLHUP for poll_fds[1] (see
+     * proxy_socket_is_connected), so a worker that dies with fences in flight
+     * would leave this thread asleep and those fences unretired for good -- a
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index 91f6ec33..07b402c3 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -159,6 +159,7 @@ vkr_queue_thread(void *arg)
+ 
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-queue-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
++   virgl_thread_set_latency_critical();
+ 
+    mtx_lock(&queue->sync_thread.mutex);
+    while (true) {
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index dc6b5789..b12370a0 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -254,6 +254,7 @@ vkr_ring_thread(void *arg)
+ 
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-ring-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
++   virgl_thread_set_latency_critical();
+    if (ring->prio_valid && setpriority(PRIO_PROCESS, 0, ring->prio)) {
+ #ifdef DEBUG
+       /* Currently venus doesn't forward the CAP_SYS_NICE request upon forking, so
+diff --git a/src/virgl_util.h b/src/virgl_util.h
+index 3c502f8e..c1e2efa2 100644
+--- a/src/virgl_util.h
++++ b/src/virgl_util.h
+@@ -45,6 +45,25 @@
+ 
+ #define BIT(n)                   (UINT32_C(1) << (n))
+ 
++#ifdef __APPLE__
++#include <pthread.h>
++#include <sys/qos.h>
++#endif
++
++/* Marks the calling thread as one a guest waits on: a ring, fence or
++ * dispatch thread, whose every wake-up lands in a guest's latency.  On macOS
++ * that is QoS user-interactive, without which such a thread inherits its
++ * process's class and the timer coalescing that comes with it, which
++ * stretches each short sleep and wake-up.
++ */
++static inline void
++virgl_thread_set_latency_critical(void)
++{
++#ifdef __APPLE__
++   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
++}
++
+ static inline bool has_bit(uint32_t mask, uint32_t bit)
+ {
+     return !!(mask & bit);

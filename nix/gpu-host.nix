@@ -1,7 +1,8 @@
 # The Mac's side of the GPU, as UTM ships it: virglrenderer's virgl (OpenGL ES) on ANGLE's Metal
-# backend, and Venus loading the Vulkan loader so that `VK_DRIVER_FILES` (or the app bundle's
-# `vulkan/icd.d`) picks the driver, Mesa's KosmicKrisp. Venus contexts run in its render server, a
-# thread of the hypervisor.
+# backend, and Venus on the Vulkan loader, whose driver `VK_DRIVER_FILES` names (KosmicKrisp, from
+# ./kosmickrisp.nix, by default). Venus contexts run in the render server, a process of its own
+# with one worker process per context: a fault in the driver ends that context, not the
+# hypervisor.
 #
 #   nix build --impure --expr 'with (builtins.getFlake "github:nixos/nixpkgs/<pin>").legacyPackages.aarch64-darwin; callPackage ./nix/gpu-host.nix { }'
 {
@@ -16,12 +17,20 @@
   vulkan-headers,
   vulkan-loader,
   vulkan-tools,
-  mesa,
+  callPackage,
+  makeWrapper,
   moltenvk,
   symlinkJoin,
   writeShellScriptBin,
 }:
 let
+  kosmickrisp = callPackage ./kosmickrisp.nix { };
+
+  icd = {
+    kosmickrisp = "${kosmickrisp}/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json";
+    moltenvk = "${moltenvk}/share/vulkan/icd.d/MoltenVK_icd.json";
+  };
+
   # EGL and GLES on Metal: Chromium's ANGLE.
   angleLib = "${lib.getLib angle}/lib";
 
@@ -71,15 +80,20 @@ let
       hash = "sha256-aeG65V8KwSsy2dnxJ87f6dAXHBzmJNBXNoSEsumgpqg=";
     };
 
-    # The address of a resource's mapping, which the device maps into the guest; and virgl on
-    # an EGL display of its own where there is no GBM (ANGLE's Metal backend, here), as the
-    # device gives the renderer no GL callbacks.
+    # The address of a resource's mapping, which the device maps into the guest; virgl on an
+    # EGL display of its own where there is no GBM (ANGLE's Metal backend, here), as the device
+    # gives the renderer no GL callbacks; Venus importing the shm blobs it shares as dma-bufs,
+    # on memory types host memory can back; and the threads a guest waits on at user-interactive
+    # QoS.
     patches = [
       ./virglrenderer.patch
       # Texture uploads gather the guest's data into a pixel unpack buffer, which ANGLE copies
       # to the texture on the GPU from a buffer it reuses; without one each upload wrote the
       # data twice into newly allocated memory. The BGRA swizzle uses NEON.
       ./virglrenderer-upload.patch
+      ./virglrenderer-venus-shm-import.patch
+      ./virglrenderer-venus-host-import-type.patch
+      ./virglrenderer-latency-qos.patch
     ];
 
     postPatch = ''
@@ -91,6 +105,7 @@ let
       meson
       ninja
       pkg-config
+      makeWrapper
       (buildPackages.python3.withPackages (ps: [
         ps.pyyaml
         ps.mako
@@ -110,14 +125,16 @@ let
       (lib.mesonOption "platforms" "egl")
       (lib.mesonBool "venus" true)
       (lib.mesonBool "check-gl-errors" false)
-      # Venus contexts run in the render server, here a thread of the hypervisor.
-      (lib.mesonOption "render-server-mode" "thread")
     ];
-  };
 
-  icd = {
-    kosmickrisp = "${mesa}/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json";
-    moltenvk = "${moltenvk}/share/vulkan/icd.d/MoltenVK_icd.json";
+    # The render server and its workers, which the renderer spawns from this path, load
+    # KosmicKrisp unless `VK_DRIVER_FILES` names another driver, with its custom border colours
+    # (still opt-in upstream), which zink counts among its base requirements.
+    postInstall = ''
+      wrapProgram $out/libexec/virgl_render_server \
+        --set-default VK_DRIVER_FILES ${icd.kosmickrisp} \
+        --set-default MESA_KK_EXPERIMENTAL custom_border
+    '';
   };
 
   # `gpu-env <kosmickrisp|moltenvk> <command…>`: runs a command on that Vulkan driver.
@@ -141,5 +158,5 @@ symlinkJoin {
     vulkan-loader
     env
   ];
-  passthru = { inherit virglrenderer epoxy icd; };
+  passthru = { inherit virglrenderer epoxy kosmickrisp icd; };
 }
