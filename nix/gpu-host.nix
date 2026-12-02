@@ -49,6 +49,7 @@ let
       buildPackages.python3
     ];
     buildInputs = [ angle ];
+    mesonBuildType = "release";
     mesonFlags = [
       (lib.mesonOption "egl" "yes")
       (lib.mesonOption "glx" "no")
