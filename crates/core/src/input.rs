@@ -1,12 +1,24 @@
-//! The Mac's keyboard and trackpad as the guest's evdev devices: key codes, and the touchpad's
-//! multitouch protocol (type B) from the trackpad's touches.
+//! The Mac's keyboard, trackpad and mouse as the guest's evdev devices: key codes, the touchpad's
+//! multitouch protocol (type B) from the trackpad's touches, and a mouse's relative motion,
+//! buttons and high-resolution wheels.
 
 use crate::protocol::{Device, InputEvent, TOUCHPAD};
 
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
+pub const EV_REL: u16 = 0x02;
 pub const EV_ABS: u16 = 0x03;
 pub const BTN_LEFT: u16 = 0x110;
+pub const BTN_RIGHT: u16 = 0x111;
+pub const BTN_MIDDLE: u16 = 0x112;
+pub const BTN_SIDE: u16 = 0x113;
+pub const BTN_EXTRA: u16 = 0x114;
+pub const REL_X: u16 = 0x00;
+pub const REL_Y: u16 = 0x01;
+pub const REL_HWHEEL: u16 = 0x06;
+pub const REL_WHEEL: u16 = 0x08;
+pub const REL_WHEEL_HI_RES: u16 = 0x0b;
+pub const REL_HWHEEL_HI_RES: u16 = 0x0c;
 const BTN_TOOL_FINGER: u16 = 0x145;
 const BTN_TOUCH: u16 = 0x14a;
 const BTN_TOOL_DOUBLETAP: u16 = 0x14d;
@@ -179,6 +191,11 @@ pub struct Touchpad {
 }
 
 impl Touchpad {
+    /// Whether fingers rest on the trackpad.
+    pub fn touching(&self) -> bool {
+        self.slots.iter().any(Option::is_some)
+    }
+
     /// The events that bring the guest's touchpad to `touches`, the trackpad's touches now.
     pub fn update(&mut self, touches: &[Touch]) -> Vec<InputEvent> {
         let mut events = Vec::new();
@@ -251,6 +268,102 @@ impl Touchpad {
     }
 }
 
+/// The mouse: relative motion, buttons 1 to 5, and wheels in high-resolution units (120 a
+/// detent) with the detents they add up to.
+#[derive(Default)]
+pub struct Mouse {
+    /// Motion and wheel turns not yet sent: fractions of a unit.
+    motion: (f64, f64),
+    wheel: (f64, f64),
+    /// High-resolution units sent since the last whole detent.
+    detents: (i32, i32),
+}
+
+impl Mouse {
+    /// The Linux button code (`BTN_*`) of a Mac mouse button number (0 left, 1 right, 2 middle,
+    /// 3 back, 4 forward).
+    pub fn button_code(number: isize) -> Option<u16> {
+        Some(match number {
+            0 => BTN_LEFT,
+            1 => BTN_RIGHT,
+            2 => BTN_MIDDLE,
+            3 => BTN_SIDE,
+            4 => BTN_EXTRA,
+            _ => return None,
+        })
+    }
+
+    /// A button's press (`true`) or release.
+    pub fn button(code: u16, down: bool) -> [InputEvent; 2] {
+        [
+            event(Device::Mouse, EV_KEY, code, down.into()),
+            event(Device::Mouse, EV_SYN, 0, 0),
+        ]
+    }
+
+    /// Motion by `dx`, `dy` (right and down positive), in the guest's pointer units.
+    pub fn motion(&mut self, dx: f64, dy: f64) -> Vec<InputEvent> {
+        let x = take(&mut self.motion.0, dx);
+        let y = take(&mut self.motion.1, dy);
+        let mut events = Vec::new();
+        if x != 0 {
+            events.push(event(Device::Mouse, EV_REL, REL_X, x));
+        }
+        if y != 0 {
+            events.push(event(Device::Mouse, EV_REL, REL_Y, y));
+        }
+        if !events.is_empty() {
+            events.push(event(Device::Mouse, EV_SYN, 0, 0));
+        }
+        events
+    }
+
+    /// Wheel turns of `dx` and `dy` detents (right and up positive), fractions included.
+    pub fn wheel(&mut self, dx: f64, dy: f64) -> Vec<InputEvent> {
+        let mut events = Vec::new();
+        for (turn, remainder, detents, high, low) in [
+            (
+                dy,
+                &mut self.wheel.1,
+                &mut self.detents.1,
+                REL_WHEEL_HI_RES,
+                REL_WHEEL,
+            ),
+            (
+                dx,
+                &mut self.wheel.0,
+                &mut self.detents.0,
+                REL_HWHEEL_HI_RES,
+                REL_HWHEEL,
+            ),
+        ] {
+            let units = take(remainder, turn * 120.0);
+            if units == 0 {
+                continue;
+            }
+            events.push(event(Device::Mouse, EV_REL, high, units));
+            *detents += units;
+            let whole = *detents / 120;
+            if whole != 0 {
+                *detents -= whole * 120;
+                events.push(event(Device::Mouse, EV_REL, low, whole));
+            }
+        }
+        if !events.is_empty() {
+            events.push(event(Device::Mouse, EV_SYN, 0, 0));
+        }
+        events
+    }
+}
+
+/// Adds `amount` to `remainder` and takes out its whole part.
+fn take(remainder: &mut f64, amount: f64) -> i32 {
+    *remainder += amount;
+    let whole = remainder.trunc();
+    *remainder -= whole;
+    whole as i32
+}
+
 fn event(device: Device, kind: u16, code: u16, value: i32) -> InputEvent {
     InputEvent {
         device,
@@ -311,5 +424,36 @@ mod tests {
                 .any(|e| e.code == BTN_TOOL_FINGER && e.value == 1)
         );
         assert_eq!(lifted.last().map(|e| e.kind), Some(EV_SYN));
+    }
+
+    fn rels(events: &[InputEvent], code: u16) -> Vec<i32> {
+        events
+            .iter()
+            .filter(|e| e.kind == EV_REL && e.code == code)
+            .map(|e| e.value)
+            .collect()
+    }
+
+    #[test]
+    fn a_wheel_sends_high_resolution_units_and_whole_detents() {
+        let mut mouse = Mouse::default();
+        assert_eq!(rels(&mouse.wheel(0.0, 0.5), REL_WHEEL_HI_RES), vec![60]);
+        assert_eq!(rels(&mouse.wheel(0.0, 0.5), REL_WHEEL_HI_RES), vec![60]);
+        let both = mouse.wheel(0.0, 0.0);
+        assert!(both.is_empty());
+        let mut mouse = Mouse::default();
+        let events = mouse.wheel(-1.0, 1.0);
+        assert_eq!(rels(&events, REL_WHEEL), vec![1]);
+        assert_eq!(rels(&events, REL_HWHEEL), vec![-1]);
+        let mut mouse = Mouse::default();
+        mouse.wheel(0.0, 0.5);
+        assert_eq!(rels(&mouse.wheel(0.0, 0.5), REL_WHEEL), vec![1]);
+    }
+
+    #[test]
+    fn motion_keeps_fractions() {
+        let mut mouse = Mouse::default();
+        assert!(mouse.motion(0.4, 0.0).is_empty());
+        assert_eq!(rels(&mouse.motion(0.7, 0.0), REL_X), vec![1]);
     }
 }

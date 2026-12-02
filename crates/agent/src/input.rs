@@ -1,19 +1,20 @@
-//! `hypervisor-agent input`: replays the hypervisor's `InputEvent`s on a uinput keyboard and a
-//! uinput multitouch touchpad, each batch up to its `SYN_REPORT`.
+//! `hypervisor-agent input`: replays the hypervisor's `InputEvent`s on a uinput keyboard, a
+//! uinput multitouch touchpad and a uinput mouse, each batch up to its `SYN_REPORT`.
 
 use std::io::{self, Read};
 
 use evdev::uinput::VirtualDevice;
 use evdev::{
     AbsInfo, AbsoluteAxisCode, AttributeSet, EventType, InputEvent as Event, KeyCode, PropType,
-    UinputAbsSetup,
+    RelativeAxisCode, UinputAbsSetup,
 };
 use hypervisor_core::protocol::{Device, InputEvent, TOUCHPAD};
 
 pub fn run() -> io::Result<()> {
     let mut keyboard = keyboard()?;
     let mut touchpad = touchpad()?;
-    let (mut keys, mut touches) = (Vec::new(), Vec::new());
+    let mut mouse = mouse()?;
+    let (mut keys, mut touches, mut motions) = (Vec::new(), Vec::new(), Vec::new());
     let mut stdin = io::stdin().lock();
     let mut bytes = [0; InputEvent::SIZE];
     loop {
@@ -28,6 +29,7 @@ pub fn run() -> io::Result<()> {
         let (device, batch) = match event.device {
             Device::Keyboard => (&mut keyboard, &mut keys),
             Device::Touchpad => (&mut touchpad, &mut touches),
+            Device::Mouse => (&mut mouse, &mut motions),
         };
         if event.kind == EventType::SYNCHRONIZATION.0 {
             device.emit(batch)?;
@@ -83,5 +85,33 @@ fn touchpad() -> io::Result<VirtualDevice> {
         .with_absolute_axis(&tracking)?
         .with_absolute_axis(&axis(AbsoluteAxisCode::ABS_MT_POSITION_X, width))?
         .with_absolute_axis(&axis(AbsoluteAxisCode::ABS_MT_POSITION_Y, height))?
+        .build()
+}
+
+/// A mouse with five buttons, and vertical and horizontal wheels in high resolution.
+fn mouse() -> io::Result<VirtualDevice> {
+    let keys: AttributeSet<KeyCode> = [
+        KeyCode::BTN_LEFT,
+        KeyCode::BTN_RIGHT,
+        KeyCode::BTN_MIDDLE,
+        KeyCode::BTN_SIDE,
+        KeyCode::BTN_EXTRA,
+    ]
+    .into_iter()
+    .collect();
+    let axes: AttributeSet<RelativeAxisCode> = [
+        RelativeAxisCode::REL_X,
+        RelativeAxisCode::REL_Y,
+        RelativeAxisCode::REL_WHEEL,
+        RelativeAxisCode::REL_HWHEEL,
+        RelativeAxisCode::REL_WHEEL_HI_RES,
+        RelativeAxisCode::REL_HWHEEL_HI_RES,
+    ]
+    .into_iter()
+    .collect();
+    VirtualDevice::builder()?
+        .name("hypervisor mouse")
+        .with_keys(&keys)?
+        .with_relative_axes(&axes)?
         .build()
 }
