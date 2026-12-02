@@ -175,40 +175,23 @@ pub fn peers(running: &Path, name: &str) -> Vec<Peer> {
 mod tests {
     use std::os::unix::net::UnixListener;
 
-    use hypervisor_core::config::{Config, Hardware, Mac, Sound};
+    use hypervisor_core::config::{Config, Host};
 
     use super::*;
 
     fn running(name: &str, memory: u64) -> Running {
-        let directory = PathBuf::from(format!("/guests/{name}"));
+        let text = format!("name = \"{name}\"\nhome = true");
+        let config = Config::parse(&text, Path::new("/Users/dyl")).unwrap();
+        let host = Host {
+            cpus: 10,
+            memory: 18 << 30,
+            maximum_guest_memory: 16 << 30,
+            nested_virtualization: false,
+            rosetta: false,
+        };
         Running {
-            config: Config {
-                name: name.into(),
-                directory: directory.clone(),
-                disk_size: None,
-                memory: None,
-                sound: Sound::default(),
-                home: true,
-                nested_virtualization: false,
-                rosetta: false,
-                displays: 0,
-                renderer: Default::default(),
-                shares: Vec::new(),
-                forwards: Vec::new(),
-                usb: Vec::new(),
-            },
-            hardware: Hardware {
-                cpus: 8,
-                memory: 16 << 30,
-                mac: Mac([2, 1, 2, 3, 4, 5]),
-                disk: directory.join("disk.raw"),
-                shares: Vec::new(),
-                sound: Sound::default(),
-                nested_virtualization: false,
-                rosetta: false,
-                displays: 0,
-                renderer: Default::default(),
-            },
+            hardware: config.hardware(&host),
+            config,
             memory,
         }
     }
@@ -304,5 +287,80 @@ mod tests {
         drop(control);
         assert!(!dir.path().join("dev.sock").exists());
         assert!(fs::symlink_metadata(&link).is_err());
+    }
+
+    #[test]
+    fn requests_keep_their_lines() {
+        for (request, line) in [
+            (Request::State, r#""state""#),
+            (Request::Console, r#""console""#),
+            (Request::Connect { port: 22 }, r#"{"connect":{"port":22}}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&request).unwrap(), line);
+            assert_eq!(serde_json::from_str::<Request>(line).unwrap(), request);
+        }
+    }
+
+    #[test]
+    fn a_request_longer_than_the_limit_closes_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let _control = serve_state(dir.path(), "dev", 8 << 30);
+        let mut stream = UnixStream::connect(dir.path().join("dev.sock")).unwrap();
+        // The server may close before the last bytes are written.
+        let _ = stream.write_all(&vec![b' '; LIMIT + 1]);
+        let _ = stream.write_all(b"\"state\"\n");
+        let mut reply = Vec::new();
+        assert_eq!(stream.read_to_end(&mut reply).unwrap_or(0), 0);
+    }
+
+    /// The bytes after a request's line stay in the stream for its handler, as `connect`'s
+    /// line and the console's input do.
+    #[test]
+    fn a_handler_reads_what_follows_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("dev.sock");
+        let _control = serve(
+            &socket,
+            &dir.path().join("running"),
+            "dev",
+            |request, mut stream| {
+                assert_eq!(request, Request::Console);
+                let mut input = [0; 5];
+                stream.read_exact(&mut input).unwrap();
+                stream.write_all(&input).unwrap();
+            },
+        )
+        .unwrap();
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream.write_all(b"\"console\"\nroot\n").unwrap();
+        let mut echo = [0; 5];
+        stream.read_exact(&mut echo).unwrap();
+        assert_eq!(&echo, b"root\n");
+    }
+
+    #[test]
+    fn a_descriptor_crosses_a_socket() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (reads, mut writes) = io::pipe().unwrap();
+        send_descriptor(&ours, reads.as_fd()).unwrap();
+        drop(reads);
+        let mut received = fs::File::from(receive_descriptor(&theirs).unwrap());
+        writes.write_all(b"through").unwrap();
+        drop(writes);
+        let mut text = String::new();
+        received.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "through");
+    }
+
+    /// `connect` takes a stream closed without a descriptor for a guest that does not answer.
+    #[test]
+    fn a_stream_closed_without_a_descriptor_is_an_error() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        drop(ours);
+        assert!(receive_descriptor(&theirs).is_err());
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        ours.write_all(&[0]).unwrap();
+        let error = receive_descriptor(&theirs).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
     }
 }
