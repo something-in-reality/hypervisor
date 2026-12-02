@@ -1,5 +1,5 @@
-# The scratch guest with a desktop, for the display checks: the GPU scratch guest plus niri, started
-# for the user `scratch` at boot, and a terminal.
+# The scratch guest with a desktop: the GPU scratch guest plus niri, started for the user `scratch`
+# at boot, a terminal, glmark2 and Firefox.
 { lib, pkgs, ... }:
 {
   imports = [ ./scratch-gpu.nix ];

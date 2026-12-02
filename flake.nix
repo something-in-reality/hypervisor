@@ -40,13 +40,17 @@
       # The guest side: sshd, the home export and the agent, each on virtio-vsock.
       nixosModules.guest = import ./nix/guest.nix self;
 
-      # The scratch guest the harness boots; `config.system.build.image` is its raw disk image.
-      nixosConfigurations.scratch = lib.nixosSystem {
-        system = "aarch64-linux";
-        modules = [
-          self.nixosModules.guest
-          ./nix/scratch.nix
-        ];
-      };
+      # Scratch guests for short runs on the Mac, headless and with a desktop;
+      # `config.system.build.image` is each one's raw disk image.
+      nixosConfigurations = lib.genAttrs [ "scratch" "scratch-display" ] (
+        name:
+        lib.nixosSystem {
+          system = "aarch64-linux";
+          modules = [
+            self.nixosModules.guest
+            ./nix/${name}.nix
+          ];
+        }
+      );
     };
 }

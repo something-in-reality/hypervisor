@@ -62,6 +62,7 @@ in
     // lib.optionalAttrs hostPlatform.isLinux {
       hypervisor-agent = binary "hypervisor-agent";
       scratch = self.nixosConfigurations.scratch.config.system.build.image;
+      scratch-display = self.nixosConfigurations.scratch-display.config.system.build.image;
     };
 
   apps = lib.optionalAttrs hostPlatform.isDarwin {
