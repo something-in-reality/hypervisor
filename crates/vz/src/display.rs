@@ -691,6 +691,8 @@ pub fn run<T: Send + 'static>(
             window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             window.setAcceptsMouseMovedEvents(true);
             window.makeKeyAndOrderFront(None);
+            // In front even while another app is active: activation is the user's to give.
+            window.orderFrontRegardless();
             delegate
         })
         .collect();
