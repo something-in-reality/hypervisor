@@ -210,9 +210,8 @@ fn start(
     let saved: Option<Saved> = fs::read(&record)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    let valid = saved.is_some_and(|saved| {
-        saved.hardware == *hardware && Some(saved.disk) == stamp(&hardware.disk)
-    }) && state.exists();
+    let valid = saved.is_some_and(|saved| saved.restores(hardware, stamp(&hardware.disk)))
+        && state.exists();
     let restored = valid.then(|| launch(Start::Restore(&state)));
     let _ = fs::remove_file(&record);
     let _ = fs::remove_file(&state);
@@ -700,13 +699,7 @@ impl Guest {
             candidate.hardware(&self.host)
         });
         let (state, record) = (running.config.saved_state(), running.config.saved_record());
-        let why = if hardware != running.hardware {
-            Some("its hardware changes at restart")
-        } else if hardware.nested_virtualization {
-            Some("a machine with nested virtualization cannot be restored")
-        } else {
-            None
-        };
+        let why = plan::unsaved(&running.hardware, &hardware);
         if why.is_none() {
             self.sync(left(SAVE).min(SYNC));
             match self.machine.save(&state) {
@@ -733,7 +726,7 @@ impl Guest {
         }
         eprintln!(
             "stopping: asking the guest to power off ({})",
-            why.unwrap_or("its state was not saved")
+            why.map_or_else(|| "its state was not saved".to_owned(), |why| why.to_string())
         );
         let reason = match self.machine.request_stop() {
             Ok(()) => {

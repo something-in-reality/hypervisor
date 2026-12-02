@@ -29,10 +29,12 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
 - Host↔guest is virtio-vsock only, dialled by the hypervisor: 22 sshd, 1024 agent, 1025 input,
   1026 session clipboard, 445 the home over SMB; `[[forward]]` reaches any other port.
 - Stop (SIGTERM) ends within 50 s, because launchd caps `ExitTimeOut` at 60 s (the agent sets 60;
-  without the key launchd allows 5 s) and then sends SIGKILL: the home is unmounted; if the file's hardware matches the running machine and there is
-  no nested virtualization, the guest is synced and its state saved (restored once, only if the
-  hardware record and the disk's inode, size and mtime match); otherwise the power button is
-  pressed and a guest that has not powered off by 45 s is stopped by force, logged `FORCED STOP`.
+  without the key launchd allows 5 s) and then sends SIGKILL. The home is unmounted. If the file's
+  hardware matches the running machine and there is no nested virtualization (`plan::unsaved`),
+  the guest is synced and its state saved; the state is restored once, only if the hardware
+  record and the disk's inode, size and mtime match (`Saved::restores`). Otherwise the power
+  button is pressed, and a guest that has not powered off by 45 s is stopped by force, logged
+  `FORCED STOP`.
 - Replacing the app (copy to `.new`, `rm -rf`, rename) and renaming in a new file never stop a
   running guest; hardware changes apply at the next start, live properties within 2 s.
 - Disk: virtio-blk, caching `cached`, synchronization `full` (a guest flush is an `F_FULLFSYNC`).

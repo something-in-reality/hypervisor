@@ -316,6 +316,48 @@ impl Stamp {
     }
 }
 
+impl Saved {
+    /// Whether the state restores into a machine built from `hardware` whose disk is at `disk`;
+    /// `None`, a disk that cannot be read, restores nothing.
+    pub fn restores(&self, hardware: &Hardware, disk: Option<Stamp>) -> bool {
+        self.hardware == *hardware && Some(self.disk) == disk
+    }
+}
+
+/// Why a stop powers the guest off instead of saving its machine state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unsaved {
+    /// The file asks for other hardware than the machine runs on, so the next start builds a
+    /// machine the state does not restore into.
+    HardwareChanges,
+    /// Virtualization.framework restores a machine with nested virtualization into a guest that
+    /// does not run.
+    NestedVirtualization,
+}
+
+impl fmt::Display for Unsaved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Unsaved::HardwareChanges => "its hardware changes at restart",
+            Unsaved::NestedVirtualization => {
+                "a machine with nested virtualization cannot be restored"
+            }
+        })
+    }
+}
+
+/// Whether a stop saves the machine running on `running` when the file asks for `asked`: `None`
+/// saves it.
+pub fn unsaved(running: &Hardware, asked: &Hardware) -> Option<Unsaved> {
+    if asked != running {
+        Some(Unsaved::HardwareChanges)
+    } else if running.nested_virtualization {
+        Some(Unsaved::NestedVirtualization)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -603,6 +645,45 @@ mod tests {
             .collect();
         assert_eq!(effects, ["live", "live", "at restart"]);
         assert!(!plan.refused() && plan.restart());
+    }
+
+    #[test]
+    fn a_saved_state_restores_into_equal_hardware_and_an_untouched_disk() {
+        let hardware = config("memory = \"8GiB\"").hardware(&HOST);
+        let disk = Stamp {
+            inode: 7,
+            size: 4096,
+            modified_ns: 1,
+        };
+        let saved = Saved {
+            hardware: hardware.clone(),
+            disk,
+        };
+        assert!(saved.restores(&hardware, Some(disk)));
+        assert!(!saved.restores(&hardware, None));
+        let written = Stamp {
+            modified_ns: 2,
+            ..disk
+        };
+        assert!(!saved.restores(&hardware, Some(written)));
+        let larger = config("memory = \"12GiB\"").hardware(&HOST);
+        assert!(!saved.restores(&larger, Some(disk)));
+    }
+
+    #[test]
+    fn a_stop_saves_unchanged_hardware_without_nested_virtualization() {
+        let plain = config("").hardware(&HOST);
+        assert_eq!(unsaved(&plain, &plain), None);
+        let sound = config("sound = { output = true }").hardware(&HOST);
+        assert_eq!(unsaved(&plain, &sound), Some(Unsaved::HardwareChanges));
+        let nested = config("nested_virtualization = true").hardware(&HOST);
+        assert!(nested.nested_virtualization);
+        assert_eq!(
+            unsaved(&nested, &nested),
+            Some(Unsaved::NestedVirtualization)
+        );
+        // Changed hardware is the reason given first.
+        assert_eq!(unsaved(&nested, &plain), Some(Unsaved::HardwareChanges));
     }
 
     #[test]
