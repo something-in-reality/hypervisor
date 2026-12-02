@@ -47,7 +47,10 @@ pub struct GuestMemory {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+    use crate::strategy;
 
     fn peer(name: &str, memory: u64) -> Peer {
         Peer {
@@ -80,5 +83,25 @@ mod tests {
         assert_eq!(effective(Some(8 * GIB), ceiling, host, &peers), GIB);
         assert_eq!(running(Some(8 * GIB), ceiling, host, &peers), MINIMUM);
         assert_eq!(running(Some(GIB), ceiling, host, &[]), MINIMUM);
+    }
+
+    proptest! {
+        #[test]
+        fn effective_is_within_every_bound(
+            limit in proptest::option::of(0..=64 * GIB),
+            ceiling in 0..=64 * GIB,
+            host in 0..=64 * GIB,
+            peers in strategy::peers(),
+        ) {
+            let memory = effective(limit, ceiling, host, &peers);
+            let held: u64 = peers.iter().map(|peer| peer.memory).sum();
+            prop_assert!(memory <= ceiling && memory <= limit.unwrap_or(ceiling));
+            // The guests' limits and the reserve fit in the Mac.
+            prop_assert!(memory + held + RESERVE <= host.max(held + RESERVE));
+            // Fewer peers never lower it.
+            prop_assert!(memory <= effective(limit, ceiling, host, &peers[..peers.len() / 2]));
+            let running = running(limit, ceiling, host, &peers);
+            prop_assert_eq!(running, memory.max(MINIMUM));
+        }
     }
 }

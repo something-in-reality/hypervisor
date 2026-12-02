@@ -8,3 +8,5 @@ pub mod input;
 pub mod memory;
 pub mod plan;
 pub mod protocol;
+#[cfg(test)]
+mod strategy;

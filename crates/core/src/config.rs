@@ -29,7 +29,16 @@ pub enum Error {
 pub struct Bytes(pub u64);
 
 pub const GIB: u64 = 1 << 30;
-pub const MIB: u64 = 1 << 20;
+const MIB: u64 = 1 << 20;
+
+/// The binary units a size is written in, largest first.
+const UNITS: [(&str, u64); 5] = [
+    ("TiB", 1 << 40),
+    ("GiB", GIB),
+    ("MiB", MIB),
+    ("KiB", 1 << 10),
+    ("B", 1),
+];
 
 impl FromStr for Bytes {
     type Err = Error;
@@ -39,35 +48,23 @@ impl FromStr for Bytes {
             .find(|c: char| !c.is_ascii_digit())
             .ok_or_else(invalid)?;
         let (number, unit) = text.split_at(digits);
-        let unit = match unit.trim_start() {
-            "B" => 1,
-            "KiB" => 1 << 10,
-            "MiB" => MIB,
-            "GiB" => GIB,
-            "TiB" => 1 << 40,
-            _ => return Err(invalid()),
-        };
+        let (_, unit) = UNITS
+            .iter()
+            .find(|(name, _)| *name == unit.trim_start())
+            .ok_or_else(invalid)?;
         let number: u64 = number.parse().map_err(|_| invalid())?;
-        number.checked_mul(unit).map(Bytes).ok_or_else(invalid)
+        number.checked_mul(*unit).map(Bytes).ok_or_else(invalid)
     }
 }
 
-/// The largest binary unit that divides the value: `16GiB`, `512MiB`, `1000B`.
+/// The largest binary unit that divides the value: `16GiB`, `512MiB`, `1000B`, `0B`.
 impl fmt::Display for Bytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let units = [
-            (1u64 << 40, "TiB"),
-            (GIB, "GiB"),
-            (MIB, "MiB"),
-            (1 << 10, "KiB"),
-        ];
-        match units
+        let (name, unit) = UNITS
             .iter()
-            .find(|(unit, _)| self.0 != 0 && self.0.is_multiple_of(*unit))
-        {
-            Some((unit, name)) => write!(f, "{}{name}", self.0 / unit),
-            None => write!(f, "{}B", self.0),
-        }
+            .find(|(_, unit)| self.0 != 0 && self.0.is_multiple_of(*unit))
+            .unwrap_or(&("B", 1));
+        write!(f, "{}{name}", self.0 / unit)
     }
 }
 
@@ -396,7 +393,12 @@ pub fn running(home: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as _;
+
+    use proptest::prelude::*;
+
     use super::*;
+    use crate::strategy;
 
     const HOME: &str = "/Users/dyl";
 
@@ -730,5 +732,130 @@ mod tests {
             parse("name = \"dev\"\n[[usb]]\nimage = \"extra.img\""),
             Err(Error::Relative(path)) if path == Path::new("extra.img")
         ));
+    }
+
+    /// An error's message and its source's, as the binary prints them.
+    fn messages(error: &Error) -> (String, Option<String>) {
+        (error.to_string(), error.source().map(ToString::to_string))
+    }
+
+    #[test]
+    fn errors_name_the_value_and_carry_the_cause() {
+        let error = parse("name = \"dev\"\nmemroy = \"1GiB\"").unwrap_err();
+        let (message, cause) = messages(&error);
+        assert_eq!(message, "invalid configuration");
+        let cause = cause.unwrap();
+        assert!(
+            cause.contains("line 2") && cause.contains("unknown field `memroy`"),
+            "{cause}"
+        );
+        let error = parse("name = dev").unwrap_err();
+        assert!(messages(&error).1.unwrap().contains("line 1"));
+        let error = parse("name = \"Dev\"").unwrap_err();
+        assert_eq!(
+            messages(&error),
+            (
+                "invalid name `Dev`; use lowercase letters, digits and `-`".to_owned(),
+                None
+            )
+        );
+        let error = parse("name = \"dev\"\ndirectory = \"vm\"").unwrap_err();
+        assert_eq!(
+            messages(&error),
+            ("path `vm` is not absolute".to_owned(), None)
+        );
+        assert_eq!(
+            "1.5GiB".parse::<Bytes>().unwrap_err().to_string(),
+            "invalid size `1.5GiB`; write a number and one of B, KiB, MiB, GiB, TiB"
+        );
+    }
+
+    #[test]
+    fn wrong_types_are_refused() {
+        for text in [
+            "memory = 16",
+            "disk_size = \"\"",
+            "displays = -1",
+            "displays = \"two\"",
+            "sound = true",
+            "nested_virtualization = \"yes\"",
+            "share = \"/a\"",
+            "[[share]]\nread_only = true",
+            "[[usb]]\nread_only = true",
+            "[[forward]]\nguest = \"ssh\"\nlisten = \"127.0.0.1:22\"",
+            "[[forward]]\nguest = 4294967296\nlisten = \"127.0.0.1:22\"",
+            "name = \"twice\"",
+        ] {
+            let text = format!("name = \"dev\"\n{text}");
+            assert!(matches!(parse(&text), Err(Error::Toml(_))), "{text}");
+        }
+    }
+
+    /// The file a configuration is read from: its record with the tables under the file's keys.
+    fn file(config: &Config) -> String {
+        let mut table = toml::Table::try_from(config).unwrap();
+        for (record, file) in [("shares", "share"), ("forwards", "forward")] {
+            let value = table.remove(record).unwrap();
+            table.insert(file.to_owned(), value);
+        }
+        toml::to_string(&table).unwrap()
+    }
+
+    proptest! {
+        #[test]
+        fn a_size_parses_as_displayed(bytes: u64) {
+            let text = Bytes(bytes).to_string();
+            prop_assert_eq!(text.parse::<Bytes>().unwrap(), Bytes(bytes));
+            // No larger unit divides it.
+            let unit = UNITS.iter().position(|(name, _)| text.ends_with(name)).unwrap();
+            prop_assert!(bytes == 0 || UNITS[..unit].iter().all(|(_, larger)| bytes % larger != 0));
+        }
+
+        #[test]
+        fn a_size_is_digits_and_a_unit(text in "[0-9]{0,22} ?(B|KiB|MiB|GiB|TiB|kB|GB|)") {
+            match text.parse::<Bytes>() {
+                Ok(bytes) => prop_assert_eq!(bytes.to_string().parse::<Bytes>().unwrap(), bytes),
+                Err(error) => prop_assert!(matches!(error, Error::Size(size) if size == text)),
+            }
+        }
+
+        #[test]
+        fn a_name_is_lowercase_letters_digits_and_hyphens(name in "[a-zA-Z0-9_. -]{0,6}") {
+            let valid = !name.is_empty()
+                && name.chars().all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-'));
+            match parse(&format!("name = {name:?}")) {
+                Ok(config) => prop_assert!(valid && config.name == name),
+                Err(error) => {
+                    prop_assert!(!valid && matches!(error, Error::Name(refused) if refused == name))
+                }
+            }
+        }
+
+        #[test]
+        fn a_configuration_parses_from_its_file(config in strategy::config()) {
+            prop_assert_eq!(parse(&file(&config)).unwrap(), config);
+        }
+
+        #[test]
+        fn records_read_as_written(config in strategy::config(), host in strategy::host()) {
+            let json = serde_json::to_string(&config).unwrap();
+            prop_assert_eq!(&serde_json::from_str::<Config>(&json).unwrap(), &config);
+            let hardware = config.hardware(&host);
+            let json = serde_json::to_string(&hardware).unwrap();
+            prop_assert_eq!(serde_json::from_str::<Hardware>(&json).unwrap(), hardware);
+        }
+
+        #[test]
+        fn hardware_fits_the_mac(config in strategy::config(), host in strategy::host()) {
+            let hardware = config.hardware(&host);
+            prop_assert!((1..=host.cpus).contains(&hardware.cpus));
+            prop_assert!(hardware.memory <= host.maximum_guest_memory);
+            prop_assert!(config.memory.is_none_or(|Bytes(asked)| hardware.memory <= asked));
+            prop_assert!(!hardware.nested_virtualization || host.nested_virtualization);
+            prop_assert!(!hardware.rosetta || host.rosetta);
+            // Locally administered and unicast.
+            prop_assert_eq!(hardware.mac.0[0], 0x02);
+            prop_assert_eq!(hardware.disk.parent(), Some(config.directory.as_path()));
+        }
     }
 }

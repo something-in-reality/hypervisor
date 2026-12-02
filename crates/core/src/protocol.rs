@@ -137,6 +137,8 @@ impl InputEvent {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -149,5 +151,97 @@ mod tests {
         };
         assert_eq!(InputEvent::decode(&event.encode()), Some(event));
         assert_eq!(InputEvent::decode(&[9; 12]), None);
+    }
+
+    /// The lines a guest's agent of another release reads and writes.
+    #[test]
+    fn messages_keep_their_lines() {
+        let power = Power {
+            ac: false,
+            battery: Some(Battery {
+                capacity: 87,
+                status: BatteryStatus::NotCharging,
+            }),
+        };
+        for (message, line) in [
+            (ToGuest::Memory, r#""memory""#),
+            (ToGuest::Sync, r#""sync""#),
+            (ToGuest::Notifications, r#""notifications""#),
+            (
+                ToGuest::Clock {
+                    realtime_ns: 1_764_720_000_000_000_000,
+                },
+                r#"{"clock":{"realtime_ns":1764720000000000000}}"#,
+            ),
+            (
+                ToGuest::Power(power),
+                r#"{"power":{"ac":false,"battery":{"capacity":87,"status":"not_charging"}}}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&message).unwrap(), line);
+            assert_eq!(serde_json::from_str::<ToGuest>(line).unwrap(), message);
+        }
+        let memory = GuestMemory {
+            total: 4,
+            free: 1,
+            available: 2,
+            balloon: 3,
+        };
+        let notification = Notification {
+            app: "mail".into(),
+            summary: "1 new".into(),
+            body: String::new(),
+        };
+        for (message, line) in [
+            (ToHost::Done, r#""done""#.to_owned()),
+            (
+                ToHost::Error {
+                    message: "no".into(),
+                },
+                r#"{"error":{"message":"no"}}"#.to_owned(),
+            ),
+            (
+                ToHost::Memory(memory),
+                r#"{"memory":{"total":4,"free":1,"available":2,"balloon":3}}"#.to_owned(),
+            ),
+            (
+                ToHost::Notifications(vec![notification]),
+                r#"{"notifications":[{"app":"mail","summary":"1 new","body":""}]}"#.to_owned(),
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&message).unwrap(), line);
+            assert_eq!(serde_json::from_str::<ToHost>(&line).unwrap(), message);
+        }
+        // An agent older than the balloon figure, and a request it does not know.
+        let old = r#"{"memory":{"total":4,"free":1,"available":2}}"#;
+        let ToHost::Memory(memory) = serde_json::from_str(old).unwrap() else {
+            panic!("not memory");
+        };
+        assert_eq!(memory.balloon, 0);
+        assert!(serde_json::from_str::<ToGuest>(r#""reboot""#).is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn an_input_event_decodes_as_encoded(
+            pointer: bool,
+            kind: u16,
+            code: u16,
+            value: i32,
+        ) {
+            let device = if pointer { Device::Pointer } else { Device::Keyboard };
+            let event = InputEvent { device, kind, code, value };
+            prop_assert_eq!(InputEvent::decode(&event.encode()), Some(event));
+        }
+
+        #[test]
+        fn bytes_decode_to_what_encodes_them(bytes: [u8; InputEvent::SIZE]) {
+            if let Some(event) = InputEvent::decode(&bytes) {
+                let mut encoded = event.encode();
+                // Bytes 6 and 7 are padding.
+                encoded[6..8].copy_from_slice(&bytes[6..8]);
+                prop_assert_eq!(encoded, bytes);
+            }
+        }
     }
 }
