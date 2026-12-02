@@ -37,10 +37,10 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGBitmapInfo, CGColorRenderingIntent, CGColorSpace,
-    CGDataProvider, CGDisplayCopyAllDisplayModes, CGDisplayMode, CGDisplayScreenSize, CGEvent,
-    CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation, CGEventTapOptions,
-    CGEventTapPlacement, CGEventTapProxy, CGEventType, CGImage, CGImageAlphaInfo,
-    CGImageByteOrderInfo, CGPreflightPostEventAccess,
+    CGDataProvider, CGDisplayCopyAllDisplayModes, CGDisplayIsBuiltin, CGDisplayMode,
+    CGDisplayScreenSize, CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation,
+    CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType, CGImage,
+    CGImageAlphaInfo, CGImageByteOrderInfo, CGPreflightPostEventAccess,
 };
 use objc2_foundation::{NSNotification, NSNumber, NSObject, NSObjectProtocol, NSString};
 use objc2_metal::{
@@ -660,12 +660,24 @@ pub fn run<T: Send + 'static>(
     let mut windows = Vec::new();
     let mut screens = Vec::new();
     let macs = NSScreen::screens(mtm);
+    // Scratch guests (`HYPERVISOR_TEST_SCREEN=built-in`) show on the Mac's built-in panel alone,
+    // and never take the focus from the owner's apps.
+    let scratch = std::env::var("HYPERVISOR_TEST_SCREEN").is_ok_and(|screen| screen == "built-in");
+    let built_in = macs
+        .iter()
+        .find(|mac| CGDisplayIsBuiltin(screen_number(mac)));
     for index in 0..displays as usize {
         // Display `index` covers the Mac's screen `index`, or the last.
-        let mac = macs
-            .iter()
-            .nth(index.min(macs.count().saturating_sub(1)))
-            .expect("a screen");
+        let mac = match (&built_in, scratch) {
+            (Some(built_in), true) => built_in.clone(),
+            (None, true) => {
+                panic!("`HYPERVISOR_TEST_SCREEN=built-in` on a Mac without a built-in panel")
+            }
+            (_, false) => macs
+                .iter()
+                .nth(index.min(macs.count().saturating_sub(1)))
+                .expect("a screen"),
+        };
         let window: Retained<NSWindow> = DisplayWindow::new(mtm, mac.frame()).into_super();
         unsafe { window.setReleasedWhenClosed(false) };
         cover(&window);
@@ -718,15 +730,19 @@ pub fn run<T: Send + 'static>(
     // Each pointer move reaches the guest as it happens.
     NSEvent::setMouseCoalescingEnabled(false);
     for (window, screen) in windows.iter().zip(&shared.0.screens) {
-        let view = InputView::new(mtm, shared.clone());
+        // A scratch guest's view starts released: nothing of the owner's input is taken until
+        // its window is clicked.
+        let view = InputView::new(mtm, shared.clone(), !scratch);
         view.setWantsLayer(true);
         view.setLayer(Some(&screen.layer));
         view.setAllowedTouchTypes(NSTouchTypeMask::Indirect);
         window.setContentView(Some(&view));
         window.makeFirstResponder(Some(&view));
     }
-    NSCursor::hide();
-    tap_keys();
+    if !scratch {
+        NSCursor::hide();
+        tap_keys();
+    }
     let delegates: Vec<_> = windows
         .iter()
         .enumerate()
@@ -734,7 +750,9 @@ pub fn run<T: Send + 'static>(
             let delegate = WindowDelegate::new(mtm, shared.clone(), index);
             window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             window.setAcceptsMouseMovedEvents(true);
-            window.makeKeyAndOrderFront(None);
+            if !scratch {
+                window.makeKeyAndOrderFront(None);
+            }
             // In front even while another app is active: activation is the user's to give.
             window.orderFrontRegardless();
             delegate
@@ -744,11 +762,13 @@ pub fn run<T: Send + 'static>(
     // the focus later. Cooperative activation (`activate`) waits for the active app to yield,
     // which no app does for a process launchd starts; unactivated, Stage Manager keeps its
     // windows off the screen.
-    #[expect(
-        deprecated,
-        reason = "the one activation that needs no other app to yield, for a process launchd starts"
-    )]
-    app.activateIgnoringOtherApps(true);
+    if !scratch {
+        #[expect(
+            deprecated,
+            reason = "the one activation that needs no other app to yield, for a process launchd starts"
+        )]
+        app.activateIgnoringOtherApps(true);
+    }
 
     let screens = shared.clone();
     let worker = thread::spawn(move || {
@@ -952,6 +972,15 @@ impl DisplayWindow {
     }
 }
 
+/// The screen's CoreGraphics display.
+fn screen_number(screen: &NSScreen) -> u32 {
+    screen
+        .deviceDescription()
+        .objectForKey(&NSString::from_str("NSScreenNumber"))
+        .and_then(|number| number.downcast::<NSNumber>().ok())
+        .map_or(0, |number| number.unsignedIntValue())
+}
+
 /// The window's content as the guest's display: its size in the panel's own pixels (the panel's
 /// native mode, whatever resolution macOS renders the screen at) and in millimetres on the panel,
 /// and the screen's refresh rate.
@@ -963,11 +992,7 @@ fn display(window: &NSWindow) -> Display {
             refresh: 60,
         };
     };
-    let number = screen
-        .deviceDescription()
-        .objectForKey(&NSString::from_str("NSScreenNumber"))
-        .and_then(|number| number.downcast::<NSNumber>().ok())
-        .map_or(0, |number| number.unsignedIntValue());
+    let number = screen_number(&screen);
     let frame = screen.frame().size;
     let native = native_pixels(number).unwrap_or_else(|| {
         let backing = screen.convertRectToBacking(screen.frame()).size;
@@ -1241,12 +1266,12 @@ define_class!(
 );
 
 impl InputView {
-    fn new(mtm: MainThreadMarker, screens: Screens) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, screens: Screens, captured: bool) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ViewIvars {
             screens,
             touchpad: RefCell::default(),
             mouse: RefCell::default(),
-            captured: Cell::new(true),
+            captured: Cell::new(captured),
             held: RefCell::default(),
         });
         unsafe { msg_send![super(this), init] }
