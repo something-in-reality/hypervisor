@@ -17,6 +17,9 @@ rebooted() { local now; now=$(boot_id 2>/dev/null) && [ -n "$now" ] && [ "$now" 
 wait_for 120 rebooted
 block=$(guest 'debugfs -R "blocks /root/victim" /dev/disk/by-partlabel/root 2>/dev/null | cut -d " " -f 1')
 guest "echo 3 >/proc/sys/vm/drop_caches; dd if=/dev/zero of=/dev/disk/by-partlabel/root bs=4096 seek=$block count=1 conv=notrunc oflag=direct status=none"
+# The kernel meets the damage and records it in the superblock, which makes the next boot's fsck
+# check the whole file system, as on a guest that ran into damage.
+guest 'ls /root/victim >/dev/null 2>&1; sync; sleep 6; dumpe2fs -h /dev/disk/by-partlabel/root 2>/dev/null | grep -i "state"'
 kill -9 "$(cat "$RUN/pid")"
 wait_for 10 test -s "$RUN/status"
 booted=yes
