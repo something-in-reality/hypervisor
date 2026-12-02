@@ -61,6 +61,8 @@ pub(crate) struct Ivars {
     jobs: mpsc::Sender<OnQueue<Job>>,
     pending: Pending,
     device: RefCell<Option<Retained<VZCustomVirtioDevice>>>,
+    /// The displays, which take the flushed frames.
+    screens: Screens,
 }
 
 define_class!(
@@ -179,6 +181,7 @@ impl GpuDevice {
             jobs,
             pending,
             device: RefCell::new(None),
+            screens: screens.clone(),
         };
         let this: Retained<Self> =
             unsafe { msg_send![super(Self::alloc().set_ivars(ivars)), init] };
@@ -225,6 +228,16 @@ impl GpuDevice {
         };
         match reply.wait {
             Wait::Now => answer(&element, &reply.bytes),
+            Wait::Shown { display, frame } => {
+                let (queue, answered) = (ivars.queue.clone(), OnQueue((element, reply.bytes)));
+                ivars.screens.after(display, frame, move || {
+                    queue.exec_async(move || {
+                        let answered = answered;
+                        let OnQueue((element, bytes)) = answered;
+                        answer(&element, &bytes);
+                    });
+                });
+            }
             Wait::Fence(ring, fence_id) => {
                 let held =
                     ivars

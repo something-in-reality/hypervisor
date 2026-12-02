@@ -14,11 +14,11 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
+use dispatch2::DispatchQueue;
 use hypervisor_core::input::{self, Mouse, Phase, Touch, Touchpad};
 use hypervisor_core::protocol::InputEvent;
 use hypervisor_devices::gpu::{Display, Frame, Pixels};
@@ -57,11 +57,8 @@ struct Shared {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     screens: Vec<Screen>,
     /// Takes the windows' input events for the guest.
-    input: Mutex<Option<Input>>,
+    input: Mutex<Option<mpsc::Sender<Vec<InputEvent>>>>,
 }
-
-/// Takes input events for the guest.
-type Input = Box<dyn Fn(&[InputEvent]) + Send>;
 
 #[expect(
     unsafe_code,
@@ -83,25 +80,25 @@ struct Screen {
     size: Mutex<Display>,
     /// Called with the new size when the view's size in pixels changes.
     resized: Mutex<Option<Resized>>,
-    /// Frames handed to the presenter and not yet copied into a drawable by the GPU, at most
-    /// `FRAMES`.
-    pending: Mutex<usize>,
-    copied: Condvar,
-    /// Presents the staged frames, waiting for drawables, apart from the GPU device's queue.
-    presenter: DispatchRetained<DispatchQueue>,
+    /// The newest frame the presenter has not taken, and what waits for frames to be taken.
+    mailbox: Mutex<Mailbox>,
+    /// Signalled when a frame is staged.
+    staged: Condvar,
     presented: Arc<Mutex<Presented>>,
 }
 
-impl Screen {
-    /// Counts a frame copied into a drawable, or dropped.
-    fn done(&self) {
-        *self.pending.lock().unwrap() -= 1;
-        self.copied.notify_one();
-    }
+/// A display's frames between the GPU device and its presenter thread. A staged frame replaces
+/// one the presenter has not taken yet, so the screen always shows the newest.
+#[derive(Default)]
+struct Mailbox {
+    frame: Option<Staged>,
+    /// The number of the last frame staged.
+    staged: u64,
+    /// The number of the last frame taken by the presenter.
+    taken: u64,
+    /// Calls to make once the frame of their number, or a later one, is taken.
+    waiting: Vec<(u64, Box<dyn FnOnce() + Send>)>,
 }
-
-/// Frames in flight per display: one presenting while the guest draws the next.
-const FRAMES: usize = 2;
 
 /// The pixels of the guest's scanouts, which the GPU copies into drawables directly: Metal buffers
 /// holding its 2D resources' pixels or the renderer's host memory behind its blob resources, or
@@ -234,6 +231,7 @@ struct Presented {
 /// A frame handed to a display's presenter: a texture, or `height` rows `stride` bytes apart from
 /// `offset` in a buffer; `flushed` is when the guest flushed it, on the media clock.
 struct Staged {
+    number: u64,
     buffer: FrameBuffer,
     offset: usize,
     stride: usize,
@@ -310,56 +308,96 @@ impl Screens {
     }
 
     /// Sends the windows' keyboard and trackpad events to `input`.
+    /// `input` runs on a thread of its own, so the main thread never waits on the guest.
     pub fn on_input(&self, input: impl Fn(&[InputEvent]) + Send + 'static) {
-        *self.0.input.lock().unwrap() = Some(Box::new(input));
+        let (events, received) = mpsc::channel::<Vec<InputEvent>>();
+        thread::Builder::new()
+            .name("hypervisor-input".into())
+            .spawn(move || {
+                for events in received {
+                    input(&events);
+                }
+            })
+            .expect("an input thread");
+        *self.0.input.lock().unwrap() = Some(events);
     }
 
     fn input(&self, events: &[InputEvent]) {
         if let Some(input) = &*self.0.input.lock().unwrap() {
-            input(events);
+            let _ = input.send(events.to_vec());
         }
     }
 
-    /// Shows `frame` on display `index` at the next refresh: the GPU copies it from its buffer
-    /// into a drawable. While `FRAMES` frames wait for that, this waits, which paces the guest to
-    /// the display.
-    pub fn present(&self, index: usize, frame: Frame<'_, FrameBuffer>) {
+    /// Stages `frame` for display `index`'s next refresh and returns its number. It never waits:
+    /// the guest is paced by `after`, which holds each flush's answer until its frame is taken.
+    pub fn present(&self, index: usize, frame: Frame<'_, FrameBuffer>) -> u64 {
         let flushed = CACurrentMediaTime();
         let screen = &self.0.screens[index];
         let (width, height) = (frame.width as usize, frame.height as usize);
         let (stride, offset) = (frame.stride as usize, frame.offset as usize);
+        let mut mailbox = screen.mailbox.lock().unwrap();
+        mailbox.staged += 1;
+        let number = mailbox.staged;
         if matches!(frame.pixels, FrameBuffer::Buffer(_))
             && (stride < width * 4 || frame.pixels.len() < offset + stride * height)
         {
-            return;
+            return number;
         }
-        let mut pending = screen.pending.lock().unwrap();
-        while *pending >= FRAMES {
-            pending = screen.copied.wait(pending).unwrap();
-        }
-        *pending += 1;
-        drop(pending);
-        let buffer = frame.pixels.clone();
-        let screens = self.clone();
-        screen.presenter.exec_async(move || {
-            screens.show(
-                index,
-                Staged {
-                    buffer,
-                    offset,
-                    stride,
-                    width,
-                    height,
-                    flushed,
-                },
-            )
+        mailbox.frame = Some(Staged {
+            number,
+            buffer: frame.pixels.clone(),
+            offset,
+            stride,
+            width,
+            height,
+            flushed,
         });
+        screen.staged.notify_one();
+        number
+    }
+
+    /// Calls `then` once display `index` has taken frame `number`, or a later one: at once if it
+    /// has.
+    pub fn after(&self, index: usize, number: u64, then: impl FnOnce() + Send + 'static) {
+        let mut mailbox = self.0.screens[index].mailbox.lock().unwrap();
+        if mailbox.taken >= number || mailbox.frame.is_none() && mailbox.staged >= number {
+            drop(mailbox);
+            then();
+        } else {
+            mailbox.waiting.push((number, Box::new(then)));
+        }
+    }
+
+    /// Display `index`'s presenter: takes each newest frame, answers what waited for it, and
+    /// copies it into the layer's next drawable, which waits for the display to free one.
+    fn presenter(&self, index: usize) {
+        let screen = &self.0.screens[index];
+        loop {
+            let mut mailbox = screen.mailbox.lock().unwrap();
+            let staged = loop {
+                match mailbox.frame.take() {
+                    Some(staged) => break staged,
+                    None => mailbox = screen.staged.wait(mailbox).unwrap(),
+                }
+            };
+            mailbox.taken = staged.number;
+            let (ready, waiting) = std::mem::take(&mut mailbox.waiting)
+                .into_iter()
+                .partition(|(number, _)| *number <= staged.number);
+            mailbox.waiting = waiting;
+            drop(mailbox);
+            for (_, then) in ready {
+                then();
+            }
+            self.show(index, staged);
+        }
     }
 
     /// Copies the frame (a texture, or at `offset` in a buffer with rows `stride` bytes apart)
     /// into display `index`'s next drawable and presents it.
     fn show(&self, index: usize, staged: Staged) {
         let Staged {
+            number: _,
             buffer,
             offset,
             stride,
@@ -382,10 +420,10 @@ impl Screens {
         });
         let commands = self.0.queue.commandBuffer();
         let (Some(drawable), Some(commands)) = (screen.layer.nextDrawable(), commands) else {
-            return screen.done();
+            return;
         };
         let Some(blit) = commands.blitCommandEncoder() else {
-            return screen.done();
+            return;
         };
         let size = MTLSize {
             width,
@@ -429,13 +467,11 @@ impl Screens {
         });
         let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
         unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&shown)) };
-        let screens = self.clone();
         let copied = RcBlock::new(
             move |commands: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 if let Some(error) = unsafe { commands.as_ref() }.error() {
                     eprintln!("display {index}: Metal: {}", crate::message(&error));
                 }
-                screens.0.screens[index].done();
             },
         );
         unsafe { commands.addCompletedHandler(RcBlock::as_ptr(&copied)) };
@@ -491,9 +527,8 @@ pub fn run<T: Send + 'static>(
             layer,
             size: Mutex::new(size),
             resized: Mutex::new(None),
-            pending: Mutex::new(0),
-            copied: Condvar::new(),
-            presenter: DispatchQueue::new("hypervisor.present", DispatchQueueAttr::SERIAL),
+            mailbox: Mutex::default(),
+            staged: Condvar::new(),
             presented: Arc::default(),
         });
         windows.push(window);
@@ -503,10 +538,20 @@ pub fn run<T: Send + 'static>(
         screens,
         input: Mutex::new(None),
     }));
+    for index in 0..shared.0.screens.len() {
+        let screens = shared.clone();
+        thread::Builder::new()
+            .name(format!("hypervisor-display-{index}"))
+            .spawn(move || screens.presenter(index))
+            .expect("a presenter thread");
+    }
+    // Each pointer move reaches the guest as it happens.
+    NSEvent::setMouseCoalescingEnabled(false);
     for (window, screen) in windows.iter().zip(&shared.0.screens) {
         let view = InputView::new(mtm, shared.clone());
-        view.setWantsLayer(true);
+        // A layer-hosting view: the layer first, then `wantsLayer`, so AppKit leaves it alone.
         view.setLayer(Some(&screen.layer));
+        view.setWantsLayer(true);
         view.setAllowedTouchTypes(NSTouchTypeMask::Indirect);
         window.setContentView(Some(&view));
         window.makeFirstResponder(Some(&view));

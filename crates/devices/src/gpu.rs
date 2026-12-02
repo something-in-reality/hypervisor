@@ -96,6 +96,9 @@ pub enum Wait {
     },
     /// Unmapping `size` bytes at `offset` in the host-visible region.
     Unmap { offset: u64, size: u64 },
+    /// Display `display` taking frame `frame` for the screen: a flush is answered then, which
+    /// paces the guest to the display.
+    Shown { display: usize, frame: u64 },
 }
 
 /// The answer to a request: the bytes for its writable buffers, and when to give them.
@@ -243,7 +246,7 @@ pub struct Frame<'a, P> {
 }
 
 /// Shows a flushed frame of a scanout.
-type Present<P> = Box<dyn FnMut(usize, Frame<'_, P>)>;
+type Present<P> = Box<dyn FnMut(usize, Frame<'_, P>) -> u64>;
 
 pub struct Gpu<P: Pixels = Vec<u8>> {
     rutabaga: Rutabaga,
@@ -266,12 +269,13 @@ const NATIVE_SHARE_TEXTURE: u32 = 1 << 12;
 const PAGE: u64 = 16 << 10;
 
 impl<P: Pixels> Gpu<P> {
-    /// A device with one scanout per display and the Venus capset. `present` shows each flushed
-    /// frame of a scanout; `fence` is called, from the renderer's threads, for each signalled
-    /// fence.
+    /// A device with one scanout per display and the Venus capset. `present` takes each flushed
+    /// frame of a scanout and returns its number, by which the flush's answer waits for the
+    /// display (`Wait::Shown`); `fence` is called, from the renderer's threads, for each
+    /// signalled fence.
     pub fn new(
         displays: Vec<Display>,
-        present: impl FnMut(usize, Frame<'_, P>) + 'static,
+        present: impl FnMut(usize, Frame<'_, P>) -> u64 + 'static,
         fence: impl Fn(Fence) + Send + Sync + 'static,
     ) -> Result<Gpu<P>, Error> {
         let handler = RutabagaFenceHandler::new(move |f: RutabagaFence| {
@@ -547,12 +551,18 @@ impl<P: Pixels> Gpu<P> {
             }
             CMD_RESOURCE_FLUSH => {
                 let (c, _) = parse::<resource_flush>(body)?;
+                let mut reply = now(reply(RESP_OK_NODATA, hdr).as_bytes().to_vec());
                 for index in 0..self.scanouts.len() {
-                    if self.scanouts[index].shows(c.resource_id) {
-                        self.flushed(index);
+                    if self.scanouts[index].shows(c.resource_id)
+                        && let Some(frame) = self.flushed(index)
+                    {
+                        reply.wait = Wait::Shown {
+                            display: index,
+                            frame,
+                        };
                     }
                 }
-                nodata()
+                Ok(reply)
             }
             CMD_TRANSFER_TO_HOST_2D => {
                 let (c, _) = parse::<transfer_to_host_2d>(body)?;
@@ -783,8 +793,8 @@ impl<P: Pixels> Gpu<P> {
         Err(RESP_ERR_UNSPEC)
     }
 
-    /// Shows a flush of scanout `index`.
-    fn flushed(&mut self, index: usize) {
+    /// Hands a flush of scanout `index` to the display, and returns the frame's number.
+    fn flushed(&mut self, index: usize) -> Option<u64> {
         let Gpu {
             scanouts,
             images,
@@ -793,9 +803,7 @@ impl<P: Pixels> Gpu<P> {
             present,
             ..
         } = self;
-        if let Some(frame) = frame(scanouts[index], images, blobs, textures) {
-            present(index, frame);
-        }
+        frame(scanouts[index], images, blobs, textures).map(|frame| present(index, frame))
     }
 }
 
