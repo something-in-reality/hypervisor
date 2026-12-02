@@ -16,8 +16,9 @@ What each item means for the code is in its rustdoc.
   anything else running in the guest and of the network; a serial console when the session is down.
 - **Home**: the guest's home appears on the Mac at `~/<name>`, labelled with the guest's name, while
   the guest runs. Working files live there, on the guest's disk.
-- **Memory**: a guest has its configured memory and gives back what it does not use; two guests
-  share the Mac by rule, and macOS keeps two cores and a memory reserve.
+- **Memory**: a guest has its configured memory as its limit, changed live; memory it has touched
+  stays the guest's until it stops. Two guests share the Mac by rule, and macOS keeps two cores
+  and a memory reserve.
 - **Display**: a full-screen niri session at the panel's resolution, scale and refresh rate, with GPU
   acceleration and more than one display.
 - **Keyboard and trackpad**: every key, including Command, and trackpad gestures as gestures.
@@ -60,9 +61,16 @@ Host work
   ServerAliveInterval 15
 ```
 
-The machine has the Mac's cores less two and exactly its `memory`; a memory balloon returns what
-the guest frees. Stopping (`SIGTERM`) unmounts the guest's home and saves the machine; the next
+The machine has the Mac's cores less two and its `memory`, which a change to the file sets live
+through a memory balloon; that is the guest's limit, and memory the guest has touched is not
+returned to the Mac. Stopping (`SIGTERM`) unmounts the guest's home and saves the machine; the next
 `run` restores it.
+
+## History
+
+The guest records its CPU, memory, swap, disk and network each minute, kept seven days. `sar`
+reads it: `sar -u` CPU, `sar -r` memory, `sar -S` swap, `sar -d -p` disks, `sar -n DEV` network;
+`-s 14:00:00 -e 15:00:00` for a span, `-f /var/log/sa/saDD` for an earlier day.
 
 ## Install
 

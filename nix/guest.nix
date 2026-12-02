@@ -42,13 +42,17 @@ in
 
   config = lib.mkMerge [
     {
-      # The drivers of the vsock transport, virtiofs, the memory balloon and virtio-snd.
-      boot.initrd.availableKernelModules = [
-        "vmw_vsock_virtio_transport"
-        "virtiofs"
-        "virtio_balloon"
-        "virtio_snd"
-      ];
+      # The vsock transport's driver, loaded before the system's sockets start. virtiofs and
+      # virtio-snd load from the root by their modalias; the balloon's driver is built into the
+      # kernel.
+      boot.initrd.availableKernelModules = [ "vmw_vsock_virtio_transport" ];
+
+      # systemd-boot starts the default entry at once; a key held at start shows the menu.
+      boot.loader.timeout = lib.mkDefault 0;
+
+      # systemd-networkd takes the NAT's DHCP lease without dhcpcd's ARP probe of the offered
+      # address, which held the lease about 5 s.
+      networking.useNetworkd = lib.mkDefault true;
 
       # A stop from the Mac is the ACPI power button (PNP0C0C, signalled through the PL061 GPIO
       # ARMH0061): logind powers off on it even when a session holds an inhibitor. The hypervisor
@@ -89,6 +93,15 @@ in
       '';
       services.fstrim.enable = false;
 
+      # A history of CPU, memory, swap, disk and network: sysstat's sadc samples each minute, disks
+      # included, into /var/log/sa, which keeps seven days; `sar` reads it.
+      services.sysstat = {
+        enable = lib.mkDefault true;
+        collect-frequency = lib.mkDefault "*:*:00";
+        collect-args = lib.mkDefault "-S DISK 1 1";
+      };
+      environment.systemPackages = lib.mkIf config.services.sysstat.enable [ pkgs.sysstat ];
+
       # The system's sshd, its configuration and its host keys serve the vsock sessions.
       services.openssh.enable = lib.mkDefault true;
 
@@ -96,7 +109,8 @@ in
       systemd.generators.systemd-ssh-generator = "/dev/null";
 
       # sshd on vsock port 22: one `sshd -i` per connection, after the host keys exist, depending
-      # on nothing else in the guest.
+      # on nothing else in the guest. A switch leaves running connections alone, so a changed
+      # template applies to the next connection.
       systemd.sockets.hypervisor-ssh = {
         description = "SSH on vsock";
         wantedBy = [ "sockets.target" ];
@@ -108,6 +122,7 @@ in
       };
       systemd.services."hypervisor-ssh@" = {
         description = "SSH per-connection daemon on vsock";
+        restartIfChanged = false;
         wants = [ "sshd-keygen.service" ];
         after = [ "sshd-keygen.service" ];
         path = [ sshd.package ];
@@ -264,14 +279,25 @@ in
         };
       };
 
+      # smbd listens on loopback alone, so it starts without waiting for the network. A switch
+      # reloads it (smb.conf read again, connections kept) instead of restarting it, which would end
+      # the Mac's mount; a new smbd binary runs from the next boot.
+      systemd.services.samba-smbd = {
+        after = lib.mkForce [ "network.target" ];
+        wants = lib.mkForce [ ];
+        reloadIfChanged = true;
+      };
+
       # vsock port 445 proxied to smbd on 127.0.0.1:445.
       systemd.sockets.hypervisor-home = {
         description = "SMB home export on vsock";
         wantedBy = [ "sockets.target" ];
         listenStreams = [ "vsock::445" ];
       };
+      # A switch leaves the running proxy, and with it the Mac's connection, alone.
       systemd.services.hypervisor-home = {
         description = "SMB home export on vsock";
+        restartIfChanged = false;
         requires = [ "samba-smbd.service" ];
         after = [ "samba-smbd.service" ];
         serviceConfig.ExecStart = "${config.systemd.package}/lib/systemd/systemd-socket-proxyd 127.0.0.1:445";

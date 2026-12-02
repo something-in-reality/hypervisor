@@ -4,6 +4,9 @@
 > interface changed: `github:something-in-reality/hypervisor?rev=<commit>`.
 >
 > Interface changes since the first draft, newest first:
+> - 2026-12-02 19:40: the agent's plist sets `ExitTimeOut = 60`, not no `ExitTimeOut`: an agent
+>   without the key gets launchd's default, 5 s (`exit timeout = 5` in `launchctl print`), and a
+>   SIGKILL 5 s after SIGTERM cuts the guest's power mid-save. Add `ProcessType = Interactive`.
 > - 2026-12-02 14:15: one change for belmont's Mac module, and guest module changes. launchd
 >   lowers `ExitTimeOut` above 60 to 60 (an agent loaded with 120 prints `exit timeout = 60`, and
 >   on 13:18:39 sent SIGKILL 60 s after SIGTERM): drop `ExitTimeOut = 120` from the agent's plist,
@@ -141,8 +144,9 @@ The binary every command below names is
    and `control.sock` there.
 2. **One launchd agent** in the owner's login session (`gui/<uid>`, not a daemon):
    `ProgramArguments` = [`~/Applications/Hypervisor.app/Contents/MacOS/hypervisor`, `run`, `<file>`],
-   `RunAtLoad`, `KeepAlive.PathState.<directory>/disk.raw`, no `ExitTimeOut` (launchd lowers any
-   value above 60 to 60, and a stop ends within 50 s),
+   `RunAtLoad`, `KeepAlive.PathState.<directory>/disk.raw`, `ExitTimeOut = 60` (launchd lowers any
+   value above 60 to 60, an agent without the key gets 5 s, and a stop ends within 50 s),
+   `ProcessType = Interactive` (without it launchd applies light resource limits to the job),
    `StandardErrorPath` `<directory>/hypervisor.log` (all of its logging is standard error).
    - SIGTERM (launchd's stop): the home is unmounted, the machine state is saved, exit 0; the
      next start restores it, so replacing the app and `launchctl kickstart -k` keeps the guest's
@@ -161,7 +165,8 @@ The binary every command below names is
    export on vsock 445, as the share named for `networking.hostName`, which must equal `name`.
    The sshd is the unit `hypervisor-ssh@` behind `hypervisor-ssh.socket` (`Accept=yes`, the
    connection on standard input); overriding its `ExecStart` with another `sshd -i` is a supported
-   use, and the module can take the command as an option instead if that reads better: ask.
+   use, and the module can take the command as an option instead if that reads better: ask. A
+   switch that changes the unit leaves running sessions alone (`restartIfChanged = false`).
 4. **ssh on the Mac**, in place of the relay:
 
    ```
@@ -174,7 +179,9 @@ The binary every command below names is
    `connect <file> [port]` joins its standard streams to that vsock port in the guest (default
    22) and fails with one line on standard error when the guest does not run or does not answer.
    `ServerAliveInterval` ends a session to a guest that panicked or was reset; a vsock connection
-   to it does not close by itself.
+   to it does not close by itself. The hypervisor's log has one line per ended connection:
+   `a connection to port 22 ended after <s> s: ssh closed it | the guest closed it |
+   \`hypervisor connect\` ended without closing it`.
 5. **Optional**: `hypervisor plan <candidate file>` prints one line per changed property,
    `<property> <old> -> <new> live|at restart|reduced: …|refused: …` (nothing when nothing changes;
    `<name> starts` when the guest does not run) and exits 1 when something is refused. Any

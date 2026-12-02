@@ -28,8 +28,8 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   tags sha256(path)[0..36], memory default (the Mac's less 2 GiB).
 - Host↔guest is virtio-vsock only, dialled by the hypervisor: 22 sshd, 1024 agent, 1025 input,
   1026 session clipboard, 445 the home over SMB; `[[forward]]` reaches any other port.
-- Stop (SIGTERM) ends within 50 s, because launchd caps `ExitTimeOut` at 60 s and then sends
-  SIGKILL: the home is unmounted; if the file's hardware matches the running machine and there is
+- Stop (SIGTERM) ends within 50 s, because launchd caps `ExitTimeOut` at 60 s (the agent sets 60;
+  without the key launchd allows 5 s) and then sends SIGKILL: the home is unmounted; if the file's hardware matches the running machine and there is
   no nested virtualization, the guest is synced and its state saved (restored once, only if the
   hardware record and the disk's inode, size and mtime match); otherwise the power button is
   pressed and a guest that has not powered off by 45 s is stopped by force, logged `FORCED STOP`.
@@ -39,6 +39,13 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   The guest sends no discards: under caching `automatic` the framework handed a running guest
   wrong data after resizes and a 59 GiB fstrim (2026-12-02, dev panicked); not reproduced under
   `cached`, not pinned.
+- A guest switch leaves ssh sessions and the home's SMB connection alone: switch-to-configuration
+  otherwise stops every changed socket-activated service with its socket, and restarts smbd.
+  `hypervisor-ssh@` (belmont sets its `ExecStart`, so every belmont release changes it) and
+  `hypervisor-home` have `restartIfChanged = false`; `samba-smbd` has `reloadIfChanged = true`
+  (SIGHUP, connections kept; a new binary runs from the next boot).
+- The home's mount is checked each tick while held: one the Mac no longer lists is unmounted and
+  mounted again (`home::step`).
 - Memory: the balloon target is the limit; nothing returns a guest's touched memory to the Mac on
   macOS 27.
 
@@ -50,6 +57,15 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   at most two builds at once).
 - Tests are in-process Rust tests of logic: config, plans, protocol framing, device state machines,
   input mapping. macOS-only units run on the Mac with `cargo test -p vz`.
+- One quiet benchmark, the same clean release build of nixpkgs' ripgrep source with nixpkgs'
+  toolchain, run unchanged on the Mac and in a guest with nothing else running:
+  ```sh
+  repo=~/code/hypervisor
+  src=$(nix build --inputs-from $repo --no-link --print-out-paths nixpkgs#ripgrep.src)
+  dir=$(mktemp -d) && cp -R "$src"/. "$dir" && chmod -R u+w "$dir" && cd "$dir" && uptime
+  nix shell --inputs-from $repo nixpkgs#hyperfine -c nix develop --inputs-from $repo nixpkgs#ripgrep \
+    -c sh -c 'cargo fetch --locked && hyperfine --runs 3 --prepare "cargo clean" "cargo build --release --locked --offline"'
+  ```
 - Mac (aarch64-darwin), one clone: `/Users/dyl/code/hypervisor`, updated with
   `git pull /Users/dyl/dev/code/hypervisor <branch>` (dev's checkout over SMB). A scratch build:
   `nix run .#install -- --identity /tmp/hv/identity --destination /tmp/hv --identifier local.hypervisor.scratch`.
