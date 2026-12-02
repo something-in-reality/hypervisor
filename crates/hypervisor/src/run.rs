@@ -468,8 +468,7 @@ impl Guest {
             clipboard.connect(&self.machine);
         }
 
-        let port = self.smb.address().map(|address| address.port());
-        self.mount.tick(wanted, answered, port);
+        self.mount.tick(wanted, answered, &self.smb);
     }
 
     /// Listens for each forward in `wanted` and closes the others.

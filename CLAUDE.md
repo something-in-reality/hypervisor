@@ -54,8 +54,9 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
   `hypervisor-ssh@` (locket sets its `ExecStart`, so every locket release changes it) and
   `hypervisor-home` have `restartIfChanged = false`; `samba-smbd` has `reloadIfChanged = true`
   (SIGHUP, connections kept; a new binary runs from the next boot).
-- The home's mount is checked each tick while held: one the Mac no longer lists is unmounted and
-  mounted again (`home::Mount`).
+- The home's mount is held to be there while the SMB forward carries a connection, which is the
+  mount's own. Once it carries none the Mac's listing is asked each tick (`/sbin/mount`): a mount
+  it no longer lists is unmounted and mounted again (`home::Mount`).
 - Memory: the balloon target is the limit; nothing returns a guest's touched memory to the Mac on
   macOS 27.
 

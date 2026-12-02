@@ -7,6 +7,8 @@ use std::process::{Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::forward::Forward;
+
 /// How long `mount_smbfs` may take.
 const MOUNT: Duration = Duration::from_secs(10);
 /// How long `mount` and `umount` may take.
@@ -86,16 +88,22 @@ pub struct Mount {
 impl Mount {
     /// Brings the mount to `wanted`, the home the configuration asks for, logging what changes.
     ///
-    /// The home is mounted through the SMB forward at `port` once the guest's agent has
-    /// `answered`, and not while a mount that timed out backs off (`backoff`). A mount the Mac
-    /// no longer lists, as after the guest's smbd restarted, is unmounted, and the next tick
-    /// mounts it again.
-    pub fn tick(&mut self, wanted: Option<Home>, answered: bool, port: Option<u16>) {
+    /// The home is mounted through `smb`, the forward to the guest's SMB server, once the
+    /// guest's agent has `answered`, and not while a mount that timed out backs off (`backoff`).
+    ///
+    /// A mount is held to be there while `smb` carries a connection, which is the mount's own.
+    /// Once it carries none, as after the guest's smbd restarted, the Mac's listing is asked
+    /// (`Home::mounted`); a mount it no longer lists is unmounted, and the next tick mounts it
+    /// again.
+    pub fn tick(&mut self, wanted: Option<Home>, answered: bool, smb: &Forward) {
         if wanted.is_none() {
             self.retry = None;
         }
         let waiting = self.retry.is_some_and(|next| Instant::now() < next);
-        let listed = self.held.as_ref().map(Home::mounted);
+        let listed = self
+            .held
+            .as_ref()
+            .map(|home| smb.carried() > 0 || home.mounted());
         match step(wanted.is_some(), listed, answered && !waiting) {
             Step::Keep => {}
             Step::Unmount => {
@@ -108,8 +116,8 @@ impl Mount {
                 self.unmount();
             }
             Step::Mount => {
-                if let (Some(home), Some(port)) = (wanted, port) {
-                    self.mount(home, port);
+                if let (Some(home), Some(address)) = (wanted, smb.address()) {
+                    self.mount(home, address.port());
                 }
             }
         }
@@ -279,8 +287,11 @@ fn said(status: &ExitStatus, stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::net::TcpStream;
+    use std::os::unix::net::UnixStream;
 
     use super::*;
+    use crate::forward::{self, Listen};
 
     fn arguments(command: &Command) -> Vec<&OsStr> {
         command.get_args().collect()
@@ -361,6 +372,16 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.path().join("file")).unwrap(), "kept");
     }
 
+    /// A forward on a loopback port to a guest that closes each connection when its client does.
+    fn smb() -> Forward {
+        forward::serve(Listen::Tcp("127.0.0.1:0".parse().unwrap()), || {
+            let (ours, mut guest) = UnixStream::pair()?;
+            thread::spawn(move || io::copy(&mut guest, &mut io::sink()));
+            Ok(ours)
+        })
+        .unwrap()
+    }
+
     #[test]
     fn a_tick_mounts_once_the_guest_answers_and_holds_a_refusal() {
         let dir = tempfile::tempdir().unwrap();
@@ -369,22 +390,57 @@ mod tests {
             point: dir.path().to_owned(),
             share: "dev".into(),
         };
+        let smb = smb();
         let mut mount = Mount::default();
-        mount.tick(None, true, Some(40445));
-        mount.tick(Some(home.clone()), false, Some(40445));
-        mount.tick(Some(home.clone()), true, None);
+        mount.tick(None, true, &smb);
+        mount.tick(Some(home.clone()), false, &smb);
         assert_eq!(mount.refused, None);
-        mount.tick(Some(home.clone()), true, Some(40445));
+        mount.tick(Some(home.clone()), true, &smb);
         let refused = mount.refused.clone().unwrap();
         assert!(refused.contains("holds files"), "{refused}");
         assert_eq!((&mount.held, mount.retry), (&None, None));
         // The same refusal next tick is the one already logged; a point that holds files is
         // tried again at once.
-        mount.tick(Some(home), true, Some(40445));
+        mount.tick(Some(home), true, &smb);
         assert_eq!(mount.refused, Some(refused));
         assert_eq!(mount.retry, None);
         mount.unmount();
         assert_eq!(fs::read_to_string(dir.path().join("file")).unwrap(), "kept");
+    }
+
+    /// The listing, a spawned `/sbin/mount`, is asked only once the mount's connection is gone.
+    /// This machine lists no such mount, so a held mount lasts exactly as long as the forward
+    /// carries a connection.
+    #[test]
+    fn a_held_mount_is_there_while_its_connection_is_carried() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home {
+            point: dir.path().join("dev"),
+            share: "dev".into(),
+        };
+        assert!(!home.mounted());
+        let smb = smb();
+        let mut mount = Mount {
+            held: Some(home.clone()),
+            ..Mount::default()
+        };
+        let connection = TcpStream::connect(smb.address().unwrap()).unwrap();
+        let asked = Instant::now();
+        while smb.carried() == 0 {
+            assert!(asked.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
+        for _ in 0..3 {
+            mount.tick(Some(home.clone()), true, &smb);
+            assert_eq!(mount.held, Some(home.clone()));
+        }
+        drop(connection);
+        while smb.carried() != 0 {
+            assert!(asked.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
+        mount.tick(Some(home.clone()), true, &smb);
+        assert_eq!(mount.held, None);
     }
 
     #[test]

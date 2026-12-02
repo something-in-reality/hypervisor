@@ -8,7 +8,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 
 use rustix::io::Errno;
@@ -25,6 +25,16 @@ pub enum Listen {
 /// connections already carried stay until either side closes.
 pub struct Forward {
     listener: Listener,
+    carried: Arc<AtomicUsize>,
+}
+
+/// One carried connection, counted from its dial until both directions have ended.
+struct Carried(Arc<AtomicUsize>);
+
+impl Drop for Carried {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Listens at `listen` and carries each accepted connection, both directions with half-close, to
@@ -34,17 +44,20 @@ pub fn serve<Guest: AsFd + Send + Sync + 'static>(
     dial: impl Fn() -> io::Result<Guest> + Send + Sync + 'static,
 ) -> io::Result<Forward> {
     let dial = Arc::new(dial);
+    let carried = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&carried);
     let listener = Listener::new(listen, move |client| {
-        let dial = Arc::clone(&dial);
+        let (dial, count) = (Arc::clone(&dial), Arc::clone(&count));
         thread::spawn(move || {
             let Ok(guest) = dial() else { return };
-            let ends = Arc::new((client, guest));
+            count.fetch_add(1, Ordering::SeqCst);
+            let ends = Arc::new((client, guest, Carried(count)));
             let reverse = Arc::clone(&ends);
             thread::spawn(move || copy(&reverse.1, &reverse.0));
             copy(&ends.0, &ends.1);
         });
     })?;
-    Ok(Forward { listener })
+    Ok(Forward { listener, carried })
 }
 
 impl Forward {
@@ -54,6 +67,11 @@ impl Forward {
             Listen::Unix(_) => None,
             Listen::Tcp(address) => Some(address),
         }
+    }
+
+    /// How many connections are carried now.
+    pub fn carried(&self) -> usize {
+        self.carried.load(Ordering::SeqCst)
     }
 }
 
@@ -220,6 +238,36 @@ mod tests {
         assert!(received == data);
     }
 
+    /// Waits for `forward` to carry `count` connections.
+    fn carries(forward: &Forward, count: usize) {
+        let asked = std::time::Instant::now();
+        while forward.carried() != count {
+            assert!(asked.elapsed() < std::time::Duration::from_secs(5));
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn carried_connections_are_counted_until_both_sides_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (forward, path, guests) = forward(dir.path());
+        assert_eq!(forward.carried(), 0);
+        let first = UnixStream::connect(&path).unwrap();
+        let first_guest = guests.recv().unwrap();
+        let second = UnixStream::connect(&path).unwrap();
+        let second_guest = guests.recv().unwrap();
+        carries(&forward, 2);
+        // Half closed is still carried: the guest may answer.
+        first.shutdown(Shutdown::Write).unwrap();
+        thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(forward.carried(), 2);
+        drop(first_guest);
+        carries(&forward, 1);
+        drop((second, second_guest));
+        carries(&forward, 0);
+        drop(first);
+    }
+
     #[test]
     fn dial_failure_closes_the_client() {
         let dir = tempfile::tempdir().unwrap();
@@ -231,6 +279,7 @@ mod tests {
         let mut client = UnixStream::connect(&path).unwrap();
         let mut received = Vec::new();
         assert_eq!(client.read_to_end(&mut received).unwrap(), 0);
+        assert_eq!(_forward.carried(), 0);
     }
 
     #[test]
