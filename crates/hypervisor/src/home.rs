@@ -22,6 +22,26 @@ pub enum Error {
     TimedOut(PathBuf),
 }
 
+/// What a tick does with the guest's home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Keep,
+    Mount,
+    /// Unmount the mount this run made: the configuration no longer wants it, or the Mac no
+    /// longer lists it, and the next tick mounts it again.
+    Unmount,
+}
+
+/// The tick's step, from whether the configuration wants the home, whether this run holds a
+/// mount (`Some`) and whether the Mac lists it, and whether a mount may start now.
+pub fn step(wanted: bool, held: Option<bool>, ready: bool) -> Step {
+    match (wanted, held) {
+        (false, Some(_)) | (true, Some(false)) => Step::Unmount,
+        (true, None) if ready => Step::Mount,
+        _ => Step::Keep,
+    }
+}
+
 /// The mount of the guest's home at a mount point on the Mac.
 pub struct Home {
     /// `~/<name>`
@@ -152,6 +172,26 @@ mod tests {
 
     fn arguments(command: &Command) -> Vec<&OsStr> {
         command.get_args().collect()
+    }
+
+    #[test]
+    fn step_follows_the_configuration_and_the_listing() {
+        for (wanted, held, ready, expected) in [
+            (true, None, true, Step::Mount),
+            (true, None, false, Step::Keep),
+            (true, Some(true), true, Step::Keep),
+            (true, Some(false), true, Step::Unmount),
+            (true, Some(false), false, Step::Unmount),
+            (false, Some(true), true, Step::Unmount),
+            (false, Some(false), false, Step::Unmount),
+            (false, None, true, Step::Keep),
+        ] {
+            assert_eq!(
+                step(wanted, held, ready),
+                expected,
+                "{wanted} {held:?} {ready}"
+            );
+        }
     }
 
     #[test]

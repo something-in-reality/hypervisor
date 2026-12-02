@@ -567,35 +567,51 @@ impl Guest {
             clipboard.connect(&self.machine);
         }
 
-        // The home follows the configuration, once the guest answers.
-        if self.mounted.is_some() && wanted.is_none() {
-            self.unmount();
-        }
-        // After a mount timed out, as when macOS waits for the owner to allow access to network
-        // volumes, the next waits 60 s, then 5 minutes each.
+        // The home follows the configuration once the guest answers, and a mount the Mac no
+        // longer lists, as after the guest's smbd restarted, is mounted again. After a mount timed
+        // out, as when macOS waits for the owner to allow access to network volumes, the next
+        // waits 60 s, then 5 minutes each.
         let waiting = self.backoff.is_some_and(|next| Instant::now() < next);
-        if let (None, Some(share), true, Some(address), false) =
-            (&self.mounted, wanted, answered, self.smb.address(), waiting)
-        {
-            let home = Home { point, share };
-            let result = home.mount(address.port());
-            self.backoff = match (&result, self.backoff) {
-                (Err(home::Error::TimedOut(_)), None) => Some(Instant::now() + BACKOFF[0]),
-                (Err(home::Error::TimedOut(_)), Some(_)) => Some(Instant::now() + BACKOFF[1]),
-                _ => None,
-            };
-            match result {
-                Ok(()) => {
-                    eprintln!("mounted the guest's home at `{}`", home.point.display());
-                    self.mounted = Some(home);
-                    self.refused = None;
+        let held = self.mounted.as_ref().map(Home::mounted);
+        match home::step(wanted.is_some(), held, answered && !waiting) {
+            home::Step::Keep => {}
+            home::Step::Unmount => {
+                if wanted.is_some() {
+                    eprintln!(
+                        "the guest's home at `{}` is no longer mounted",
+                        point.display()
+                    );
                 }
-                Err(error) => {
-                    let message = error.to_string();
-                    if self.refused.as_ref() != Some(&message) {
-                        eprintln!("{message}");
-                        self.refused = Some(message);
-                    }
+                self.unmount();
+            }
+            home::Step::Mount => {
+                if let (Some(share), Some(address)) = (wanted, self.smb.address()) {
+                    self.mount(Home { point, share }, address.port());
+                }
+            }
+        }
+    }
+
+    /// Mounts the guest's home through the SMB forward's `port`, logging the result, and a
+    /// failure once until it changes.
+    fn mount(&mut self, home: Home, port: u16) {
+        let result = home.mount(port);
+        self.backoff = match (&result, self.backoff) {
+            (Err(home::Error::TimedOut(_)), None) => Some(Instant::now() + BACKOFF[0]),
+            (Err(home::Error::TimedOut(_)), Some(_)) => Some(Instant::now() + BACKOFF[1]),
+            _ => None,
+        };
+        match result {
+            Ok(()) => {
+                eprintln!("mounted the guest's home at `{}`", home.point.display());
+                self.mounted = Some(home);
+                self.refused = None;
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if self.refused.as_ref() != Some(&message) {
+                    eprintln!("{message}");
+                    self.refused = Some(message);
                 }
             }
         }
