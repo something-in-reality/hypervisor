@@ -1,9 +1,7 @@
 # Evidence
 
-What SPEC.md's decisions rest on. It covers the macOS 27.0 SDK headers, the probes run on the owner's
-Mac on 2026-12-01, the guest as measured that day, and where the two earlier studies
-(`201-firefox-gpu.md` and `202-embedded-hypervisor.md`) are contradicted. SPEC.md cites sections
-by letter.
+What SPEC.md's decisions rest on: the macOS 27.0 SDK headers, probes and measurements on the
+owner's Mac. SPEC.md cites sections by letter.
 
 ## A. What Virtualization.framework allows while a guest runs
 
@@ -207,34 +205,6 @@ under a load of 9 to 16, so they are pessimistic.
   `git status` 35 ms against 7 ms.
 - Memory: the guest is fixed at 14 GiB. Five parallel Rust builds nearly exhausted it while the Mac
   kept about 4 GiB.
-
-## E. Earlier studies against the SDK
-
-- 202 says "the owner's Mac is on macOS 26". It runs macOS 27.2.1, so the macOS 27 APIs are
-  available now.
-- 202 says that saving VZ machine state works for Linux guests "only in some cases (… unsupported
-  graphics device)". On macOS 27, save-and-restore validation accepts virtio-gpu, virtiofs, sound,
-  balloon, vsock, NAT, the SPICE port and XHCI, and a running Linux guest was saved and restored
-  into a new process. That the save file is opaque stays true. Restoring on another Mac is still
-  unverified, and this specification does not need it.
-- 202 lists `VZCustomVirtioDevice` with `queue(at:)`, `guestMemoryMapping`, `sharedMemoryRegions` and
-  `negotiatedFeatures`. That is confirmed. The SDK adds:
-  - the device is a PCI device (class and subclass are required);
-  - at most one shared memory region per device;
-  - the delegate runs in the hypervisor's process;
-  - devices take part in save and restore only through `supportsSaveRestore` and the delegate's
-    save and restore methods.
-- 202 says vmnet "needs root or the restricted `com.apple.vm.networking` entitlement". The macOS 26
-  `vmnet_network_create` worked unprivileged with only `com.apple.security.virtualization` under an
-  ad-hoc signature. It failed under an untrusted certificate.
-- 202 proposes virtio-mem for a memory range. VZ has no hot-add, and a custom virtio-mem device
-  cannot give the guest the device-memory region Linux's driver expects. This specification raises
-  the ceiling to the Mac's maximum and uses the balloon instead.
-- 201 says that VZ's graphics device "exposes only display count and size". More precisely: one
-  scanout per device, several devices allowed, live resize, and no 3D.
-- 201 says Rosetta needs a 4 KiB-page guest. `dev` has 4 KiB pages, and Rosetta is installed.
-- The problem statement says the guest's disk has "no discard". The device advertises discard; what
-  is unverified is whether the image file shrinks (SPEC R9.3).
 
 ## F. What belmont's guest script does today, and where each part goes
 
