@@ -63,6 +63,9 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   inside it shows 19 of 19 frames, the first after 7 to 9 ms. The layer has three drawables,
   as macOS returns the one last shown only at the next refresh. A panel of a fixed rate has no
   slow refresh to wait for.
+- `HYPERVISOR_OVERLAY=1` shows each second's frames over the picture's bottom left corner
+  (frames/s, frame time, flush to screen, GPU queue, key to flush) and logs every second, for
+  looking at a scratch guest.
 - `HYPERVISOR_RECORD=<file>` records what the presenters see (input, flushes, waits for a
   drawable, frames on the screen) a line an event; `core::display::replay` replays a recording
   against a model of the display in tests, on Linux.

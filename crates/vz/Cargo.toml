@@ -153,6 +153,7 @@ objc2-virtualization = { version = "0.3", default-features = false, features = [
 ] }
 objc2-core-graphics = { version = "0.3", optional = true, default-features = false, features = [
     "std",
+    "CGColor",
     "CGColorSpace",
     "CGDataProvider",
     "CGDirectDisplay",
@@ -190,5 +191,6 @@ objc2-quartz-core = { version = "0.3", optional = true, default-features = false
     "CADisplayLink",
     "CAFrameRateRange",
     "CAMetalLayer",
+    "CATextLayer",
     "CATransaction",
 ] }

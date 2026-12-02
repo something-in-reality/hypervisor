@@ -127,7 +127,7 @@ impl fmt::Display for Samples {
     }
 }
 
-/// How long a window of frames ran before its [`Report`].
+/// How long a window of frames runs before its [`Report`], unless [`Frames::every`] says.
 const WINDOW: f64 = 5.0;
 
 /// A pause between flushes after which a frame stands alone: macOS reports a frame as presented
@@ -149,6 +149,8 @@ pub struct Frames {
     unshown: u64,
     /// Frames counted as presented.
     counted: u64,
+    /// The seconds a window runs before its report, if not [`WINDOW`].
+    every: Option<f64>,
 }
 
 /// A window of presented frames; times are `mean/max` in milliseconds.
@@ -169,6 +171,24 @@ pub struct Report {
     pub copy: Samples,
     /// From a frame's flush to the screen.
     pub screen: Samples,
+}
+
+impl Report {
+    /// The window as a few short lines, for a readout over the picture.
+    pub fn readout(&self) -> String {
+        let rate = f64::from(self.frames) / self.seconds;
+        let mut text = format!(
+            "{rate:.0} frames/s  {:.1} ms a frame, longest {:.0} ms\nflush to screen {} ms  GPU queue {} ms",
+            1e3 / rate.max(1e-9),
+            self.longest * 1e3,
+            self.screen,
+            self.queued,
+        );
+        if self.key.count() > 0 {
+            text += &format!("\nkey to flush {} ms", self.key);
+        }
+        text
+    }
 }
 
 impl fmt::Display for Report {
@@ -199,6 +219,14 @@ impl fmt::Display for Report {
 }
 
 impl Frames {
+    /// Frames whose windows report every `seconds`.
+    pub fn every(seconds: f64) -> Self {
+        Self {
+            every: Some(seconds),
+            ..Self::default()
+        }
+    }
+
     /// A key went down at `now`: the next frame flushed is its answer.
     pub fn pressed(&mut self, now: f64) {
         self.pressed = Some(now);
@@ -253,7 +281,7 @@ impl Frames {
         self.counted += 1;
         self.window.screen.add(time - flushed);
         let seconds = time - self.since;
-        (seconds >= WINDOW).then(|| Report {
+        (seconds >= self.every.unwrap_or(WINDOW)).then(|| Report {
             frames: self.window.screen.count() - 1,
             seconds,
             ..std::mem::take(&mut self.window)
@@ -456,6 +484,25 @@ mod tests {
         assert!((report.queued.max() - 2.0).abs() < 1e-6);
         assert!((report.copy.mean() - 1.0).abs() < 1e-6);
         assert_eq!(report.key.count(), 0);
+    }
+
+    #[test]
+    fn a_readout_is_a_few_short_lines() {
+        let mut frames = Frames::every(1.0);
+        frames.pressed(0.99);
+        let report = (0..=121)
+            .find_map(|frame| {
+                let time = 1.0 + f64::from(frame) / 120.0;
+                frames.flushed(time);
+                frames.presented(time, time + 0.009)
+            })
+            .expect("a report after a second");
+        assert_eq!(
+            report.readout(),
+            "120 frames/s  8.3 ms a frame, longest 8 ms\n\
+             flush to screen 9.0/9.0 ms  GPU queue 0.0/0.0 ms\n\
+             key to flush 10.0/10.0 ms"
+        );
     }
 
     #[test]

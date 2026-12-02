@@ -12,15 +12,16 @@ use hypervisor_core::display::{DRAWABLES, Event, Frames, Mailbox};
 use hypervisor_devices::gpu::{Frame, Pixels};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_core_foundation::CGSize;
-use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{CGColor, CGColorSpace, kCGColorSpaceSRGB};
+use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLOrigin, MTLPixelFormat,
     MTLResourceOptions, MTLSize, MTLTexture,
 };
 use objc2_quartz_core::{
-    CACurrentMediaTime, CAMetalDrawable, CAMetalLayer, CATransaction, kCAFilterLinear,
+    CACurrentMediaTime, CAMetalDrawable, CAMetalLayer, CATextLayer, CATransaction, kCAFilterLinear,
     kCAFilterNearest,
 };
 
@@ -169,11 +170,15 @@ pub(super) struct Presenter {
     /// Signalled when a frame is staged.
     staged: Condvar,
     frames: Mutex<Frames>,
+    /// The readout over the picture's bottom left corner, with `HYPERVISOR_OVERLAY` set: each
+    /// second's frames, for looking at a scratch guest.
+    overlay: Option<Retained<CATextLayer>>,
 }
 
 #[expect(
     unsafe_code,
-    reason = "Metal command queues and CAMetalLayer's drawables are thread-safe"
+    reason = "Metal command queues and CAMetalLayer's drawables are thread-safe, and layers \
+              change in transactions on any thread"
 )]
 unsafe impl Send for Presenter {}
 #[expect(
@@ -198,13 +203,31 @@ impl Presenter {
         layer.setMaximumDrawableCount(DRAWABLES);
         layer.setOpaque(true);
         layer.setContentsScale(scale);
+        let overlay = std::env::var_os("HYPERVISOR_OVERLAY").map(|_| {
+            let text = CATextLayer::new();
+            text.setFrame(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(460.0, 58.0),
+            ));
+            text.setContentsScale(scale);
+            text.setFontSize(14.0);
+            text.setForegroundColor(Some(&CGColor::new_srgb(1.0, 1.0, 1.0, 1.0)));
+            text.setBackgroundColor(Some(&CGColor::new_srgb(0.0, 0.0, 0.0, 0.7)));
+            layer.addSublayer(&text);
+            text
+        });
+        let frames = match overlay {
+            Some(_) => Frames::every(1.0),
+            None => Frames::default(),
+        };
         let presenter = Arc::new(Self {
             index,
             layer,
             queue,
             mailbox: Mutex::default(),
             staged: Condvar::new(),
-            frames: Mutex::default(),
+            frames: Mutex::new(frames),
+            overlay,
         });
         let thread = Arc::clone(&presenter);
         crate::qos::interactive(&format!("hypervisor-display-{index}"), move || thread.run())
@@ -474,6 +497,15 @@ impl Presenter {
         }
         if let Some(report) = report {
             eprintln!("display {index}: {report}");
+            if let Some(overlay) = &self.overlay {
+                // A transaction of its own, as this thread has no run loop.
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                // A string, which a text layer takes.
+                unsafe { overlay.setString(Some(&NSString::from_str(&report.readout()))) };
+                CATransaction::commit();
+                CATransaction::flush();
+            }
         }
     }
 
