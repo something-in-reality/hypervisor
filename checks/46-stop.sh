@@ -25,7 +25,9 @@ HOME=$HV_HOME /bin/sh -c '"$0" run "$1" & echo $! >"$2/pid"; wait $!; echo $? >"
   "$HV" "$CFG" "$RUN" </dev/null >>"$RUN/hypervisor.log" 2>&1 &
 wait_for 5 test -s "$RUN/pid"
 sleep 1
-early=$(elapsed stop) || true
+began=$(milliseconds)
+stop || true
+early=$(calc "($(milliseconds) - $began) / 1000")
 loud=$(grep -c 'FORCED STOP' "$RUN/hypervisor.log" || true)
 grep 'FORCED STOP' "$RUN/hypervisor.log" | tail -n 1 || true
 write_config
