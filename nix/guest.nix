@@ -96,7 +96,8 @@ in
       systemd.generators.systemd-ssh-generator = "/dev/null";
 
       # sshd on vsock port 22: one `sshd -i` per connection, after the host keys exist, depending
-      # on nothing else in the guest.
+      # on nothing else in the guest. A switch leaves running connections alone, so a changed
+      # template applies to the next connection.
       systemd.sockets.hypervisor-ssh = {
         description = "SSH on vsock";
         wantedBy = [ "sockets.target" ];
@@ -108,6 +109,7 @@ in
       };
       systemd.services."hypervisor-ssh@" = {
         description = "SSH per-connection daemon on vsock";
+        restartIfChanged = false;
         wants = [ "sshd-keygen.service" ];
         after = [ "sshd-keygen.service" ];
         path = [ sshd.package ];

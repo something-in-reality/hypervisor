@@ -39,6 +39,9 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   The guest sends no discards: under caching `automatic` the framework handed a running guest
   wrong data after resizes and a 59 GiB fstrim (2026-12-02, dev panicked); not reproduced under
   `cached`, not pinned.
+- An ssh session survives a guest switch: `hypervisor-ssh@` has `restartIfChanged = false`, because
+  switch-to-configuration otherwise stops every instance of a changed template (belmont sets its
+  `ExecStart`, so every belmont release changes it) and its socket.
 - Memory: the balloon target is the limit; nothing returns a guest's touched memory to the Mac on
   macOS 27.
 
