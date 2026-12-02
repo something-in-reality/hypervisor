@@ -71,8 +71,8 @@ let
     };
 
     # The address of a resource's mapping, which the device maps into the guest; and virgl on
-    # the platform's default EGL display where there is no GBM (ANGLE's, here), as the device
-    # gives the renderer no GL callbacks.
+    # an EGL display of its own where there is no GBM (ANGLE's Metal backend, here), as the
+    # device gives the renderer no GL callbacks.
     patches = [ ./virglrenderer.patch ];
 
     postPatch = ''

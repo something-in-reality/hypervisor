@@ -62,3 +62,34 @@ index d4c9b9e..6589db9 100644
        use_context = CONTEXT_EGL;
  #else
        (void)preferred_fd;
+diff --git a/src/vrend/vrend_winsys_egl.c b/src/vrend/vrend_winsys_egl.c
+index 184a5ee..96cd9b6 100644
+--- a/src/vrend/vrend_winsys_egl.c
++++ b/src/vrend/vrend_winsys_egl.c
+@@ -357,10 +357,26 @@ struct virgl_egl *virgl_egl_init(EGLNativeDisplayType display_id, bool surfacele
+    if (has_egl_base) {
+       if (!has_bit(egl->extension_bits, EGL_EXT_PLATFORM_BASE))
+          goto fail;
++#ifdef __APPLE__
++#ifndef EGL_PLATFORM_ANGLE_ANGLE
++#define EGL_PLATFORM_ANGLE_ANGLE 0x3202
++#define EGL_PLATFORM_ANGLE_TYPE_ANGLE 0x3203
++#endif
++#ifndef EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE
++#define EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE 0x3489
++#endif
++      /* ANGLE on its Metal backend, which shares textures as Metal textures */
++      static const EGLint metal[] = {
++         EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE, EGL_NONE,
++      };
++      egl->egl_display = egl->funcs.eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE,
++                                                          (void *)EGL_DEFAULT_DISPLAY, metal);
++#else
+       if (surfaceless) {
+          egl->egl_display = egl->funcs.eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
+                                                              (void *)EGL_DEFAULT_DISPLAY, NULL);
+       }
++#endif
+ #ifdef ENABLE_GBM
+       else
+          egl->egl_display = egl->funcs.eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR,
