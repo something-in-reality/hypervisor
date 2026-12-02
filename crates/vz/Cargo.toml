@@ -178,6 +178,7 @@ objc2-quartz-core = { version = "0.3", optional = true, default-features = false
     "std",
     "objc2-core-foundation",
     "objc2-metal",
+    "CABase",
     "CALayer",
     "CAMetalLayer",
 ] }

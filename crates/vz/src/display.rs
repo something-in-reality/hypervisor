@@ -45,7 +45,9 @@ use objc2_metal::{
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLOrigin, MTLPixelFormat,
     MTLResourceOptions, MTLSize, MTLTexture,
 };
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer, kCAFilterLinear, kCAFilterNearest};
+use objc2_quartz_core::{
+    CACurrentMediaTime, CAMetalDrawable, CAMetalLayer, kCAFilterLinear, kCAFilterNearest,
+};
 
 /// The windows' layers, which the GPU device presents into.
 #[derive(Clone)]
@@ -215,33 +217,76 @@ impl DerefMut for FrameBuffer {
     }
 }
 
-/// Presented frames, from the drawables' `presentedTime`, reported every 5 s.
+/// Presented frames, from the drawables' `presentedTime`: every 5 s their rate, the longest
+/// interval and the time from a flush to its frame on the screen; the first frame, and each frame
+/// after the screen was idle for a second, with its wall-clock time.
 #[derive(Default)]
 struct Presented {
     since: f64,
     last: f64,
     frames: u32,
     longest: f64,
+    /// The sum and the maximum of flush-to-screen times in this window.
+    waited: f64,
+    slowest: f64,
+}
+
+/// A frame handed to a display's presenter: a texture, or `height` rows `stride` bytes apart from
+/// `offset` in a buffer; `flushed` is when the guest flushed it, on the media clock.
+struct Staged {
+    buffer: FrameBuffer,
+    offset: usize,
+    stride: usize,
+    width: usize,
+    height: usize,
+    flushed: f64,
+}
+
+/// Seconds since the Unix epoch at `time` on the media clock that `presentedTime` uses.
+fn wall(time: f64) -> f64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    now - (CACurrentMediaTime() - time)
 }
 
 impl Presented {
-    fn record(&mut self, index: usize, time: f64) {
+    /// Records a frame flushed at `flushed` and shown at `time`, both on the media clock.
+    fn record(&mut self, index: usize, flushed: f64, time: f64) {
         if time == 0.0 {
             return;
         }
-        if self.frames == 0 {
-            (self.since, self.last, self.longest) = (time, time, 0.0);
+        if self.last == 0.0 {
+            eprintln!(
+                "display {index}: first frame presented at {:.3}",
+                wall(time)
+            );
+        } else if time - self.last >= 1.0 {
+            eprintln!(
+                "display {index}: frame after {:.1} s idle presented at {:.3}",
+                time - self.last,
+                wall(time)
+            );
         }
-        self.longest = self.longest.max(time - self.last);
+        if self.frames == 0 {
+            (self.since, self.longest, self.waited, self.slowest) = (time, 0.0, 0.0, 0.0);
+        } else {
+            self.longest = self.longest.max(time - self.last);
+        }
         self.last = time;
         self.frames += 1;
+        self.waited += time - flushed;
+        self.slowest = self.slowest.max(time - flushed);
         let elapsed = time - self.since;
         if elapsed >= 5.0 {
             eprintln!(
-                "display {index}: {} frames presented in {elapsed:.1} s ({:.1}/s), longest interval {:.1} ms",
+                "display {index}: {} frames presented in {elapsed:.1} s ({:.1}/s), longest interval {:.1} ms, flush to screen {:.1} ms mean, {:.1} ms max",
                 self.frames - 1,
                 (self.frames - 1) as f64 / elapsed,
                 self.longest * 1e3,
+                self.waited / self.frames as f64 * 1e3,
+                self.slowest * 1e3,
             );
             self.frames = 0;
         }
@@ -279,6 +324,7 @@ impl Screens {
     /// into a drawable. While `FRAMES` frames wait for that, this waits, which paces the guest to
     /// the display.
     pub fn present(&self, index: usize, frame: Frame<'_, FrameBuffer>) {
+        let flushed = CACurrentMediaTime();
         let screen = &self.0.screens[index];
         let (width, height) = (frame.width as usize, frame.height as usize);
         let (stride, offset) = (frame.stride as usize, frame.offset as usize);
@@ -295,22 +341,32 @@ impl Screens {
         drop(pending);
         let buffer = frame.pixels.clone();
         let screens = self.clone();
-        screen
-            .presenter
-            .exec_async(move || screens.show(index, buffer, offset, stride, width, height));
+        screen.presenter.exec_async(move || {
+            screens.show(
+                index,
+                Staged {
+                    buffer,
+                    offset,
+                    stride,
+                    width,
+                    height,
+                    flushed,
+                },
+            )
+        });
     }
 
     /// Copies the frame (a texture, or at `offset` in a buffer with rows `stride` bytes apart)
     /// into display `index`'s next drawable and presents it.
-    fn show(
-        &self,
-        index: usize,
-        buffer: FrameBuffer,
-        offset: usize,
-        stride: usize,
-        width: usize,
-        height: usize,
-    ) {
+    fn show(&self, index: usize, staged: Staged) {
+        let Staged {
+            buffer,
+            offset,
+            stride,
+            width,
+            height,
+            flushed,
+        } = staged;
         let screen = &self.0.screens[index];
         screen.layer.setDrawableSize(CGSize {
             width: width as f64,
@@ -369,7 +425,7 @@ impl Screens {
         let presented = Arc::clone(&screen.presented);
         let shown = RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
             let time = unsafe { drawable.as_ref() }.presentedTime();
-            presented.lock().unwrap().record(index, time);
+            presented.lock().unwrap().record(index, flushed, time);
         });
         let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
         unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&shown)) };
