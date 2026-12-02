@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use block2::{DynBlock, RcBlock};
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use hypervisor_core::config::{Hardware, Host, ROSETTA_TAG, Renderer};
-use hypervisor_core::protocol::{Battery, BatteryStatus, Power};
+use hypervisor_core::protocol::{Battery, Power};
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
@@ -149,17 +149,13 @@ pub fn power() -> Power {
             };
             let kind = value("Type")?;
             (kind.downcast_ref::<CFString>()?.to_string() == "InternalBattery").then_some(())?;
-            let capacity = number("Current Capacity")? * 100 / number("Max Capacity")?.max(1);
-            let status = match (flag("Is Charging"), ac, flag("Is Charged")) {
-                (true, _, _) => BatteryStatus::Charging,
-                (false, false, _) => BatteryStatus::Discharging,
-                (false, true, true) => BatteryStatus::Full,
-                (false, true, false) => BatteryStatus::NotCharging,
-            };
-            Some(Battery {
-                capacity: capacity.clamp(0, 100) as u8,
-                status,
-            })
+            Some(Battery::new(
+                number("Current Capacity")?,
+                number("Max Capacity")?,
+                flag("Is Charging"),
+                flag("Is Charged"),
+                ac,
+            ))
         });
     Power { ac, battery }
 }

@@ -65,6 +65,23 @@ pub enum BatteryStatus {
     Full,
 }
 
+impl Battery {
+    /// The battery IOKit describes: its charge as `current` of `maximum`, whether it is
+    /// charging or charged, and whether the Mac draws from its adapter (`ac`).
+    pub fn new(current: i64, maximum: i64, charging: bool, charged: bool, ac: bool) -> Battery {
+        let status = match (charging, ac, charged) {
+            (true, _, _) => BatteryStatus::Charging,
+            (false, false, _) => BatteryStatus::Discharging,
+            (false, true, true) => BatteryStatus::Full,
+            (false, true, false) => BatteryStatus::NotCharging,
+        };
+        Battery {
+            capacity: (current.saturating_mul(100) / maximum.max(1)).clamp(0, 100) as u8,
+            status,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToHost {
@@ -221,7 +238,48 @@ mod tests {
         assert!(serde_json::from_str::<ToGuest>(r#""reboot""#).is_err());
     }
 
+    #[test]
+    fn a_battery_from_iokit_s_figures() {
+        let battery = |current, maximum, charging, charged, ac| {
+            let battery = Battery::new(current, maximum, charging, charged, ac);
+            (battery.capacity, battery.status)
+        };
+        assert_eq!(
+            battery(4200, 6000, false, false, false),
+            (70, BatteryStatus::Discharging)
+        );
+        assert_eq!(
+            battery(87, 100, true, false, true),
+            (87, BatteryStatus::Charging)
+        );
+        assert_eq!(
+            battery(100, 100, false, true, true),
+            (100, BatteryStatus::Full)
+        );
+        // On the adapter and held below full.
+        assert_eq!(
+            battery(80, 100, false, false, true),
+            (80, BatteryStatus::NotCharging)
+        );
+        // A charged flag without the adapter is a battery in use.
+        assert_eq!(
+            battery(100, 100, false, true, false),
+            (100, BatteryStatus::Discharging)
+        );
+    }
+
     proptest! {
+        #[test]
+        fn a_battery_s_charge_is_a_percentage(
+            current: i64,
+            maximum: i64,
+            flags: (bool, bool, bool),
+        ) {
+            let battery = Battery::new(current, maximum, flags.0, flags.1, flags.2);
+            prop_assert!(battery.capacity <= 100);
+            prop_assert_eq!(battery.status == BatteryStatus::Charging, flags.0);
+        }
+
         #[test]
         fn an_input_event_decodes_as_encoded(
             pointer: bool,
