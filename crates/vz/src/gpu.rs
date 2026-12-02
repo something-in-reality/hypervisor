@@ -166,10 +166,11 @@ impl GpuDevice {
                         operation: "gpu",
                         message: format!("`HYPERVISOR_GPU` is `{size}`, not `<width>x<height>`"),
                     })?;
-                // An offscreen scanout on a 254 ppi panel, as the Mac's built-in display.
+                // An offscreen scanout on a 254 ppi, 60 Hz panel.
                 vec![Display {
                     pixels,
                     millimetres: (pixels.0 / 10, pixels.1 / 10),
+                    refresh: 60,
                 }]
             }
         };
@@ -229,8 +230,8 @@ impl GpuDevice {
         let ivars = self.ivars();
         let config = ivars.gpu.borrow_mut().resize(index, size);
         eprintln!(
-            "gpu: display {index} {}x{}, {}x{} mm",
-            size.pixels.0, size.pixels.1, size.millimetres.0, size.millimetres.1
+            "gpu: display {index} {}x{}, {}x{} mm, {} Hz",
+            size.pixels.0, size.pixels.1, size.millimetres.0, size.millimetres.1, size.refresh
         );
         let Some(device) = &*ivars.device.borrow() else {
             return;

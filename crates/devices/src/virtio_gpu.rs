@@ -211,6 +211,45 @@ pub struct cmd_submit {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
+pub struct resource_create_3d {
+    pub resource_id: u32,
+    pub target: u32,
+    pub format: u32,
+    pub bind: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub array_size: u32,
+    pub last_level: u32,
+    pub nr_samples: u32,
+    pub flags: u32,
+    pub padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
+pub struct box_3d {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub w: u32,
+    pub h: u32,
+    pub d: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
+pub struct transfer_host_3d {
+    pub b: box_3d,
+    pub offset: u64,
+    pub resource_id: u32,
+    pub level: u32,
+    pub stride: u32,
+    pub layer_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct resource_create_blob {
     pub resource_id: u32,
     pub blob_mem: u32,
@@ -266,13 +305,24 @@ pub struct resp_edid {
     pub edid: [u8; 1024],
 }
 
-/// The detailed timing's blanking, in pixels and lines (CVT reduced blanking).
+/// The timing's blanking, in pixels and lines (CVT reduced blanking), and its sync offsets and
+/// widths.
 const HBLANK: u32 = 160;
 const VBLANK: u32 = 40;
+const HFRONT: u32 = 48;
+const HSYNC: u32 = 32;
+const VFRONT: u32 = 3;
+const VSYNC: u32 = 5;
 
-/// An EDID 1.4 base block for one mode of `pixels` at 60 Hz on a panel of `millimetres`.
-pub fn edid(pixels: (u32, u32), millimetres: (u32, u32)) -> [u8; 128] {
-    let mut e = [0u8; 128];
+/// The DisplayID extension block's tag, and its detailed timing data block's (type I).
+const DISPLAYID: u8 = 0x70;
+const DISPLAYID_TIMING: u8 = 0x03;
+
+/// An EDID 1.4 base block and a DisplayID extension for one mode of `pixels` at `refresh` Hz
+/// on a panel of `millimetres`. The mode is DisplayID's detailed timing, which holds any size and
+/// pixel clock a Mac screen has (an EDID detailed timing stops at 4095 pixels and 655.35 MHz).
+pub fn edid(pixels: (u32, u32), millimetres: (u32, u32), refresh: u32) -> [u8; 256] {
+    let mut e = [0u8; 256];
     e[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
     // Manufacturer `HYP` (5-bit letters), product 1, week 1 of 2026, EDID 1.4.
     let id = |c: u8| u16::from(c - b'A' + 1);
@@ -280,57 +330,56 @@ pub fn edid(pixels: (u32, u32), millimetres: (u32, u32)) -> [u8; 128] {
     e[8..10].copy_from_slice(&maker.to_be_bytes());
     e[10] = 1;
     (e[16], e[17], e[18], e[19]) = (1, (2026 - 1990) as u8, 1, 4);
-    // Digital input, 8 bits per colour; size in cm; gamma 2.2; sRGB, preferred timing first.
+    // Digital input, 8 bits per colour; size in cm; gamma 2.2; sRGB.
     e[20] = 0xa0;
     e[21] = (millimetres.0 / 10).min(255) as u8;
     e[22] = (millimetres.1 / 10).min(255) as u8;
     e[23] = 120;
-    e[24] = 0x06;
+    e[24] = 0x04;
     // sRGB chromaticity.
     e[25..35].copy_from_slice(&[0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54]);
     // No standard timings.
     e[38..54].fill(0x01);
-    // The detailed timing, with reduced blanking, when the mode fits one (4095 by 4095 pixels,
-    // 655.35 MHz); otherwise the guest takes the mode from the display information.
-    let (w, h) = pixels;
-    let clock = u64::from(w + HBLANK) * u64::from(h + VBLANK) * 60 / 10_000;
-    let (wmm, hmm) = (millimetres.0.min(4095), millimetres.1.min(4095));
-    if w > 4095 || h > 4095 || clock > 0xffff {
-        e[24] = 0x04;
-        e[57] = 0x10;
-    } else {
-        detailed(&mut e[54..72], (w, h), clock as u32, (wmm, hmm));
-    }
-    // The monitor name.
+    // The monitor name, between dummy descriptors.
+    e[57] = 0x10;
     e[72..77].copy_from_slice(&[0, 0, 0, 0xfc, 0]);
     e[77..90].copy_from_slice(b"Mac display\n ");
-    // Two dummy descriptors.
     e[93] = 0x10;
     e[111] = 0x10;
-    e[127] = 0u8.wrapping_sub(e[..127].iter().fold(0u8, |sum, b| sum.wrapping_add(*b)));
+    e[126] = 1;
+    e[127] = checksum(&e[..127]);
+
+    // The DisplayID 1.3 section: its header, one detailed timing, its checksum.
+    let (w, h) = pixels;
+    let clock = u64::from(w + HBLANK) * u64::from(h + VBLANK) * u64::from(refresh) / 10_000;
+    let x = &mut e[128..];
+    x[0] = DISPLAYID;
+    x[1..5].copy_from_slice(&[0x13, 23, 0, 0]);
+    x[5..8].copy_from_slice(&[DISPLAYID_TIMING, 0, 20]);
+    let t = &mut x[8..28];
+    // Each value is stored less one; the mode is preferred.
+    t[0..3].copy_from_slice(&(clock as u32 - 1).to_le_bytes()[..3]);
+    t[3] = 0x80;
+    for (at, value) in [
+        (4, w),
+        (6, HBLANK),
+        (8, HFRONT),
+        (10, HSYNC),
+        (12, h),
+        (14, VBLANK),
+        (16, VFRONT),
+        (18, VSYNC),
+    ] {
+        t[at..at + 2].copy_from_slice(&(value as u16 - 1).to_le_bytes());
+    }
+    x[28] = checksum(&x[1..28]);
+    x[127] = checksum(&x[..127]);
     e
 }
 
-/// Writes a detailed timing descriptor for `w` by `h` pixels at `clock` (10 kHz units), with the
-/// blanking `edid` uses, on a panel of `wmm` by `hmm` millimetres.
-fn detailed(d: &mut [u8], (w, h): (u32, u32), clock: u32, (wmm, hmm): (u32, u32)) {
-    let (hblank, hfront, hsync) = (HBLANK, 48u32, 32u32);
-    let (vblank, vfront, vsync) = (VBLANK, 3u32, 5u32);
-    d[0..2].copy_from_slice(&(clock as u16).to_le_bytes());
-    d[2] = w as u8;
-    d[3] = hblank as u8;
-    d[4] = ((w >> 8) << 4 | hblank >> 8) as u8;
-    d[5] = h as u8;
-    d[6] = vblank as u8;
-    d[7] = ((h >> 8) << 4 | vblank >> 8) as u8;
-    d[8] = hfront as u8;
-    d[9] = hsync as u8;
-    d[10] = ((vfront & 0xf) << 4 | (vsync & 0xf)) as u8;
-    d[11] = ((hfront >> 8) << 6 | (hsync >> 8) << 4 | (vfront >> 4) << 2 | vsync >> 4) as u8;
-    d[12] = wmm as u8;
-    d[13] = hmm as u8;
-    d[14] = ((wmm >> 8) << 4 | hmm >> 8) as u8;
-    d[17] = 0x1e;
+/// The byte that makes `bytes` and itself sum to 0.
+fn checksum(bytes: &[u8]) -> u8 {
+    0u8.wrapping_sub(bytes.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)))
 }
 
 /// `struct virtio_gpu_config`, the device's configuration space.
@@ -378,21 +427,21 @@ mod tests {
 
     #[test]
     fn edid_checks_out() {
-        let e = edid((3024, 1964), (302, 196));
-        assert_eq!(e.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
-        assert_eq!((e[21], e[22]), (30, 19));
-        // 3024 = 0xbd0 and 1964 = 0x7ac in the detailed timing.
+        let e = edid((3024, 1964), (302, 196), 120);
+        let sum = |bytes: &[u8]| bytes.iter().fold(0u8, |sum, b| sum.wrapping_add(*b));
         assert_eq!(
-            (e[56], e[58] >> 4, e[59], e[61] >> 4),
-            (0xd0, 0xb, 0xac, 0x7)
+            (sum(&e[..128]), sum(&e[128..]), sum(&e[129..157])),
+            (0, 0, 0)
         );
-    }
-
-    #[test]
-    fn edid_leaves_out_a_timing_too_large() {
-        let e = edid((5120, 2880), (599, 340));
-        assert_eq!(e.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
-        assert_eq!((e[54], e[55], e[57]), (0, 0, 0x10));
+        assert_eq!((e[21], e[22], e[126], e[128]), (30, 19, 1, DISPLAYID));
+        // 3024 and 1964 less one, and the pixel clock: 3184 × 2004 × 120 Hz in 10 kHz units.
+        let t = &e[136..156];
+        assert_eq!(u16::from_le_bytes([t[4], t[5]]), 3023);
+        assert_eq!(u16::from_le_bytes([t[12], t[13]]), 1963);
+        assert_eq!(
+            u32::from_le_bytes([t[0], t[1], t[2], 0]) + 1,
+            3184 * 2004 * 120 / 10_000
+        );
     }
 
     #[test]

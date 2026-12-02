@@ -4,8 +4,9 @@
 {
   imports = [ ./scratch-gpu.nix ];
 
-  # niri renders with llvmpipe: the guest has Vulkan (Venus) but no GL on the GPU, as the Mac's
-  # renderer exports no dma-buf, and niri otherwise refuses software EGL.
+  # niri composites with llvmpipe: zink on Venus runs on KosmicKrisp (EVIDENCE §P), but
+  # KosmicKrisp renders into no linear image, and a dma-buf is linear; niri otherwise refuses
+  # software EGL.
   programs.niri = {
     enable = true;
     package = pkgs.niri.overrideAttrs (old: {
@@ -17,6 +18,12 @@
       '';
     });
   };
+  # niri's default configuration, with the pointer composited into the frame: the device shows
+  # the primary plane only.
+  environment.etc."niri/config.kdl".source = pkgs.runCommand "niri-config.kdl" { } ''
+    cat ${pkgs.niri.src}/resources/default-config.kdl > $out
+    echo 'debug { disable-cursor-plane; }' >> $out
+  '';
   services.greetd = {
     enable = true;
     settings.default_session = {
@@ -34,7 +41,9 @@
     libinput
     evtest
     wev
-    # eglinfo: GL through zink on Venus.
+    # eglinfo: GL through zink on Venus; glmark2: its rate.
     mesa-demos
+    glmark2
+    firefox
   ];
 }

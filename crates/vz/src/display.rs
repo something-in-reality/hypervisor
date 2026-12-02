@@ -11,6 +11,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
@@ -29,13 +30,19 @@ use objc2_app_kit::{
     NSEventModifierFlags, NSEventType, NSMainMenuWindowLevel, NSNormalWindowLevel, NSResponder,
     NSScreen, NSTouchPhase, NSTouchTypeMask, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::CGDisplayScreenSize;
+use objc2_core_foundation::{
+    CFMachPort, CFRetained, CFRunLoop, CGPoint, CGRect, CGSize, kCFRunLoopCommonModes,
+};
+use objc2_core_graphics::{
+    CGDisplayScreenSize, CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation,
+    CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CGPreflightPostEventAccess,
+};
 use objc2_foundation::{NSNotification, NSNumber, NSObject, NSObjectProtocol, NSString};
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLOrigin, MTLPixelFormat,
-    MTLResourceOptions, MTLSize,
+    MTLResourceOptions, MTLSize, MTLTexture,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
@@ -93,12 +100,46 @@ impl Screen {
 /// Frames in flight per display: one presenting while the guest draws the next.
 const FRAMES: usize = 2;
 
-/// The pixels of the guest's 2D resources, in Metal buffers the GPU copies into drawables
-/// directly.
-pub struct FrameBuffer(Retained<ProtocolObject<dyn MTLBuffer>>);
+/// The pixels of the guest's scanouts, which the GPU copies into drawables directly: Metal buffers
+/// holding its 2D resources' pixels or the renderer's host memory behind its blob resources, or
+/// the renderer's Metal textures of its 3D resources.
+#[derive(Clone)]
+pub enum FrameBuffer {
+    Buffer(Retained<ProtocolObject<dyn MTLBuffer>>),
+    Texture(Retained<ProtocolObject<dyn MTLTexture>>),
+}
 
-#[expect(unsafe_code, reason = "Metal buffers are thread-safe")]
+#[expect(unsafe_code, reason = "Metal buffers and textures are thread-safe")]
 unsafe impl Send for FrameBuffer {}
+
+/// `struct virgl_renderer_resource_info_ext` (UTM's virglrenderer), whose native handle is the
+/// resource's texture.
+#[repr(C)]
+struct ResourceInfo {
+    version: i32,
+    handle: u32,
+    virgl_format: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    flags: u32,
+    tex_id: u32,
+    stride: u32,
+    drm_fourcc: i32,
+    fd: i32,
+    has_dmabuf_export: bool,
+    planes: i32,
+    modifiers: u64,
+    native_handle: *mut c_void,
+    native_type: u32,
+}
+
+/// `VIRGL_NATIVE_HANDLE_METAL_TEXTURE`.
+const NATIVE_HANDLE_METAL_TEXTURE: u32 = 2;
+
+unsafe extern "C" {
+    fn virgl_renderer_resource_get_info_ext(res_handle: i32, info: *mut ResourceInfo) -> i32;
+}
 
 impl Pixels for FrameBuffer {
     fn zeroed(len: usize) -> Self {
@@ -106,25 +147,70 @@ impl Pixels for FrameBuffer {
         let buffer = device
             .newBufferWithLength_options(len.max(1), MTLResourceOptions::StorageModeShared)
             .expect("a Metal buffer");
-        let mut pixels = FrameBuffer(buffer);
+        let mut pixels = FrameBuffer::Buffer(buffer);
         pixels.fill(0);
         pixels
+    }
+
+    fn host(address: u64, len: usize) -> Option<Self> {
+        let device = MTLCreateSystemDefaultDevice()?;
+        let bytes = NonNull::new(address as *mut c_void)?;
+        // Page-aligned host memory of `len` bytes that the renderer keeps while the blob lives,
+        // and the device drops this buffer with the blob.
+        let buffer = unsafe {
+            device.newBufferWithBytesNoCopy_length_options_deallocator(
+                bytes,
+                len,
+                MTLResourceOptions::StorageModeShared,
+                None,
+            )
+        };
+        if buffer.is_none() {
+            eprintln!(
+                "display: no Metal buffer over {len:#x} bytes of host memory at {address:#x}"
+            );
+        }
+        buffer.map(FrameBuffer::Buffer)
+    }
+
+    fn texture(resource_id: u32) -> Option<Self> {
+        // SAFETY: zeroed is a valid `ResourceInfo`, which the renderer fills.
+        let mut info: ResourceInfo = unsafe { std::mem::zeroed() };
+        info.version = 1;
+        let failed = unsafe { virgl_renderer_resource_get_info_ext(resource_id as i32, &mut info) };
+        if failed != 0 || info.native_type != NATIVE_HANDLE_METAL_TEXTURE {
+            eprintln!("display: resource {resource_id} has no Metal texture");
+            return None;
+        }
+        let texture = info.native_handle.cast::<ProtocolObject<dyn MTLTexture>>();
+        // The renderer's texture of the resource, retained here while the device shows it.
+        unsafe { Retained::retain(texture) }.map(FrameBuffer::Texture)
+    }
+}
+
+impl FrameBuffer {
+    /// The bytes of a buffer; a texture's are the GPU's alone.
+    fn bytes(&self) -> (*mut u8, usize) {
+        match self {
+            FrameBuffer::Buffer(buffer) => (buffer.contents().as_ptr().cast(), buffer.length()),
+            FrameBuffer::Texture(_) => (NonNull::dangling().as_ptr(), 0),
+        }
     }
 }
 
 impl Deref for FrameBuffer {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
+        let (bytes, len) = self.bytes();
         // Shared storage: `contents` is `length` bytes the CPU may access while the buffer lives.
-        unsafe { std::slice::from_raw_parts(self.0.contents().as_ptr().cast(), self.0.length()) }
+        unsafe { std::slice::from_raw_parts(bytes, len) }
     }
 }
 
 impl DerefMut for FrameBuffer {
     fn deref_mut(&mut self) -> &mut [u8] {
-        unsafe {
-            std::slice::from_raw_parts_mut(self.0.contents().as_ptr().cast(), self.0.length())
-        }
+        let (bytes, len) = self.bytes();
+        unsafe { std::slice::from_raw_parts_mut(bytes, len) }
     }
 }
 
@@ -194,7 +280,10 @@ impl Screens {
     pub fn present(&self, index: usize, frame: Frame<'_, FrameBuffer>) {
         let screen = &self.0.screens[index];
         let (width, height) = (frame.width as usize, frame.height as usize);
-        if frame.pixels.len() < width * height * 4 {
+        let (stride, offset) = (frame.stride as usize, frame.offset as usize);
+        if matches!(frame.pixels, FrameBuffer::Buffer(_))
+            && (stride < width * 4 || frame.pixels.len() < offset + stride * height)
+        {
             return;
         }
         let mut pending = screen.pending.lock().unwrap();
@@ -203,15 +292,24 @@ impl Screens {
         }
         *pending += 1;
         drop(pending);
-        let buffer = FrameBuffer(frame.pixels.0.clone());
+        let buffer = frame.pixels.clone();
         let screens = self.clone();
         screen
             .presenter
-            .exec_async(move || screens.show(index, buffer, width, height));
+            .exec_async(move || screens.show(index, buffer, offset, stride, width, height));
     }
 
-    /// Copies the frame in `buffer` into display `index`'s next drawable and presents it.
-    fn show(&self, index: usize, buffer: FrameBuffer, width: usize, height: usize) {
+    /// Copies the frame (a texture, or at `offset` in a buffer with rows `stride` bytes apart)
+    /// into display `index`'s next drawable and presents it.
+    fn show(
+        &self,
+        index: usize,
+        buffer: FrameBuffer,
+        offset: usize,
+        stride: usize,
+        width: usize,
+        height: usize,
+    ) {
         let screen = &self.0.screens[index];
         screen.layer.setDrawableSize(CGSize {
             width: width as f64,
@@ -224,19 +322,40 @@ impl Screens {
         let Some(blit) = commands.blitCommandEncoder() else {
             return screen.done();
         };
-        unsafe {
-            blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                &buffer.0,
-                0,
-                width * 4,
-                width * height * 4,
-                MTLSize { width, height, depth: 1 },
-                &drawable.texture(),
-                0,
-                0,
-                MTLOrigin { x: 0, y: 0, z: 0 },
-            )
+        let size = MTLSize {
+            width,
+            height,
+            depth: 1,
         };
+        let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+        match &buffer {
+            FrameBuffer::Buffer(source) => unsafe {
+                blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    source,
+                    offset,
+                    stride,
+                    stride * height,
+                    size,
+                    &drawable.texture(),
+                    0,
+                    0,
+                    origin,
+                )
+            },
+            FrameBuffer::Texture(source) => unsafe {
+                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    source,
+                    0,
+                    0,
+                    origin,
+                    size,
+                    &drawable.texture(),
+                    0,
+                    0,
+                    origin,
+                )
+            },
+        }
         blit.endEncoding();
         let presented = Arc::clone(&screen.presented);
         let shown = RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
@@ -323,6 +442,7 @@ pub fn run<T: Send + 'static>(
         window.makeFirstResponder(Some(&view));
     }
     NSCursor::hide();
+    tap_keys();
     let delegates: Vec<_> = windows
         .iter()
         .enumerate()
@@ -368,6 +488,92 @@ pub fn run<T: Send + 'static>(
     NSCursor::unhide();
     drop(delegates);
     worker.join().expect("the guest's thread")
+}
+
+thread_local! {
+    /// The session event tap that takes the keys macOS keeps for itself, on the main thread.
+    static TAP: RefCell<Option<CFRetained<CFMachPort>>> = const { RefCell::new(None) };
+}
+
+/// Takes the keys macOS keeps for itself (Command-Tab, Mission Control, the app switcher's and
+/// the Dock's shortcuts) before macOS acts on them: a session event tap at the head hands every
+/// key down and up to the captured view of the key window instead. A tap that consumes keys
+/// needs Accessibility for the app; without it none is created and the view takes the keys AppKit
+/// gives it.
+fn tap_keys() {
+    if !CGPreflightPostEventAccess() {
+        eprintln!(
+            "display: no Accessibility access: Command-Tab and Mission Control's keys stay with macOS"
+        );
+        return;
+    }
+    let keys: CGEventMask = 1 << CGEventType::KeyDown.0 | 1 << CGEventType::KeyUp.0;
+    // `tapped` takes no user data and runs on the main run loop.
+    let port = unsafe {
+        CGEvent::tap_create(
+            CGEventTapLocation::SessionEventTap,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::Default,
+            keys,
+            Some(tapped),
+            std::ptr::null_mut(),
+        )
+    };
+    let Some(port) = port else {
+        eprintln!("display: no event tap for the keys macOS keeps");
+        return;
+    };
+    let source = CFMachPort::new_run_loop_source(None, Some(&port), 0);
+    if let (Some(run_loop), Some(source)) = (CFRunLoop::main(), source) {
+        // A constant CoreFoundation defines.
+        run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+        TAP.set(Some(port));
+        eprintln!("display: the keys macOS keeps go to the guest");
+    }
+}
+
+/// The event tap's callback: a key of the captured key window goes to its view and no further;
+/// the tap is enabled again when macOS disables it.
+unsafe extern "C-unwind" fn tapped(
+    _proxy: CGEventTapProxy,
+    kind: CGEventType,
+    event: NonNull<CGEvent>,
+    _user: *mut c_void,
+) -> *mut CGEvent {
+    if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
+        TAP.with_borrow(|tap| {
+            if let Some(tap) = tap {
+                CGEvent::tap_enable(tap, true);
+            }
+        });
+        return event.as_ptr();
+    }
+    let Some(view) = captured_view() else {
+        return event.as_ptr();
+    };
+    // The event the tap was handed, valid during the callback.
+    let event = Some(unsafe { event.as_ref() });
+    let code = CGEvent::integer_value_field(event, CGEventField::KeyboardEventKeycode) as u16;
+    let repeat = CGEvent::integer_value_field(event, CGEventField::KeyboardEventAutorepeat) != 0;
+    let chord = CGEventFlags::MaskControl | CGEventFlags::MaskAlternate | CGEventFlags::MaskCommand;
+    let chord = CGEvent::flags(event).contains(chord);
+    view.typed(code, kind == CGEventType::KeyDown, chord, repeat);
+    std::ptr::null_mut()
+}
+
+/// The key window's view while this app is active and the view has the keyboard.
+fn captured_view() -> Option<Retained<InputView>> {
+    let mtm = MainThreadMarker::new()?;
+    let app = NSApplication::sharedApplication(mtm);
+    if !app.isActive() {
+        return None;
+    }
+    let view = app
+        .keyWindow()?
+        .contentView()?
+        .downcast::<InputView>()
+        .ok()?;
+    view.ivars().captured.get().then_some(view)
 }
 
 /// Makes the window cover its screen, menu bar and Dock included.
@@ -437,7 +643,8 @@ impl DisplayWindow {
     }
 }
 
-/// The size of the window's content: in pixels, and in millimetres on its screen's panel.
+/// The size of the window's content: in pixels, and in millimetres on its screen's panel; and
+/// the screen's refresh rate.
 fn display(window: &NSWindow) -> Display {
     let pixels = window.contentView().map_or((0, 0), |view| {
         let size = view.convertRectToBacking(view.bounds()).size;
@@ -457,9 +664,13 @@ fn display(window: &NSWindow) -> Display {
             share(pixels.1, frame.height, panel.height),
         )
     });
+    let refresh = window
+        .screen()
+        .map_or(60, |screen| screen.maximumFramesPerSecond().max(1) as u32);
     Display {
         pixels,
         millimetres,
+        refresh,
     }
 }
 
@@ -558,7 +769,7 @@ define_class!(
 
         #[unsafe(method(keyUp:))]
         fn key_up(&self, event: &NSEvent) {
-            self.key(event.keyCode(), false);
+            self.typed(event.keyCode(), false, false, false);
         }
 
         #[unsafe(method(performKeyEquivalent:))]
@@ -652,16 +863,22 @@ impl InputView {
         unsafe { msg_send![super(this), init] }
     }
 
-    /// A key pressed: Control-Option-Command-Escape releases the keyboard and trackpad, any other
-    /// goes to the guest; macOS's repeats do not, the guest repeats keys itself.
     fn pressed(&self, event: &NSEvent) {
         let chord = NSEventModifierFlags::Control
             | NSEventModifierFlags::Option
             | NSEventModifierFlags::Command;
-        if event.keyCode() == 0x35 && event.modifierFlags().contains(chord) {
+        let chord = event.modifierFlags().contains(chord);
+        self.typed(event.keyCode(), true, chord, event.isARepeat());
+    }
+
+    /// A key pressed or released, `chord` with Control, Option and Command held:
+    /// Control-Option-Command-Escape releases the keyboard and trackpad, any other goes to the
+    /// guest; macOS's repeats do not, the guest repeats keys itself.
+    fn typed(&self, code: u16, down: bool, chord: bool, repeat: bool) {
+        if down && chord && code == 0x35 {
             self.release();
-        } else if !event.isARepeat() {
-            self.key(event.keyCode(), true);
+        } else if !(down && repeat) {
+            self.key(code, down);
         }
     }
 

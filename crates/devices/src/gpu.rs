@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use rutabaga_gfx::{
     RUTABAGA_BLOB_MEM_GUEST, RUTABAGA_BLOB_MEM_HOST3D_GUEST, RUTABAGA_CAPSET_VENUS,
-    RUTABAGA_MAP_CACHE_MASK, ResourceCreateBlob, Rutabaga, RutabagaBuilder, RutabagaComponentType,
-    RutabagaFence, RutabagaFenceHandler, RutabagaIovec,
+    RUTABAGA_CAPSET_VIRGL, RUTABAGA_CAPSET_VIRGL2, RUTABAGA_MAP_CACHE_MASK, ResourceCreate3D,
+    ResourceCreateBlob, Rutabaga, RutabagaBuilder, RutabagaComponentType, RutabagaFence,
+    RutabagaFenceHandler, RutabagaIovec, Transfer3D, VirglRendererFlags,
 };
 use zerocopy::IntoBytes;
 
@@ -92,15 +93,29 @@ pub struct Reply {
     pub wait: Wait,
 }
 
-/// Memory for a 2D resource's pixels, which the host may show without copying it.
-pub trait Pixels: DerefMut<Target = [u8]> + 'static {
+/// Memory for a scanout's pixels, which the host may show without copying it.
+pub trait Pixels: DerefMut<Target = [u8]> + Sized + 'static {
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Self;
+    /// The `len` bytes of host memory at `address`, which the renderer keeps while the blob
+    /// resource they back lives; `None` when they cannot be shown from there.
+    fn host(address: u64, len: usize) -> Option<Self>;
+    /// The renderer's texture of the 3D resource `resource_id`, which it keeps while the resource
+    /// lives; `None` when it has none to show.
+    fn texture(resource_id: u32) -> Option<Self>;
 }
 
 impl Pixels for Vec<u8> {
     fn zeroed(len: usize) -> Self {
         vec![0; len]
+    }
+
+    fn host(_address: u64, _len: usize) -> Option<Self> {
+        None
+    }
+
+    fn texture(_resource_id: u32) -> Option<Self> {
+        None
     }
 }
 
@@ -147,6 +162,46 @@ impl Backing {
     }
 }
 
+/// A blob resource: its size, its offset in the host-visible region while mapped, and its host
+/// memory once a scanout shows it.
+struct Blob<P> {
+    size: u64,
+    offset: Option<u64>,
+    pixels: Option<P>,
+}
+
+/// What a scanout shows: nothing, a 2D resource, a 3D resource's texture, or a blob resource's
+/// pixels in the layout `SET_SCANOUT_BLOB` gives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scanout {
+    None,
+    Image(u32),
+    Texture {
+        resource_id: u32,
+        width: u32,
+        height: u32,
+    },
+    Blob {
+        resource_id: u32,
+        width: u32,
+        height: u32,
+        format: u32,
+        stride: u32,
+        offset: u32,
+    },
+}
+
+impl Scanout {
+    fn shows(&self, id: u32) -> bool {
+        match *self {
+            Scanout::None => false,
+            Scanout::Image(resource_id)
+            | Scanout::Texture { resource_id, .. }
+            | Scanout::Blob { resource_id, .. } => resource_id == id,
+        }
+    }
+}
+
 /// A 2D resource: 4 bytes per pixel, and the guest pages backing it.
 struct Image<P> {
     width: u32,
@@ -156,19 +211,23 @@ struct Image<P> {
     backing: Backing,
 }
 
-/// The scanout's size in pixels, and its panel's in millimetres.
+/// The scanout's size in pixels, its panel's in millimetres, and the panel's refresh rate in
+/// hertz.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Display {
     pub pixels: (u32, u32),
     pub millimetres: (u32, u32),
+    pub refresh: u32,
 }
 
-/// A frame of the scanout: 4 bytes per pixel, rows `width * 4` bytes apart, in the virtio-gpu
-/// `format` the guest chose.
+/// A frame of the scanout: 4 bytes per pixel in the virtio-gpu `format` the guest chose, from
+/// byte `offset` of `pixels`, rows `stride` bytes apart.
 pub struct Frame<'a, P> {
     pub width: u32,
     pub height: u32,
     pub format: u32,
+    pub stride: u32,
+    pub offset: u32,
     pub pixels: &'a P,
 }
 
@@ -189,10 +248,10 @@ pub struct Gpu<P: Pixels = Vec<u8>> {
     /// The scanouts' sizes.
     displays: Vec<Display>,
     images: HashMap<u32, Image<P>>,
-    /// Blob resources: their size, and their offset in the host-visible region while mapped.
-    blobs: HashMap<u32, (u64, Option<u64>)>,
-    /// The resource each scanout shows, 0 for none.
-    scanouts: Vec<u32>,
+    blobs: HashMap<u32, Blob<P>>,
+    /// 3D resources' textures, once a scanout shows them.
+    textures: HashMap<u32, P>,
+    scanouts: Vec<Scanout>,
     stats: Stats,
     /// When `<capture>/capture` exists at a flush of scanout 0, the frame is written to
     /// `<capture>/scanout.png` and the file removed.
@@ -200,6 +259,10 @@ pub struct Gpu<P: Pixels = Vec<u8>> {
     /// Shows each flushed frame of a scanout.
     present: Present<P>,
 }
+
+/// virglrenderer shares its resources' textures natively (`VIRGL_RENDERER_NATIVE_SHARE_TEXTURE`):
+/// Metal textures on macOS.
+const NATIVE_SHARE_TEXTURE: u32 = 1 << 12;
 
 /// The host's page size: the alignment of blob sizes and offsets in the host-visible region.
 const PAGE: u64 = 16 << 10;
@@ -228,19 +291,32 @@ impl<P: Pixels> Gpu<P> {
                 fence_id: f.fence_id,
             });
         });
+        // virgl (OpenGL ES on ANGLE, its resources' textures shared as Metal textures) and
+        // Venus, in virglrenderer's render server (a thread of this process); a thread of the
+        // renderer signals fences as they retire.
+        let flags = VirglRendererFlags::new()
+            .use_virgl(true)
+            .use_egl(true)
+            .use_gles(true)
+            .use_surfaceless(true)
+            .use_venus(true)
+            .use_render_server(true)
+            .use_thread_sync(true)
+            .use_async_fence_cb(true);
         let rutabaga = RutabagaBuilder::new(
             RutabagaComponentType::VirglRenderer,
-            0,
-            1 << RUTABAGA_CAPSET_VENUS,
+            i32::from(flags) as u32 | NATIVE_SHARE_TEXTURE,
+            1 << RUTABAGA_CAPSET_VIRGL | 1 << RUTABAGA_CAPSET_VIRGL2 | 1 << RUTABAGA_CAPSET_VENUS,
         )
         .build(handler, None)
         .map_err(|error| Error::Gpu(format!("rutabaga: {error}")))?;
         Ok(Gpu {
             rutabaga,
-            scanouts: vec![0; displays.len()],
+            scanouts: vec![Scanout::None; displays.len()],
             displays,
             images: HashMap::new(),
             blobs: HashMap::new(),
+            textures: HashMap::new(),
             stats: Stats {
                 since: Instant::now(),
                 flushes: 0,
@@ -353,11 +429,15 @@ impl<P: Pixels> Gpu<P> {
                     .ok_or(RESP_ERR_INVALID_SCANOUT_ID)?;
                 let mut response = resp_edid {
                     hdr: reply(RESP_OK_EDID, hdr),
-                    size: 128,
+                    size: 256,
                     padding: 0,
                     edid: [0; 1024],
                 };
-                response.edid[..128].copy_from_slice(&edid(display.pixels, display.millimetres));
+                response.edid[..256].copy_from_slice(&edid(
+                    display.pixels,
+                    display.millimetres,
+                    display.refresh,
+                ));
                 Ok(now(response.as_bytes().to_vec()))
             }
             CMD_GET_CAPSET_INFO => {
@@ -407,13 +487,14 @@ impl<P: Pixels> Gpu<P> {
                 let (c, _) = parse::<resource_id>(body)?;
                 if self.images.remove(&c.resource_id).is_none() {
                     self.blobs.remove(&c.resource_id);
+                    self.textures.remove(&c.resource_id);
                     self.rutabaga
                         .unref_resource(c.resource_id)
                         .map_err(|_| RESP_ERR_INVALID_RESOURCE_ID)?;
                 }
                 for shown in &mut self.scanouts {
-                    if *shown == c.resource_id {
-                        *shown = 0;
+                    if shown.shows(c.resource_id) {
+                        *shown = Scanout::None;
                     }
                 }
                 nodata()
@@ -423,13 +504,61 @@ impl<P: Pixels> Gpu<P> {
                 *self
                     .scanouts
                     .get_mut(c.scanout_id as usize)
-                    .ok_or(RESP_ERR_INVALID_SCANOUT_ID)? = c.resource_id;
+                    .ok_or(RESP_ERR_INVALID_SCANOUT_ID)? = match c.resource_id {
+                    0 => Scanout::None,
+                    id if self.images.contains_key(&id) => Scanout::Image(id),
+                    id => {
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            self.textures.entry(id)
+                        {
+                            entry.insert(P::texture(id).ok_or(RESP_ERR_INVALID_RESOURCE_ID)?);
+                        }
+                        Scanout::Texture {
+                            resource_id: id,
+                            width: c.r.width,
+                            height: c.r.height,
+                        }
+                    }
+                };
+                nodata()
+            }
+            CMD_SET_SCANOUT_BLOB => {
+                let (c, _) = parse::<set_scanout_blob>(body)?;
+                let scanout = if c.resource_id == 0 {
+                    Scanout::None
+                } else {
+                    let address = self.map_ptr(c.resource_id)?;
+                    let blob = self
+                        .blobs
+                        .get_mut(&c.resource_id)
+                        .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
+                    let end = c.offsets[0] as u64 + c.strides[0] as u64 * c.height as u64;
+                    if end > blob.size || c.strides[0] < c.width * 4 {
+                        return Err(RESP_ERR_INVALID_PARAMETER);
+                    }
+                    if blob.pixels.is_none() {
+                        let len = blob.size.next_multiple_of(PAGE) as usize;
+                        blob.pixels = Some(P::host(address, len).ok_or(RESP_ERR_UNSPEC)?);
+                    }
+                    Scanout::Blob {
+                        resource_id: c.resource_id,
+                        width: c.width,
+                        height: c.height,
+                        format: c.format,
+                        stride: c.strides[0],
+                        offset: c.offsets[0],
+                    }
+                };
+                *self
+                    .scanouts
+                    .get_mut(c.scanout_id as usize)
+                    .ok_or(RESP_ERR_INVALID_SCANOUT_ID)? = scanout;
                 nodata()
             }
             CMD_RESOURCE_FLUSH => {
                 let (c, _) = parse::<resource_flush>(body)?;
                 for index in 0..self.scanouts.len() {
-                    if self.scanouts[index] == c.resource_id {
+                    if self.scanouts[index].shows(c.resource_id) {
                         self.flushed(index);
                     }
                 }
@@ -447,6 +576,51 @@ impl<P: Pixels> Gpu<P> {
                 self.stats.transfers += 1;
                 self.stats.transfer += took;
                 self.stats.transfer_max = self.stats.transfer_max.max(took);
+                nodata()
+            }
+            CMD_RESOURCE_CREATE_3D => {
+                let (c, _) = parse::<resource_create_3d>(body)?;
+                self.rutabaga
+                    .resource_create_3d(
+                        c.resource_id,
+                        ResourceCreate3D {
+                            target: c.target,
+                            format: c.format,
+                            bind: c.bind,
+                            width: c.width,
+                            height: c.height,
+                            depth: c.depth,
+                            array_size: c.array_size,
+                            last_level: c.last_level,
+                            nr_samples: c.nr_samples,
+                            flags: c.flags,
+                        },
+                    )
+                    .map_err(|_| RESP_ERR_INVALID_RESOURCE_ID)?;
+                nodata()
+            }
+            CMD_TRANSFER_TO_HOST_3D | CMD_TRANSFER_FROM_HOST_3D => {
+                let (c, _) = parse::<transfer_host_3d>(body)?;
+                let transfer = Transfer3D {
+                    x: c.b.x,
+                    y: c.b.y,
+                    z: c.b.z,
+                    w: c.b.w,
+                    h: c.b.h,
+                    d: c.b.d,
+                    level: c.level,
+                    stride: c.stride,
+                    layer_stride: c.layer_stride,
+                    offset: c.offset,
+                };
+                let result = if hdr.type_ == CMD_TRANSFER_TO_HOST_3D {
+                    self.rutabaga
+                        .transfer_write(hdr.ctx_id, c.resource_id, transfer)
+                } else {
+                    self.rutabaga
+                        .transfer_read(hdr.ctx_id, c.resource_id, transfer, None)
+                };
+                result.map_err(unspec)?;
                 nodata()
             }
             CMD_RESOURCE_ATTACH_BACKING => {
@@ -544,15 +718,23 @@ impl<P: Pixels> Gpu<P> {
                         None,
                     )
                     .map_err(unspec)?;
-                self.blobs.insert(c.resource_id, (c.size, None));
+                self.blobs.insert(
+                    c.resource_id,
+                    Blob {
+                        size: c.size,
+                        offset: None,
+                        pixels: None,
+                    },
+                );
                 nodata()
             }
             CMD_RESOURCE_MAP_BLOB => {
                 let (c, _) = parse::<resource_map_blob>(body)?;
-                let (size, _) = *self
+                let size = self
                     .blobs
                     .get(&c.resource_id)
-                    .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
+                    .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?
+                    .size;
                 let address = self.map_ptr(c.resource_id)?;
                 let map_info = self.rutabaga.map_info(c.resource_id).map_err(unspec)?;
                 let size = size.next_multiple_of(PAGE);
@@ -563,7 +745,9 @@ impl<P: Pixels> Gpu<P> {
                     );
                     return Err(RESP_ERR_INVALID_PARAMETER);
                 }
-                self.blobs.insert(c.resource_id, (size, Some(c.offset)));
+                if let Some(blob) = self.blobs.get_mut(&c.resource_id) {
+                    blob.offset = Some(c.offset);
+                }
                 let info = resp_map_info {
                     hdr: reply(RESP_OK_MAP_INFO, hdr),
                     map_info: map_info & RUTABAGA_MAP_CACHE_MASK,
@@ -581,16 +765,16 @@ impl<P: Pixels> Gpu<P> {
             }
             CMD_RESOURCE_UNMAP_BLOB => {
                 let (c, _) = parse::<resource_id>(body)?;
-                let (size, offset) = self
+                let blob = self
                     .blobs
                     .get_mut(&c.resource_id)
                     .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
-                let offset = offset.take().ok_or(RESP_ERR_INVALID_PARAMETER)?;
+                let offset = blob.offset.take().ok_or(RESP_ERR_INVALID_PARAMETER)?;
                 Ok(Reply {
                     bytes: reply(RESP_OK_NODATA, hdr).as_bytes().to_vec(),
                     wait: Wait::Unmap {
                         offset,
-                        size: size.next_multiple_of(PAGE),
+                        size: blob.size.next_multiple_of(PAGE),
                     },
                 })
             }
@@ -617,16 +801,16 @@ impl<P: Pixels> Gpu<P> {
     /// Shows a flush of scanout `index`, counts it, reports every 5 s, and captures scanout 0's
     /// frame when asked.
     fn flushed(&mut self, index: usize) {
-        if let Some(image) = self.images.get(&self.scanouts[index]) {
-            (self.present)(
-                index,
-                Frame {
-                    width: image.width,
-                    height: image.height,
-                    format: image.format,
-                    pixels: &image.pixels,
-                },
-            );
+        let Gpu {
+            scanouts,
+            images,
+            blobs,
+            textures,
+            present,
+            ..
+        } = self;
+        if let Some(frame) = frame(scanouts[index], images, blobs, textures) {
+            present(index, frame);
         }
         let stats = &mut self.stats;
         stats.flushes += 1;
@@ -653,11 +837,58 @@ impl<P: Pixels> Gpu<P> {
         };
         let request = directory.join("capture");
         if fs::remove_file(&request).is_ok()
-            && let Some(image) = self.images.get(&self.scanouts[0])
-            && let Err(error) = png(image, &directory.join("scanout.png"))
+            && let Some(frame) = frame(self.scanouts[0], &self.images, &self.blobs, &self.textures)
+            && let Err(error) = png(&frame, &directory.join("scanout.png"))
         {
             eprintln!("gpu: capture: {error}");
         }
+    }
+}
+
+/// The frame `scanout` shows.
+fn frame<'a, P: Pixels>(
+    scanout: Scanout,
+    images: &'a HashMap<u32, Image<P>>,
+    blobs: &'a HashMap<u32, Blob<P>>,
+    textures: &'a HashMap<u32, P>,
+) -> Option<Frame<'a, P>> {
+    match scanout {
+        Scanout::None => None,
+        Scanout::Texture {
+            resource_id,
+            width,
+            height,
+        } => Some(Frame {
+            width,
+            height,
+            format: FORMAT_B8G8R8A8_UNORM,
+            stride: 0,
+            offset: 0,
+            pixels: textures.get(&resource_id)?,
+        }),
+        Scanout::Image(id) => images.get(&id).map(|image| Frame {
+            width: image.width,
+            height: image.height,
+            format: image.format,
+            stride: image.width * 4,
+            offset: 0,
+            pixels: &image.pixels,
+        }),
+        Scanout::Blob {
+            resource_id,
+            width,
+            height,
+            format,
+            stride,
+            offset,
+        } => Some(Frame {
+            width,
+            height,
+            format,
+            stride,
+            offset,
+            pixels: blobs.get(&resource_id)?.pixels.as_ref()?,
+        }),
     }
 }
 
@@ -730,21 +961,28 @@ fn transfer<P: Pixels>(
     Ok(())
 }
 
-/// Writes the image as an RGBA PNG.
-fn png<P: Pixels>(image: &Image<P>, path: &Path) -> Result<(), Error> {
+/// Writes the frame as an RGBA PNG.
+fn png<P: Pixels>(frame: &Frame<'_, P>, path: &Path) -> Result<(), Error> {
     let file = fs::File::create(path).map_err(|source| Error::File {
         path: path.to_owned(),
         source,
     })?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), image.width, image.height);
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), frame.width, frame.height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
-    let rgba: Vec<u8> = image
-        .pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|p| match image.format {
+    let (stride, offset, row) = (
+        frame.stride as usize,
+        frame.offset as usize,
+        frame.width as usize * 4,
+    );
+    let rgba: Vec<u8> = (0..frame.height as usize)
+        .filter_map(|y| {
+            frame
+                .pixels
+                .get(offset + y * stride..offset + y * stride + row)
+        })
+        .flat_map(|line| line.as_chunks::<4>().0)
+        .flat_map(|p| match frame.format {
             FORMAT_B8G8R8A8_UNORM | FORMAT_B8G8R8X8_UNORM => [p[2], p[1], p[0], 255],
             FORMAT_A8R8G8B8_UNORM | FORMAT_X8R8G8B8_UNORM => [p[1], p[2], p[3], 255],
             FORMAT_A8B8G8R8_UNORM | FORMAT_X8B8G8R8_UNORM => [p[3], p[2], p[1], 255],

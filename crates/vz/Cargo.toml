@@ -26,6 +26,8 @@ gpu = [
     "objc2-app-kit/NSScreen",
     "objc2-app-kit/NSView",
     "objc2-app-kit/NSWindow",
+    "objc2-core-foundation/CFMachPort",
+    "objc2-core-foundation/CFRunLoop",
     "dep:objc2-core-graphics",
     "dep:objc2-metal",
     "dep:objc2-quartz-core",
@@ -147,6 +149,8 @@ objc2-core-graphics = { version = "0.3", optional = true, default-features = fal
     "std",
     "CGDirectDisplay",
     "CGDisplayConfiguration",
+    "CGEvent",
+    "CGEventTypes",
 ] }
 objc2-metal = { version = "0.3", optional = true, default-features = false, features = [
     "std",

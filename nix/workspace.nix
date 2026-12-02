@@ -11,12 +11,23 @@ let
   craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
   inherit (pkgs.stdenv) hostPlatform;
 
+  # The Mac's side of the GPU: the renderer the `vz/gpu` feature links, and KosmicKrisp.
+  gpu = pkgs.callPackage ./gpu-host.nix { };
+  gpuFeature = lib.optionalString hostPlatform.isDarwin " --features vz/gpu";
+
   commonArgs = {
     src = craneLib.cleanCargoSource ../.;
     strictDeps = true;
     pname = "hypervisor";
     version = "0.1.0";
-    buildInputs = lib.optionals hostPlatform.isDarwin [ pkgs.apple-sdk_27 ];
+    # On the Mac the workspace builds with the GPU device.
+    cargoExtraArgs = "--locked" + gpuFeature;
+    nativeBuildInputs = lib.optionals hostPlatform.isDarwin [ pkgs.pkg-config ];
+    buildInputs = lib.optionals hostPlatform.isDarwin [
+      pkgs.apple-sdk_27
+      gpu.virglrenderer
+      pkgs.libepoxy
+    ];
   };
   args = commonArgs // {
     cargoArtifacts = craneLib.buildDepsOnly commonArgs;
@@ -29,7 +40,7 @@ let
       args
       // {
         inherit pname;
-        cargoExtraArgs = "-p ${pname}";
+        cargoExtraArgs = "--locked -p ${pname}" + lib.optionalString (pname == "hypervisor") gpuFeature;
         doCheck = false;
         meta.mainProgram = pname;
       }
@@ -38,6 +49,7 @@ let
   app = import ./app.nix {
     inherit lib pkgs;
     hypervisor = binary "hypervisor";
+    vulkanDriver = gpu.icd.kosmickrisp;
   };
 in
 {
@@ -60,7 +72,7 @@ in
   };
 
   devShells.default = craneLib.devShell {
-    inherit (commonArgs) buildInputs;
+    inherit (commonArgs) buildInputs nativeBuildInputs;
     packages = lib.optionals hostPlatform.isDarwin [ pkgs.rcodesign ];
   };
 }
