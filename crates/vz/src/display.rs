@@ -43,7 +43,7 @@ use objc2_core_graphics::{
     CGDisplayCopyAllDisplayModes, CGDisplayIsBuiltin, CGDisplayMode, CGDisplayScreenSize, CGEvent,
     CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation, CGEventTapOptions,
     CGEventTapPlacement, CGEventTapProxy, CGEventType, CGImage, CGImageAlphaInfo,
-    CGImageByteOrderInfo, CGPreflightPostEventAccess,
+    CGImageByteOrderInfo, CGPreflightPostEventAccess, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{NSNotification, NSNumber, NSObject, NSObjectProtocol, NSString};
 use objc2_metal::{
@@ -279,7 +279,7 @@ fn cursor_image(pixels: &[u8]) -> Option<CFRetained<CGImage>> {
     let side = CURSOR as usize;
     let data = CFData::from_bytes(pixels);
     let provider = CGDataProvider::with_cf_data(Some(&data))?;
-    let space = CGColorSpace::new_device_rgb()?;
+    let space = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) }?;
     unsafe {
         CGImage::new(
             side,
@@ -744,6 +744,9 @@ pub fn run<T: Send + 'static>(
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(&device));
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        // The guest's picture is sRGB, which macOS matches to the panel's colours.
+        let srgb = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) };
+        layer.setColorspace(srgb.as_deref());
         layer.setFramebufferOnly(false);
         // One drawable on the screen and one being filled: a frame is shown at the next refresh.
         layer.setMaximumDrawableCount(2);
@@ -1024,9 +1027,11 @@ fn screen_number(screen: &NSScreen) -> u32 {
         .map_or(0, |number| number.unsignedIntValue())
 }
 
-/// The window's content as the guest's display: its size in the panel's own pixels (the panel's
-/// native mode, whatever resolution macOS renders the screen at) and in millimetres on the panel,
-/// and the screen's refresh rate.
+/// The window's content as the guest's display: its size in the pixels that reach the panel
+/// resampled at most once, and in millimetres on the panel, and the screen's refresh rate. Where
+/// the screen's backing store is a whole multiple of the panel's native mode, macOS scales it
+/// down exactly, and the pixels are the panel's own; in a scaled mode macOS resamples the backing
+/// store to the panel, as it does every app's picture, and the pixels are the backing store's.
 fn display(window: &NSWindow) -> Display {
     let (Some(screen), Some(view)) = (window.screen(), window.contentView()) else {
         return Display {
@@ -1037,10 +1042,13 @@ fn display(window: &NSWindow) -> Display {
     };
     let number = screen_number(&screen);
     let frame = screen.frame().size;
-    let native = native_pixels(number).unwrap_or_else(|| {
-        let backing = screen.convertRectToBacking(screen.frame()).size;
-        (backing.width as u32, backing.height as u32)
-    });
+    let backing = screen.convertRectToBacking(screen.frame()).size;
+    let backing = (backing.width as u32, backing.height as u32);
+    let native = native_pixels(number)
+        .filter(|&(width, height)| {
+            backing.0.is_multiple_of(width) && backing.1.is_multiple_of(height)
+        })
+        .unwrap_or(backing);
     let content = view.bounds().size;
     let share = |part: f64, whole: f64, of: f64| (of * part / whole.max(1.0)).round() as u32;
     let pixels = (

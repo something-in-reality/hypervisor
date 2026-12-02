@@ -51,6 +51,11 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
 - The windows open while the app is an accessory (macOS shows a regular app's windows only once
   it has been active, and refuses activation while the user types); then the app becomes
   regular and asks for activation once. Scratch guests stay accessories on the built-in panel.
+- The guest's mode is the pixel grid that reaches the panel resampled at most once: the panel's
+  native mode where the screen's backing store is a whole multiple of it (the layer draws each
+  guest pixel as a block, which macOS scales back exactly), else the backing store's size, drawn
+  1:1 (a scaled mode, which macOS resamples once for every app). The layer is tagged sRGB. The
+  guest's compositor picks its scale from the panel's size in the EDID.
 - The pointer is the Mac's cursor. Its position over the view goes to the guest as an absolute
   pointer (`hypervisor pointer`, uinput; axes span the displays left to right) with buttons and
   high-resolution wheels; macOS's scrolling, momentum included, is the wheel. Its image over

@@ -78,7 +78,7 @@ let
       ./virglrenderer.patch
       # Texture uploads gather the guest's data into a pixel unpack buffer, which ANGLE copies
       # to the texture on the GPU from a buffer it reuses; without one each upload wrote the
-      # data twice into newly allocated memory. The BGRA swizzle is vectorized.
+      # data twice into newly allocated memory. The BGRA swizzle uses NEON.
       ./virglrenderer-upload.patch
     ];
 
