@@ -97,6 +97,11 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT` and the plane's hot spot. `nix/niri.nix` is niri with
   Smithay patched to do so, and the guest module's default `programs.niri.package`; a compositor
   without it draws its pointer into the frame, under the Mac's arrow.
+- `renderer = "venus"`: the device offers the Venus capset alone. The guest module's Mesa
+  (`nix/mesa.nix`) names zink for such a device and flushes zink in one batch, one ring
+  submission and one fence per flush. The Mac's render server runs a worker process per context
+  on KosmicKrisp (`nix/kosmickrisp.nix`: Mesa main and `nix/kosmickrisp/`), so a driver fault ends
+  one context; its ring thread submits the fence a guest orders after the ring.
 - A CPU-rendered client's buffer reaches the GPU through virgl's texture upload:
   `nix/virglrenderer-upload.patch` gathers the guest's pages into a pixel unpack buffer, which
   ANGLE copies to the texture on the GPU from Metal buffers it reuses: one copy on the renderer
