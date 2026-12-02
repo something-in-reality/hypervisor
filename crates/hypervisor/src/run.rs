@@ -544,10 +544,8 @@ impl Guest {
             began.elapsed().as_secs_f32()
         );
         let running = self.running.lock().unwrap().clone();
-        // A file that no longer reads asks for nothing new: the machine's hardware stands.
-        let asked = read(&self.path).map_or(running.hardware.clone(), |(candidate, _)| {
-            candidate.hardware(&self.host)
-        });
+        let candidate = read(&self.path).ok().map(|(candidate, _)| candidate);
+        let asked = running.asked(candidate.as_ref(), &self.host);
         let unsaved = plan::unsaved(&running.hardware, &asked);
         let name = running.config.name.clone();
         let mut stopping = Stopping {

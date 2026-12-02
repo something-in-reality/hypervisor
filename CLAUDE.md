@@ -146,7 +146,8 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
     the file asks for less than the machine was started with (after `reduced: <why>` the same
     words follow a `;`);
   - `memory 8GiB -> 1GiB refused: below the minimum 2GiB`, for a file that asks for less than
-    a guest runs with: a running guest keeps the memory it has, and none starts.
+    a guest runs with: a running guest keeps the memory it has, and none starts. A stop under a
+    refused file saves the machine as it runs (`Running::asked`).
 - **Permissions**, each asked once per signing identity, by the owner's click: files on a
   network volume at the first mount of a home (until then the mount is cut off after 10 s,
   logged once, and tried again after 60 s and then every 5 minutes), the microphone at the

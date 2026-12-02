@@ -28,6 +28,18 @@ impl Running {
         self.config.usb.clone_from(&candidate.usb);
         self.config.forwards.clone_from(&candidate.forwards);
     }
+
+    /// The hardware the file asks for when the guest stops: `candidate`'s on `host`, or the
+    /// machine's own for a file that does not read (`None`) or that is refused, neither of which
+    /// asks the running guest for anything.
+    pub fn asked(&self, candidate: Option<&Config>, host: &Host) -> Hardware {
+        candidate
+            .filter(|candidate| !plan(Some(self), candidate, host, &[]).refused())
+            .map_or_else(
+                || self.hardware.clone(),
+                |candidate| candidate.hardware(host),
+            )
+    }
 }
 
 /// When a changed property takes effect.
@@ -543,6 +555,31 @@ mod tests {
             "memory 1GiB -> 1GiB refused: below the minimum 2GiB\n"
         );
         assert!(plan.refused());
+    }
+
+    #[test]
+    fn a_stop_asks_what_an_applied_file_asks() {
+        let running = running("memory = \"8GiB\"", 8);
+        let asked = |text: &str| running.asked(Some(&config(text)), &HOST);
+        assert_eq!(asked("memory = \"8GiB\""), running.hardware);
+        assert_eq!(asked("memory = \"4GiB\"").memory, 4 * GIB);
+        assert!(
+            asked("memory = \"8GiB\"\nsound = { output = true }")
+                .sound
+                .output
+        );
+        // A file that does not read, or is refused, leaves the machine's hardware to be saved.
+        assert_eq!(running.asked(None, &HOST), running.hardware);
+        assert_eq!(asked("memory = \"1GiB\""), running.hardware);
+        let renamed = Config {
+            name: "work".into(),
+            ..running.config.clone()
+        };
+        assert_eq!(running.asked(Some(&renamed), &HOST), running.hardware);
+        assert_eq!(
+            unsaved(&running.hardware, &asked("memory = \"1GiB\"")),
+            None
+        );
     }
 
     #[test]
