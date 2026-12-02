@@ -185,9 +185,9 @@ and the procedure. Baselines are today's guest under vfkit (E§D).
 | | Requirement | Check |
 |---|---|---|
 | R3.1 | The guest has its configured memory | A: with `memory = "16GiB"`, `lsmem` reports 16 GiB online; `free -b` total is reported beside it (the kernel's own reservation keeps it 2 to 4% lower, so the earlier 1% bound on `free` cannot hold on any Linux guest) |
-| R3.2 | Freed memory returns to the Mac | A: after `stress-ng --vm 1 --vm-bytes 10G -t 60s`, the footprint of this guest's VZ XPC process falls 7 GiB or more within 60 s, and `kern.memorystatus_vm_pressure_level` is 1 |
+| R3.2 | Freed memory returns to the Mac | Not met on macOS 27, no check (E§H) |
 | R3.3 | Guests share the Mac. Each running guest's effective limit is min(its `memory`, the Mac's memory − 2 GiB − the other running guests' effective limits). A guest whose full limit does not fit runs at the remainder, and grows back live when another stops. Start is refused below 2 GiB. Guests find each other through links `~/Library/Application Support/hypervisor/running/<name>` to their control sockets; unreachable links are ignored | A: two scratch guests with limits 12 and 8 GiB; the second runs at 4 GiB, `plan` shows `memory 8GiB -> 4GiB reduced: <first> holds 12GiB`, and it is at 8 GiB within 5 s of the first stopping |
-| R3.4 | Under pressure on the Mac, a guest gives way to what it cannot free, never further | A: with 8 GiB anonymous in the guest, push the Mac to pressure level 2; the target falls within 30 s, with no guest OOM, and recovers after |
+| R3.4 | Under pressure on the Mac, a guest gives way to what it cannot free, never further | Not met on macOS 27, no check (E§H) |
 | R3.5 | Five parallel Rust builds finish | O: five concurrent `cargo build --release` finish with no OOM; the Mac never reaches pressure level 4 |
 | E-mem | Measured: releasing a `VZGuestMemoryMapping` page through any `madvise` or `msync` call lowers the framework process's footprint by nothing (0 MiB of 1 GiB, E§H) | Done |
 
