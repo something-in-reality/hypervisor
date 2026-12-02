@@ -289,6 +289,27 @@ impl Frames {
     }
 }
 
+/// The size in points of the Mac cursor that shows a guest pointer image of `side` pixels, where
+/// the guest's `mode` is `pixels` wide over a view `points` wide: each of the image's pixels
+/// covers what a pixel of the guest's frame covers, so the pointer is the size the guest drew it.
+pub fn cursor_points(side: u32, pixels: u32, points: f64) -> f64 {
+    f64::from(side) * points / f64::from(pixels.max(1))
+}
+
+/// The width and height of what is not clear in a square B8G8R8A8 image of `side` pixels.
+pub fn drawn(pixels: &[u8], side: usize) -> (usize, usize) {
+    let opaque = |x: usize, y: usize| pixels.get((y * side + x) * 4 + 3).is_some_and(|&a| a != 0);
+    let span = |used: &dyn Fn(usize) -> bool| {
+        let first = (0..side).find(|&at| used(at));
+        let last = (0..side).rfind(|&at| used(at));
+        first.zip(last).map_or(0, |(first, last)| last - first + 1)
+    };
+    (
+        span(&|x| (0..side).any(|y| opaque(x, y))),
+        span(&|y| (0..side).any(|x| opaque(x, y))),
+    )
+}
+
 /// The drawables of a display's layer: one on the screen, one the window server holds until its
 /// next refresh, and one to fill.
 ///
@@ -484,6 +505,26 @@ mod tests {
         assert!((report.queued.max() - 2.0).abs() < 1e-6);
         assert!((report.copy.mean() - 1.0).abs() < 1e-6);
         assert_eq!(report.key.count(), 0);
+    }
+
+    #[test]
+    fn the_cursor_covers_the_guest_pixels_it_was_drawn_in() {
+        // The built-in panel's scaled mode: 3600 guest pixels over 1800 points.
+        assert_eq!(cursor_points(64, 3600, 1800.0), 32.0);
+        // An external panel at its native 2560 pixels over 2560 points.
+        assert_eq!(cursor_points(64, 2560, 2560.0), 64.0);
+        // A window two thirds of the built-in panel.
+        assert_eq!(cursor_points(64, 2400, 1200.0), 32.0);
+    }
+
+    #[test]
+    fn what_is_drawn_in_a_pointer_image() {
+        let mut image = vec![0u8; 8 * 8 * 4];
+        for (x, y) in [(1, 2), (3, 2), (2, 6)] {
+            image[(y * 8 + x) * 4 + 3] = 255;
+        }
+        assert_eq!(drawn(&image, 8), (3, 5));
+        assert_eq!(drawn(&[0; 8 * 8 * 4], 8), (0, 0));
     }
 
     #[test]

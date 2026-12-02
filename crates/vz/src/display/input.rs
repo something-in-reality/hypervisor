@@ -169,10 +169,10 @@ pub(super) fn cursor(cursor: Cursor) {
     let Some(image) = cursor_image(&pixels) else {
         return;
     };
-    static FIRST: std::sync::Once = std::sync::Once::new();
-    FIRST.call_once(|| {
-        eprintln!("display {scanout}: the guest's pointer image arrived, hot spot {hot:?}")
-    });
+    let (width, height) = hypervisor_core::display::drawn(&pixels, CURSOR as usize);
+    eprintln!(
+        "display {scanout}: pointer image {width}x{height} drawn of {CURSOR}x{CURSOR}, hot spot {hot:?}"
+    );
     let shown = Shown::Image(CursorImage(image), hot);
     DispatchQueue::main().exec_async(move || {
         VIEWS.with_borrow(|views| {
@@ -476,7 +476,7 @@ impl InputView {
         // Scanout pixels to the view's points; the frame fills the view.
         let width = ivars.screens.size(ivars.index).pixels.0;
         let scale = self.bounds().size.width / f64::from(width.max(1));
-        let side = f64::from(CURSOR) * scale;
+        let side = hypervisor_core::display::cursor_points(CURSOR, width, self.bounds().size.width);
         let size = CGSize::new(side, side);
         let shown = ivars.shown.borrow();
         let Shown::Image(CursorImage(image), hot) = &*shown else {
