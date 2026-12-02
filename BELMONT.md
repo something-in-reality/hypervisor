@@ -132,7 +132,7 @@ The binary every command below names is
      session. If the file's hardware (memory raised, shares, sound, directory) differs from the
      running machine's, SIGTERM shuts the guest down instead (up to 90 s) and the next start boots.
    - The guest powering itself off ends the process with exit 0; with `KeepAlive` launchd starts
-     it again, as the vfkit job did.
+     it again.
    - A saved state is used only if `disk.raw` is untouched since (inode, size, modification time):
      after `belmont build`/`apply` writes the disk the next start is a cold boot.
 3. **In the guest's NixOS configuration**: import `hypervisor.nixosModules.guest` and set
@@ -162,40 +162,10 @@ The binary every command below names is
    `at restart` line is belmont's "restarts guest `<name>`".
 
 belmont hands over: name, directory, disk size, memory, shares, whether the home is mounted. The
-hypervisor derives the rest. Without the guest module a guest still boots and is reached as today
-(same MAC, same lease, same share tags, belmont's daemon over the network); it only lacks ssh
+hypervisor derives the rest. Without the guest module a guest still boots and is reached through belmont's daemon over the
+network; it only lacks ssh
 over vsock, the home mount and the clock step after a restore (set `home = false` until the guest
 has the module).
-
-## Deletable when C1 lands (parity, ssh and the home over vsock)
-
-- `nix/darwin/guests.nix`: the whole launchd script: `address`, `attached`, `detach`, `attach`,
-  `truncate`, the vfkit command line, the `stop` trap and the wait loop; the `mac` and `leased`
-  functions; the `vfkit`, `curl` and `coreutils` runtime inputs; the `vfkit.sock` and `vfkit.log`
-  files. What remains of the file is items 1 and 2 above and the directory's creation.
-- `nix/nixos/homes.nix`: all of it (Samba, the `_gateway` host rule, firewall port 445). The guest
-  module serves the home on loopback, reached over vsock.
-- The DHCP lease lookup and every use of the guest's NAT address on the Mac.
-- `belmont exec <guest>` from the Mac need not ride the daemon: `hypervisor connect` reaches the
-  guest's own sshd (a systemd socket unit), so a daemon restart ends no terminal, and nothing
-  dials the Mac from the guest. (Reaching the Mac from the guest stays belmont's.)
-- The per-guest core count (belmont's "every core but two") and the system-level directory
-  creation, if the directory moves into the owner's home.
-- Stays until C8: `nix/shares.nix`'s `tag` and the virtiofs mounts in `nix/nixos/configuration.nix`
-  (the hypervisor derives the same tags, so they keep working).
-
-## Deletable when C3 lands (memory and live changes)
-
-- A change of configuration is a file write: belmont no longer re-creates the launchd job.
-  Lowering `memory` and toggling `home` apply live; raising `memory`, shares, sound and the disk
-  size apply at the next start, which `hypervisor plan` says before anything is written.
-- `memory` is the machine's size, and what the guest frees returns to the Mac, so a declaration
-  can give the guest more than the Mac could spare under vfkit.
-
-## Deletable when C4 lands (saved state)
-
-- Nothing more in belmont; a Mac switch that restarts the agent now keeps the guest's session.
-  `ExitTimeOut` 120 stays (a save takes seconds; a hardware change still shuts the guest down).
 
 ## Deletable when C8 lands (shares, after the headless set)
 

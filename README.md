@@ -94,8 +94,6 @@ checks in `checks/`.
   - installs and signs the app with the owner's key;
   - asks `hypervisor plan` whether a change restarts the guest;
   - imports the guest module into the guest's NixOS configuration.
-- This replaces belmont's vfkit launchd script, its lease lookup and its SMB mount. vfkit stays the
-  fallback until the switch: the first guest, `dev`, boots unchanged.
 
 **With macOS.**
 - The hypervisor is a launchd agent in the owner's login session, where windows, sound and

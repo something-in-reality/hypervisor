@@ -467,8 +467,7 @@ its checks.
   unchanged; C8 replaces them with one device and makes shares live.
 - **Returning memory to the Mac (R3.2, R3.4, E-mem)**: measured not met by the stock balloon. The
   custom balloon is the first custom virtio device, so it comes with the `devices` crate and the
-  macOS 27 bindings, before the display work. Until then a guest keeps what it has touched, as
-  under vfkit.
+  macOS 27 bindings, before the display work. Until then a guest keeps what it has touched.
 - **Raising `memory` live**: no hot-add, and a balloon held under a higher ceiling is not a limit
   (see "Memory"); it applies at restart, which saved state makes cheap for everything but the size.
 - **`hypervisor.log`**: standard error is the log; launchd names the file.
