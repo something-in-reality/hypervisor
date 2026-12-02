@@ -230,6 +230,8 @@ struct Presented {
     /// The sum and the maximum of flush-to-screen times in this window.
     waited: f64,
     slowest: f64,
+    /// Frames whose drawable was never shown.
+    unshown: u64,
 }
 
 /// A cursor image, which the main thread sets as its layer's contents.
@@ -289,6 +291,10 @@ impl Presented {
     /// Records a frame flushed at `flushed` and shown at `time`, both on the media clock.
     fn record(&mut self, index: usize, flushed: f64, time: f64) {
         if time == 0.0 {
+            self.unshown += 1;
+            if self.unshown.is_power_of_two() {
+                eprintln!("display {index}: {} frames not shown", self.unshown);
+            }
             return;
         }
         if self.last == 0.0 {
@@ -457,6 +463,7 @@ impl Screens {
     /// copies it into the layer's next drawable, which waits for the display to free one.
     fn presenter(&self, index: usize) {
         let screen = &self.0.screens[index];
+        let mut first = true;
         loop {
             let mut mailbox = screen.mailbox.lock().unwrap();
             let staged = loop {
@@ -473,6 +480,13 @@ impl Screens {
             drop(mailbox);
             for (_, then) in ready {
                 then();
+            }
+            if std::mem::take(&mut first) {
+                let bounds = screen.layer.bounds().size;
+                eprintln!(
+                    "display {index}: first frame {}x{} into a layer of {}x{} points",
+                    staged.width, staged.height, bounds.width, bounds.height
+                );
             }
             self.show(index, staged);
         }
@@ -639,9 +653,8 @@ pub fn run<T: Send + 'static>(
     NSEvent::setMouseCoalescingEnabled(false);
     for (window, screen) in windows.iter().zip(&shared.0.screens) {
         let view = InputView::new(mtm, shared.clone());
-        // A layer-hosting view: the layer first, then `wantsLayer`, so AppKit leaves it alone.
-        view.setLayer(Some(&screen.layer));
         view.setWantsLayer(true);
+        view.setLayer(Some(&screen.layer));
         view.setAllowedTouchTypes(NSTouchTypeMask::Indirect);
         window.setContentView(Some(&view));
         window.makeFirstResponder(Some(&view));
