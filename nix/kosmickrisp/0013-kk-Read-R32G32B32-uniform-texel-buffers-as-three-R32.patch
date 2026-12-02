@@ -16,9 +16,9 @@ divides by three. Other texel buffers read their one texel as before.
  src/kosmickrisp/vulkan/kk_buffer_view.h       |  2 +
  src/kosmickrisp/vulkan/kk_descriptor_set.c    |  3 +-
  .../vulkan/kk_descriptor_set_layout.c         |  3 +
- src/kosmickrisp/vulkan/kk_descriptor_types.h  | 13 +++++
- .../vulkan/kk_nir_lower_descriptors.c         | 58 +++++++++++++++++++
- 6 files changed, 111 insertions(+), 2 deletions(-)
+ src/kosmickrisp/vulkan/kk_descriptor_types.h  | 13 ++++
+ .../vulkan/kk_nir_lower_descriptors.c         | 59 +++++++++++++++++++
+ 6 files changed, 112 insertions(+), 2 deletions(-)
 
 diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.c b/src/kosmickrisp/vulkan/kk_buffer_view.c
 index a25e703f2c2..dd7d470462f 100644
@@ -165,10 +165,10 @@ index f4ac79c2f43..7422a3eebbf 100644
  struct kk_buffer_address {
     uint64_t base_addr;
 diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
-index 6a916d591e3..0448407353a 100644
+index 6a916d591e3..13760a013dd 100644
 --- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
 +++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
-@@ -469,6 +469,60 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
+@@ -469,6 +469,61 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
     }
  }
  
@@ -210,11 +210,12 @@ index 6a916d591e3..0448407353a 100644
 +   b->cursor = nir_after_instr(&tex->instr);
 +   nir_def *rgb[3] = {nir_channel(b, texel, 0)};
 +   for (unsigned i = 1; i < 3; i++) {
++      nir_def *next_coord =
++         nir_bcsel(b, rgb32, nir_iadd_imm(b, first, i), first);
 +      nir_tex_instr *next =
 +         nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
 +      nir_builder_instr_insert(b, &next->instr);
-+      nir_src_rewrite(&next->src[coord_index].src,
-+                      nir_bcsel(b, rgb32, nir_iadd_imm(b, first, i), first));
++      nir_src_rewrite(&next->src[coord_index].src, next_coord);
 +      rgb[i] = nir_channel(b, &next->def, 0);
 +   }
 +   nir_def *one =
@@ -229,7 +230,7 @@ index 6a916d591e3..0448407353a 100644
  static bool
  lower_tex(nir_builder *b, nir_tex_instr *tex,
            const struct lower_descriptors_ctx *ctx)
-@@ -608,6 +662,10 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
+@@ -608,6 +663,10 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
        nir_tex_instr_add_src(tex, nir_tex_src_max_lod_kk, lod_max);
     }
  
