@@ -234,8 +234,8 @@ pub struct Hardware {
     pub cpus: usize,
     /// The machine's memory, fixed at start; the balloon only takes memory away from it.
     pub memory: u64,
-    /// The NAT network device's address; `None`, no network device.
-    pub mac: Option<Mac>,
+    /// The NAT network device's address.
+    pub mac: Mac,
     pub disk: PathBuf,
     /// One virtiofs device each, under `Share::tag`.
     pub shares: Vec<Share>,
@@ -309,7 +309,7 @@ impl Config {
         Hardware {
             cpus: host.cpus.saturating_sub(2).max(1),
             memory: memory.min(host.maximum_guest_memory),
-            mac: Some(self.mac()),
+            mac: self.mac(),
             disk: self.disk(),
             shares: self.shares.clone(),
             sound: self.sound,
@@ -528,7 +528,7 @@ mod tests {
             Hardware {
                 cpus: 10,
                 memory: 8 * GIB,
-                mac: Some(config.mac()),
+                mac: config.mac(),
                 disk: "/Users/dyl/Library/Application Support/hypervisor/dev/disk.raw".into(),
                 shares: config.shares.clone(),
                 sound: Sound {
@@ -544,7 +544,7 @@ mod tests {
     #[test]
     fn displays_default_to_none_in_files_and_records() {
         assert_eq!(parse("name = \"dev\"\ndisplays = 2").unwrap().displays, 2);
-        let record = r#"{"cpus":1,"memory":1,"mac":null,"disk":"/d","shares":[],
+        let record = r#"{"cpus":1,"memory":1,"mac":[2,1,2,3,4,5],"disk":"/d","shares":[],
             "sound":{"output":false,"input":false},"nested_virtualization":false}"#;
         let hardware: Hardware = serde_json::from_str(record).unwrap();
         assert_eq!(hardware.displays, 0);

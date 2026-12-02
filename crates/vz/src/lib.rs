@@ -646,20 +646,19 @@ fn configuration(
             VZXHCIControllerConfiguration::new().into_super(),
         ]));
 
-        if let Some(address) = hardware.mac {
-            let mac = VZMACAddress::initWithString(
-                VZMACAddress::alloc(),
-                &NSString::from_str(&address.to_string()),
-            )
-            .ok_or_else(|| Error::Framework {
-                operation: "network",
-                message: format!("invalid MAC address `{address}`"),
-            })?;
-            let network = VZVirtioNetworkDeviceConfiguration::new();
-            network.setAttachment(Some(&VZNATNetworkDeviceAttachment::new()));
-            network.setMACAddress(&mac);
-            configuration.setNetworkDevices(&NSArray::from_retained_slice(&[network.into_super()]));
-        }
+        let address = hardware.mac;
+        let mac = VZMACAddress::initWithString(
+            VZMACAddress::alloc(),
+            &NSString::from_str(&address.to_string()),
+        )
+        .ok_or_else(|| Error::Framework {
+            operation: "network",
+            message: format!("invalid MAC address `{address}`"),
+        })?;
+        let network = VZVirtioNetworkDeviceConfiguration::new();
+        network.setAttachment(Some(&VZNATNetworkDeviceAttachment::new()));
+        network.setMACAddress(&mac);
+        configuration.setNetworkDevices(&NSArray::from_retained_slice(&[network.into_super()]));
 
         let console =
             VZFileHandleSerialPortAttachment::initWithFileHandleForReading_fileHandleForWriting(

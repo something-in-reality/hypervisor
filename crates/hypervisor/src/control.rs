@@ -199,7 +199,7 @@ mod tests {
             hardware: Hardware {
                 cpus: 8,
                 memory: 16 << 30,
-                mac: Some(Mac([2, 1, 2, 3, 4, 5])),
+                mac: Mac([2, 1, 2, 3, 4, 5]),
                 disk: directory.join("disk.raw"),
                 shares: Vec::new(),
                 sound: Sound::default(),
