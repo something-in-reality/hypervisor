@@ -93,6 +93,15 @@ in
       '';
       services.fstrim.enable = false;
 
+      # A history of CPU, memory, swap, disk and network: sysstat's sadc samples each minute, disks
+      # included, into /var/log/sa, which keeps seven days; `sar` reads it.
+      services.sysstat = {
+        enable = lib.mkDefault true;
+        collect-frequency = lib.mkDefault "*:*:00";
+        collect-args = lib.mkDefault "-S DISK 1 1";
+      };
+      environment.systemPackages = lib.mkIf config.services.sysstat.enable [ pkgs.sysstat ];
+
       # The system's sshd, its configuration and its host keys serve the vsock sessions.
       services.openssh.enable = lib.mkDefault true;
 
