@@ -624,7 +624,6 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "hypervisor-core",
- "libc",
  "proptest",
  "rustix",
  "serde",

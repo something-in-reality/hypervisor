@@ -13,7 +13,6 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-libc.workspace = true
 rustix = { version = "1", features = ["termios", "fs", "net", "process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -356,12 +356,14 @@ pub fn localize(peer: &Peer, paths: &[PathBuf], copies: &Path) -> Vec<PathBuf> {
 mod tests {
     use std::os::unix::net::UnixStream;
 
+    use proptest::prelude::*;
+
     use super::*;
 
     /// A clipboard holding fixed data, which records the offers it receives. Its file is named by
     /// the first path and read from the second.
     struct Fixed {
-        text: &'static str,
+        text: Vec<u8>,
         file: Option<(PathBuf, PathBuf)>,
         offers: Mutex<Vec<Vec<String>>>,
     }
@@ -371,7 +373,7 @@ mod tests {
             self.offers.lock().unwrap().push(types);
         }
         fn data(&self, mime: &str) -> Option<Vec<u8>> {
-            (mime == TEXT).then(|| self.text.as_bytes().to_vec())
+            (mime == TEXT).then(|| self.text.clone())
         }
         fn file(&self, path: &Path) -> Option<File> {
             let (named, real) = self.file.as_ref()?;
@@ -379,9 +381,9 @@ mod tests {
         }
     }
 
-    fn fixed(text: &'static str, file: Option<(PathBuf, PathBuf)>) -> Arc<Fixed> {
+    fn fixed(text: &str, file: Option<(PathBuf, PathBuf)>) -> Arc<Fixed> {
         Arc::new(Fixed {
-            text,
+            text: text.into(),
             file,
             offers: Mutex::new(Vec::new()),
         })
@@ -501,5 +503,63 @@ mod tests {
             Some("text/plain")
         );
         assert_eq!(text_type(&[PNG.into()]), None);
+    }
+
+    #[test]
+    fn data_nobody_asked_for_is_read_past() {
+        // `Data` nobody asked for is dropped, and the stream stays at the next message.
+        let (mut raw, b) = UnixStream::pair().unwrap();
+        let guest_side = fixed("", None);
+        let _guest = connect(b.try_clone().unwrap(), b, guest_side.clone());
+        raw.write_all(b"{\"data\":{\"length\":5}}\nstray\"unavailable\"\n")
+            .unwrap();
+        raw.write_all(b"{\"offer\":{\"types\":[\"image/png\"]}}\n{\"want\":{\"mime\":\"x\"}}\n")
+            .unwrap();
+        let mut answer = String::new();
+        BufReader::new(&raw).read_line(&mut answer).unwrap();
+        assert_eq!(answer, "\"unavailable\"\n");
+        assert_eq!(*guest_side.offers.lock().unwrap(), [vec![PNG.to_owned()]]);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        /// Whatever bytes a clipboard holds, line ends and braces among them, cross whole,
+        /// and the connection carries the next request after them.
+        #[test]
+        fn data_crosses_whole(
+            data in proptest::collection::vec(any::<u8>(), 0..2048),
+            repeat in 1usize..400,
+        ) {
+            let data = data.repeat(repeat);
+            let mac = Arc::new(Fixed {
+                text: data.clone(),
+                file: None,
+                offers: Mutex::new(Vec::new()),
+            });
+            let (_mac, guest) = pair(mac, fixed("", None));
+            prop_assert!(guest.want(TEXT).unwrap() == data);
+            prop_assert_eq!(guest.want(PNG).unwrap_err().kind(), io::ErrorKind::NotFound);
+            prop_assert!(guest.want(TEXT).unwrap() == data);
+        }
+    }
+
+    proptest! {
+        /// A list names the same files on the other side, whatever characters their names hold.
+        /// A path with `.` or `..` in it does not: a URL has them resolved.
+        #[test]
+        fn a_uri_list_names_the_paths_it_was_made_from(
+            names in proptest::collection::vec(
+                proptest::collection::vec("[^/\0]{1,8}", 1..4),
+                0..4,
+            ),
+        ) {
+            let paths: Vec<PathBuf> = names
+                .iter()
+                .map(|names| Path::new("/").join(names.join("/")))
+                .collect();
+            prop_assume!(names.iter().flatten().all(|name| name != "." && name != ".."));
+            prop_assert_eq!(super::paths(&uri_list(&paths)), paths);
+        }
     }
 }
