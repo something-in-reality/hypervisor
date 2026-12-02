@@ -68,8 +68,8 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   against a model of the display in tests, on Linux.
 - A guest client that renders without waiting for the compositor (glmark2, 1,700 frames/s) fills
   the GPU's queue: the copy waits 27 to 35 ms for the GPU behind the client's frames, as the
-  guest compositor's pass does before it, and the layer's two drawables then bound the rate at
-  about 50 frames/s. virgl gives every guest context one ANGLE command queue.
+  guest compositor's pass does before it, and the layer's drawables at that latency bound the rate.
+  virgl gives every guest context one ANGLE command queue.
 - `vz::display` is `window` (the window and the guest's display as it shows it), `presenter`
   (the layer, the frames' mailbox and the thread) and `input` (the view, the key tap, the
   cursor); what they decide without macOS is `core::display`, tested on Linux. Every 5 s of
