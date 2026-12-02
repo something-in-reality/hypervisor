@@ -70,6 +70,7 @@ in
       # default, preen (`-p`), fsck stops at the first problem it may not fix alone, the initrd
       # falls to its emergency shell, and with `boot.panic_on_fail` the guest reboots into the
       # same check without end. Nobody answers a guest's console.
+      #
       # virtio-snd waits up to 10 s for the Mac to answer a request (1 s by default): the first
       # start of the Mac's output device in the login session takes up to 4.3 s.
       boot.kernelParams = [

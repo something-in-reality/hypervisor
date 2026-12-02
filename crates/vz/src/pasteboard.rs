@@ -48,9 +48,11 @@ pub struct Pasteboard {
 }
 
 impl Pasteboard {
-    /// The general pasteboard; `None` outside the login session, where there is no pasteboard. `changed` is called on the pasteboard's thread with the kinds it
-    /// holds each time another process changes it; a change written through `write` is not
-    /// reported.
+    /// Opens the general pasteboard on a thread of its own; `None` outside the login session,
+    /// where there is no pasteboard.
+    ///
+    /// `changed` is called on that thread with the kinds the pasteboard holds each time another
+    /// process changes it; a change written through `write` is not reported.
     pub fn open(changed: impl Fn(Vec<Kind>) + Send + 'static) -> Option<Pasteboard> {
         let (requests, queue) = mpsc::channel();
         let (opened, open) = mpsc::channel();

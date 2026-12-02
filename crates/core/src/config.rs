@@ -24,7 +24,7 @@ pub enum Error {
     Relative(PathBuf),
 }
 
-/// A number of bytes, written `16GiB`.
+/// A number of bytes, written as a whole number and a binary unit: `16GiB`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Bytes(pub u64);
 
@@ -183,6 +183,10 @@ struct File {
 }
 
 /// One guest, as its TOML file states it. Unknown keys are refused.
+///
+/// The serde form is the record a running hypervisor answers with (`plan::Running`), not the
+/// file's: a key added after the first release has a default, so an older hypervisor's record
+/// still reads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     /// The guest's name: lowercase letters, digits and `-`.
@@ -511,6 +515,42 @@ mod tests {
         let error = parse("name = \"dev\"\nmemory = \"16GB\"").unwrap_err();
         let cause = std::error::Error::source(&error).unwrap().to_string();
         assert!(cause.contains("invalid size `16GB`"), "{cause}");
+    }
+
+    #[test]
+    fn sizes_parse_and_display() {
+        for (text, bytes) in [
+            ("0B", 0),
+            ("1000B", 1000),
+            ("1KiB", 1 << 10),
+            ("512MiB", 512 * MIB),
+            ("16GiB", 16 * GIB),
+            ("2TiB", 2 << 40),
+        ] {
+            assert_eq!(text.parse::<Bytes>().unwrap(), Bytes(bytes), "{text}");
+            assert_eq!(Bytes(bytes).to_string(), text);
+        }
+        // The largest unit that divides the value.
+        assert_eq!(Bytes(1024 * GIB).to_string(), "1TiB");
+        assert_eq!(Bytes(1536 * MIB).to_string(), "1536MiB");
+        // Spaces before the unit are allowed.
+        assert_eq!("16 GiB".parse::<Bytes>().unwrap(), Bytes(16 * GIB));
+        for text in [
+            "",
+            "16",
+            "GiB",
+            "16GB",
+            "16gib",
+            "-1GiB",
+            "1.5GiB",
+            "16GiB ",
+            "99999999999TiB",
+        ] {
+            assert!(
+                matches!(text.parse::<Bytes>(), Err(Error::Size(size)) if size == text),
+                "{text}"
+            );
+        }
     }
 
     #[test]

@@ -62,7 +62,7 @@ enum Event {
     Stopped(Stopped),
 }
 
-/// The agent's connection.
+/// A connection to the guest's agent (`protocol`), with what was sent over it.
 struct Agent {
     reader: BufReader<File>,
     writer: File,
@@ -114,7 +114,9 @@ impl Agent {
 
 /// A running guest and what the hypervisor holds for it.
 struct Guest {
+    /// The configuration file.
     path: PathBuf,
+    /// The Mac user's home directory.
     home: PathBuf,
     host: Host,
     machine: Arc<Machine>,
@@ -135,7 +137,8 @@ struct Guest {
     backoff: Option<Instant>,
     /// The guest session's clipboard; none outside the login session.
     clipboard: Option<Clipboard>,
-    ticked: SystemTime,
+    /// The wall clock at the last exchange with the agent.
+    exchanged: SystemTime,
     started: Instant,
     /// The guest's input devices, which the windows write into; connected once they answer.
     input: Option<Arc<Mutex<Option<Connection>>>>,
@@ -388,7 +391,7 @@ fn guest(
         mounted: None,
         refused: None,
         backoff: None,
-        ticked: SystemTime::now(),
+        exchanged: SystemTime::now(),
         started,
         input,
         _control: control,
@@ -453,16 +456,19 @@ impl Guest {
         }
     }
 
-    /// One exchange with the agent, connecting first when there is no connection; true when the
-    /// agent answered. A new connection, and a wall clock that ran ahead of the ticks as
-    /// after the Mac slept, step the guest's clock; a new connection, and a change of the Mac's
-    /// power, set the guest's. The guest's notifications are shown on the Mac.
+    /// Brings the guest's agent up to date and returns whether it answered, connecting first
+    /// when there is no connection.
+    ///
+    /// The guest's clock is stepped on a new connection and when the wall clock ran ahead of the
+    /// ticks, as it does while the Mac sleeps. The Mac's power is sent on a new connection and
+    /// when it changes. The guest's notifications are shown on the Mac. An agent that fails any
+    /// request is disconnected, and the next tick connects again.
     fn exchange(&mut self) -> bool {
         let now = SystemTime::now();
         let slept = now
-            .duration_since(self.ticked)
+            .duration_since(self.exchanged)
             .is_ok_and(|elapsed| elapsed > 5 * TICK);
-        self.ticked = now;
+        self.exchanged = now;
         if self.agent.is_none() {
             self.agent = Agent::connect(&self.machine).ok();
         }
@@ -500,6 +506,8 @@ impl Guest {
         answered
     }
 
+    /// Applies the file and the peers to the running guest: the memory limit, the forwards, the
+    /// USB disks, the agent's exchange, the input and clipboard connections, and the home.
     fn tick(&mut self) {
         self.reload();
         let (limit, wanted, point, forwards, usb) = {

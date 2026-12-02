@@ -99,6 +99,7 @@ pub fn connect(
     });
     let reading = Arc::clone(&peer);
     thread::spawn(move || {
+        // However the connection ended, it has ended.
         let _ = reading.read(BufReader::new(reader), &*clipboard, &requests);
         // Requests still waiting see their answer end early.
         let mut writer = reading.writer.lock().unwrap();
@@ -178,6 +179,7 @@ impl Peer {
             match serde_json::from_str(&line)? {
                 Message::Offer { types } => clipboard.offered(types),
                 request @ (Message::Want { .. } | Message::File { .. }) => {
+                    // The answering thread ends only when a write failed; reading ends next.
                     let _ = requests.send(request);
                 }
                 Message::Data { length } => {
@@ -245,7 +247,8 @@ fn send(writer: &mut dyn Write, message: &Message) -> io::Result<()> {
 }
 
 /// Passes `length` bytes of `reader` to the waiting request in chunks, then the empty chunk.
-/// Without a waiting request the bytes are read and dropped.
+/// Without a waiting request, or once the request has stopped listening, the bytes are read and
+/// dropped, which keeps the stream at the next message.
 fn forward(
     reader: &mut impl Read,
     length: u64,

@@ -208,6 +208,10 @@ struct Objects {
 }
 
 /// A value that is only touched on the machine's serial queue.
+///
+/// It is `Send` and `Sync` whatever it holds, so every use must keep the rule itself: the value
+/// is built before any other thread can reach it, then read, called and dropped only inside
+/// blocks submitted to the queue.
 struct OnQueue<T>(T);
 
 #[expect(
@@ -265,13 +269,16 @@ mod delegate {
 use delegate::Delegate;
 
 impl Machine {
-    /// Builds the machine from `hardware` and starts it: EFI boot loader, virtio-blk on the disk
-    /// (`disk`), NAT with the MAC, the serial console, entropy, the memory balloon, one
-    /// virtio-fs device per share and one for Rosetta, the vsock device, an XHCI controller for
-    /// `attach`, and the sound streams. The
-    /// machine identifier is read from `machine_identifier`, created when missing. `stopped` is
-    /// called once, from another thread, if the machine stops by itself. With an input stream,
-    /// macOS is asked for the microphone now (`request_microphone`).
+    /// Builds the machine `hardware` describes (`configuration`) and starts it as `start` says.
+    ///
+    /// The machine identifier is read from `machine_identifier`, created when missing.
+    /// `stopped` is called once, on the machine's queue, if the machine stops by itself. With an
+    /// input stream, macOS is asked for the microphone now (`request_microphone`).
+    ///
+    /// # Errors
+    ///
+    /// A configuration the framework refuses, a file it cannot use, or a start or restore that
+    /// fails; nothing keeps running then.
     #[expect(unsafe_code, reason = "VZVirtualMachine calls on its own queue")]
     pub fn start(
         hardware: &Hardware,
@@ -617,7 +624,10 @@ impl Drop for Machine {
     }
 }
 
-/// The machine's configuration, validated.
+/// The machine's configuration, validated: the EFI boot loader, virtio-blk on the disk, a USB
+/// controller for `Machine::attach`, NAT under the derived MAC, the serial console, entropy, the
+/// memory balloon, the custom devices, vsock, one virtio-fs device per share and one for
+/// Rosetta, and the sound streams. A cold `boot` creates the EFI variable store anew.
 #[expect(
     unsafe_code,
     reason = "configuration objects built on one thread before any machine uses them; the \
