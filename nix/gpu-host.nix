@@ -83,8 +83,8 @@ let
     # The address of a resource's mapping, which the device maps into the guest; virgl on an
     # EGL display of its own where there is no GBM (ANGLE's Metal backend, here), as the device
     # gives the renderer no GL callbacks; Venus importing the shm blobs it shares as dma-bufs,
-    # on memory types host memory can back; and the threads a guest waits on at user-interactive
-    # QoS.
+    # on memory types host memory can back; the threads a guest waits on at user-interactive
+    # QoS; and a Venus fence ordered after the ring submitted by the ring thread as it gets there.
     patches = [
       ./virglrenderer.patch
       # Texture uploads gather the guest's data into a pixel unpack buffer, which ANGLE copies
@@ -94,6 +94,7 @@ let
       ./virglrenderer-venus-shm-import.patch
       ./virglrenderer-venus-host-import-type.patch
       ./virglrenderer-latency-qos.patch
+      ./virglrenderer-venus-ring-fence.patch
     ];
 
     postPatch = ''
