@@ -112,7 +112,7 @@ struct Ticks {
     machine: Arc<Machine>,
     agent: Option<Agent<Connection>>,
     /// The loopback listener carried to the guest's SMB server.
-    smb: Forward,
+    smb: Arc<Forward>,
     /// The configuration's forwards, each with its listener or why it is not listening.
     forwards: Vec<(config::Forward, Result<Forward, String>)>,
     /// The configuration's USB disks, each attached or with why it is not.
@@ -302,13 +302,17 @@ fn guest(
             memory: plan.memory,
         }),
     });
+    // Held here to the end: the forward is served for as long as the home may be mounted,
+    // whatever becomes of the ticks.
     let smb = {
         let machine = machine.clone();
-        forward::serve(
-            Listen::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-            move || machine.connect(445),
+        Arc::new(
+            forward::serve(
+                Listen::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+                move || machine.connect(445),
+            )
+            .map_err(Error::Listen)?,
         )
-        .map_err(Error::Listen)?
     };
     let _control = {
         let (guest, machine) = (guest.clone(), machine.clone());
@@ -349,7 +353,7 @@ fn guest(
         }),
         machine: machine.clone(),
         agent: None,
-        smb,
+        smb: smb.clone(),
         forwards: Vec::new(),
         usb: Vec::new(),
         mount: home::Mount::default(),
@@ -373,36 +377,33 @@ fn guest(
         );
     }
     let running = guest.running.lock().unwrap().clone();
-    if let Some(home) = guest.mount(&running.config) {
-        let after = |began: Instant| began.elapsed().as_secs_f32();
-        match home.unmount(&home::Children(&AtomicBool::new(false))) {
-            Ok(()) => eprintln!("stopping: home unmounted after {:.1} s", after(began)),
-            Err(error) => eprintln!(
-                "stopping: home not unmounted after {:.1} s: {}",
-                after(began),
-                chain(&error)
-            ),
+    let mut stopping = Stopping {
+        guest,
+        machine,
+        ticks,
+        events: &events,
+        began,
+        running,
+    };
+    let code = match event {
+        Ok(Event::Terminate) | Err(_) => stopping.stop(),
+        Ok(Event::Stopped(stopped)) => {
+            // The guest no longer answers: what is unmounted is a mount without its server.
+            stop::Guest::unmount(&mut stopping);
+            match stopped {
+                Stopped::Guest => {
+                    eprintln!("the guest powered off");
+                    ExitCode::SUCCESS
+                }
+                Stopped::Error(message) => {
+                    eprintln!("the machine stopped: {message}");
+                    ExitCode::FAILURE
+                }
+            }
         }
-    }
-    Ok(match event {
-        Ok(Event::Terminate) | Err(_) => Stopping {
-            guest,
-            machine,
-            ticks,
-            events: &events,
-            began,
-            running,
-        }
-        .stop(),
-        Ok(Event::Stopped(Stopped::Guest)) => {
-            eprintln!("the guest powered off");
-            ExitCode::SUCCESS
-        }
-        Ok(Event::Stopped(Stopped::Error(message))) => {
-            eprintln!("the machine stopped: {message}");
-            ExitCode::FAILURE
-        }
-    })
+    };
+    drop(smb);
+    Ok(code)
 }
 
 impl Guest {
@@ -609,10 +610,10 @@ struct Stopping<'a> {
 }
 
 impl Stopping<'_> {
-    /// Stops the guest (`stop::stop`): its machine state is saved when the file still asks for
-    /// the hardware it runs on and that hardware can be restored (`plan::unsaved`), and
-    /// otherwise the guest is asked to power off.
-    fn stop(mut self) -> ExitCode {
+    /// Stops the guest (`stop::stop`): its home is unmounted, then its machine state is saved
+    /// when the file still asks for the hardware it runs on and that hardware can be restored
+    /// (`plan::unsaved`), and otherwise the guest is asked to power off.
+    fn stop(&mut self) -> ExitCode {
         let answering = self
             .ticks
             .as_ref()
@@ -622,7 +623,7 @@ impl Stopping<'_> {
         let asked = self.running.asked(candidate.as_ref(), &guest.host);
         let unsaved = plan::unsaved(&self.running.hardware, &asked);
         let name = guest.name.clone();
-        match stop::stop(&mut self, &name, unsaved, answering) {
+        match stop::stop(self, &name, unsaved, answering) {
             End::Saved | End::PoweredOff => ExitCode::SUCCESS,
             End::Forced => ExitCode::FAILURE,
         }
@@ -632,6 +633,21 @@ impl Stopping<'_> {
 impl stop::Guest for Stopping<'_> {
     fn elapsed(&self) -> Duration {
         self.began.elapsed()
+    }
+
+    /// The mount is unmounted as the Mac lists it (`Home::unmount`), and a failure logged.
+    fn unmount(&mut self) {
+        if let Some(home) = self.guest.mount(&self.running.config) {
+            let unmounted = home.unmount(&home::Children(&AtomicBool::new(false)));
+            let after = self.began.elapsed().as_secs_f32();
+            match unmounted {
+                Ok(()) => eprintln!("stopping: home unmounted after {after:.1} s"),
+                Err(error) => eprintln!(
+                    "stopping: home not unmounted after {after:.1} s: {}",
+                    chain(&error)
+                ),
+            }
+        }
     }
 
     /// The agent is asked on the connection the ticks held, or on a new one.

@@ -43,7 +43,7 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
   that, the home's command that is running is killed, and the end waits up to 6 s for any other
   act (a connection waits 5 s for the guest, the agent 2 s per answer). A tick kept waiting
   outside an act, by a peer or a file, is not waited for and has nothing left to act on.
-  `Running` is locked only for a decision, never across a request, a command or a file. The home is unmounted, within 20 s. If the file's
+  `Running` is locked only for a decision, never across a request, a command or a file. The home is unmounted first, within 11 s. If the file's
   hardware matches the running machine, and the machine has neither nested virtualization nor a
   display (`plan::unsaved`), the guest is synced and its state saved; the state is restored once, only if the hardware
   record and the disk's inode, size and mtime match (`Saved::restores`). Otherwise the power
@@ -71,17 +71,23 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
   it no longer lists is unmounted and mounted again (`home::Mount`). Nothing in the process makes a
   file-system call on the mount point: a point whose server is gone (a mount a killed run left)
   blocks `open` for minutes. The point is listed, created, mounted, unmounted and removed by
-  commands that are killed at a limit (`ls`, `mkdir`, `mount_smbfs`, `umount`, `diskutil`,
-  `rmdir`; 10 s for the mount, 5 s for an unmount, 2 s each other).
+  commands that are killed at a limit (`ls`, `mkdir`, `mount_smbfs`, `diskutil`, `rmdir`; 10 s
+  for the mount, 5 s for the unmount, 2 s each other).
 - Whether the home is mounted is what `/sbin/mount` lists (the kernel's table, no file system
   asked; the point's directory resolved, as the Mac lists it), read after every command and
   never taken from a command's answer. A mount is there when the point is listed after
-  `mount_smbfs`, also when that was killed at its limit or by the stop. An unmount is `umount`,
-  then `diskutil unmount force` while the point is listed still (a file open, or the server
-  gone; `umount -f` answers "Operation not permitted" to the owner), and has succeeded when the
-  point is no longer listed; otherwise it fails with what each command said, which the stop logs
-  as `stopping: home not unmounted after <s> s: …`. The stop's unmount runs after the ticker's
-  end, so after a `mount_smbfs` it killed has died (waited for 3 s). Before a mount, a file
+  `mount_smbfs`, also when that was killed at its limit or by the stop. An unmount is `diskutil
+  unmount force <point>`, the one unmount: `/sbin/umount` answers the owner "Operation not
+  permitted", with or without `-f`, after waiting on the server (0.1 s served, 11 s for a dead
+  mount, minutes unserved), and killed while it waits it holds up every unmount after it. The
+  unmount has succeeded when the point is no longer listed; otherwise it fails with what
+  `diskutil` said, which the stop logs as `stopping: home not unmounted after <s> s: …`.
+- The home is unmounted while the guest answers and its SMB forward is served: the unmount is
+  the first step of the stop (`stop::stop`), before the sync, and so before the save pauses the
+  machine or the power button is pressed; the forward is held by `run::guest` and closed after
+  the stop, whatever becomes of the ticks. It also runs after the ticker's end, so after a
+  `mount_smbfs` the end killed has died (waited for 3 s). After the machine stopped by itself
+  the same unmount clears a mount without its server (1 s by hand). Before a mount, a file
   system listed at the point is unmounted the same way; a point that cannot be listed with
   nothing mounted there is unmounted by force and listed again. A mount that cannot clear its
   point is tried again after 60 s, then every 5 minutes.

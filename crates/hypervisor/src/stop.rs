@@ -23,6 +23,9 @@ const SYNC: Duration = Duration::from_secs(30);
 pub trait Guest {
     /// How long ago the stop began.
     fn elapsed(&self) -> Duration;
+    /// Unmounts the guest's home from the Mac, which asks the guest's SMB server: the machine
+    /// runs and its forward is served.
+    fn unmount(&mut self);
     /// Writes the guest's dirty data to its disk through its agent, waiting at most `wait`.
     fn sync(&mut self, wait: Duration);
     /// Saves the machine's state, waiting at most `limit`, and stops the saved machine.
@@ -63,12 +66,15 @@ pub enum End {
 
 /// Stops `guest`, named `name`, within `LIMIT` of when its stop began.
 ///
-/// The machine's state is saved after a sync, unless `unsaved` says why not; then, or when the
+/// The guest's home is unmounted first, while the guest answers: a save pauses the machine, and
+/// a home mounted on a machine that no longer answers is a dead mount on the Mac. The machine's
+/// state is saved after a sync, unless `unsaved` says why not; then, or when the
 /// save fails, the guest is asked to power off. A guest that has not powered off `FORCE` before
 /// the limit, that cannot be asked, or whose save has not finished `EXIT` before the limit, is
 /// stopped by force, after a sync where the machine still runs, and that is logged with why.
 /// `answering` is whether the guest's agent answered before the stop.
 pub fn stop(guest: &mut impl Guest, name: &str, unsaved: Option<Unsaved>, answering: bool) -> End {
+    guest.unmount();
     if unsaved.is_none() {
         guest.sync(left(guest.elapsed(), SAVE).min(SYNC));
         match guest.save(left(guest.elapsed(), EXIT)) {
@@ -151,6 +157,7 @@ mod tests {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Call {
+        Unmount,
         Sync(Duration),
         Save(Duration),
         PowerOff,
@@ -161,8 +168,13 @@ mod tests {
     /// A guest on a clock of its own, which each call moves on.
     #[derive(Debug, Clone)]
     struct Script {
-        /// The time since the stop began; at first, what the unmount took.
+        /// The time since the stop began; at first, what the end of the ticks took.
         clock: Duration,
+        /// How long the unmount takes.
+        unmount: Duration,
+        /// Whether the machine runs and has not been asked to stop: the guest's SMB server
+        /// answers the Mac.
+        answers: bool,
         /// How long a sync takes when it is given that long.
         sync: Duration,
         /// How a save ends, and after how long when it is given that long.
@@ -179,6 +191,8 @@ mod tests {
         fn new() -> Script {
             Script {
                 clock: Duration::ZERO,
+                unmount: Duration::ZERO,
+                answers: true,
                 sync: Duration::ZERO,
                 save: (Ok(()), Duration::ZERO),
                 power_off: Ok(()),
@@ -201,11 +215,18 @@ mod tests {
         fn elapsed(&self) -> Duration {
             self.clock
         }
+        /// An unmount of a guest that no longer answers leaves a dead mount.
+        fn unmount(&mut self) {
+            assert!(self.answers, "{:?}", self.calls);
+            self.call(Call::Unmount);
+            self.clock += self.unmount;
+        }
         fn sync(&mut self, wait: Duration) {
             self.call(Call::Sync(wait));
             self.clock += self.sync.min(wait);
         }
         fn save(&mut self, limit: Duration) -> Result<(), Save> {
+            self.answers = false;
             self.call(Call::Save(limit));
             let (result, takes) = self.save.clone();
             if takes >= limit || matches!(result, Err(Save::Unfinished(_))) {
@@ -216,6 +237,7 @@ mod tests {
             result
         }
         fn power_off(&mut self) -> Result<(), String> {
+            self.answers = false;
             self.call(Call::PowerOff);
             self.asked = Some(self.clock);
             self.power_off.clone()
@@ -235,6 +257,7 @@ mod tests {
             }
         }
         fn cut(&mut self) {
+            self.answers = false;
             self.call(Call::Cut);
         }
     }
@@ -250,14 +273,19 @@ mod tests {
         assert_eq!(end, End::Saved);
         assert_eq!(
             guest.calls(),
-            [Call::Sync(seconds(30)), Call::Save(seconds(49))]
+            [
+                Call::Unmount,
+                Call::Sync(seconds(30)),
+                Call::Save(seconds(49))
+            ]
         );
     }
 
     #[test]
     fn a_slow_unmount_and_sync_leave_the_save_the_rest() {
         let guest = Script {
-            clock: seconds(10),
+            clock: seconds(4),
+            unmount: seconds(6),
             sync: seconds(60),
             ..Script::new()
         };
@@ -265,7 +293,11 @@ mod tests {
         assert_eq!(end, End::Saved);
         assert_eq!(
             guest.calls(),
-            [Call::Sync(seconds(25)), Call::Save(seconds(14))]
+            [
+                Call::Unmount,
+                Call::Sync(seconds(25)),
+                Call::Save(seconds(14))
+            ]
         );
     }
 
@@ -284,7 +316,7 @@ mod tests {
             assert_eq!(end, End::PoweredOff);
             assert_eq!(
                 guest.calls(),
-                [Call::PowerOff, Call::PoweredOff(seconds(45))]
+                [Call::Unmount, Call::PowerOff, Call::PoweredOff(seconds(45))]
             );
             assert_eq!(guest.clock, seconds(8));
         }
@@ -301,6 +333,7 @@ mod tests {
         assert_eq!(
             guest.calls(),
             [
+                Call::Unmount,
                 Call::Sync(seconds(30)),
                 Call::Save(seconds(49)),
                 Call::PowerOff,
@@ -319,7 +352,11 @@ mod tests {
         assert_eq!(end, End::Forced);
         assert_eq!(
             guest.calls(),
-            [Call::Sync(seconds(30)), Call::Save(seconds(49))]
+            [
+                Call::Unmount,
+                Call::Sync(seconds(30)),
+                Call::Save(seconds(49))
+            ]
         );
         assert_eq!(guest.clock, seconds(49));
     }
@@ -336,6 +373,7 @@ mod tests {
         assert_eq!(
             guest.calls(),
             [
+                Call::Unmount,
                 Call::PowerOff,
                 Call::PoweredOff(seconds(45)),
                 Call::Sync(seconds(4)),
@@ -355,7 +393,12 @@ mod tests {
         assert_eq!(end, End::Forced);
         assert_eq!(
             guest.calls(),
-            [Call::PowerOff, Call::Sync(seconds(49)), Call::Cut]
+            [
+                Call::Unmount,
+                Call::PowerOff,
+                Call::Sync(seconds(49)),
+                Call::Cut
+            ]
         );
     }
 
@@ -368,20 +411,23 @@ mod tests {
         ];
         let power_off = prop_oneof![3 => Just(Ok(())), 1 => Just(Err("paused".to_owned()))];
         (
-            millis(0u64..70_000),
+            (millis(0u64..70_000), millis(0u64..70_000)),
             millis(0u64..70_000),
             (save, millis(0u64..70_000)),
             power_off,
             proptest::option::of(millis(0u64..70_000)),
         )
-            .prop_map(|(clock, sync, save, power_off, powers_off)| Script {
-                clock,
-                sync,
-                save,
-                power_off,
-                powers_off,
-                ..Script::new()
-            })
+            .prop_map(
+                |((clock, unmount), sync, save, power_off, powers_off)| Script {
+                    clock,
+                    unmount,
+                    sync,
+                    save,
+                    power_off,
+                    powers_off,
+                    ..Script::new()
+                },
+            )
     }
 
     fn unsaved() -> impl Strategy<Value = Option<Unsaved>> {
@@ -395,12 +441,22 @@ mod tests {
 
     proptest! {
         /// However long the unmount, the sync, the save and the guest take, the stop is over
-        /// by the limit, or was past it when it got the guest.
+        /// by the limit, or was past it once the home was unmounted.
         #[test]
         fn a_stop_ends_within_the_limit(guest in script(), unsaved in unsaved()) {
-            let began = guest.clock;
+            let unmounted = guest.clock + guest.unmount;
             let (_, guest) = run(guest, unsaved);
-            prop_assert!(guest.clock <= LIMIT.max(began), "{:?}", guest.calls);
+            prop_assert!(guest.clock <= LIMIT.max(unmounted), "{:?}", guest.calls);
+        }
+
+        /// The home is unmounted once, first, while the guest answers: before the machine is
+        /// saved, asked to power off or cut (`Script::unmount` fails a later one).
+        #[test]
+        fn the_home_is_unmounted_while_the_guest_answers(guest in script(), unsaved in unsaved()) {
+            let (_, guest) = run(guest, unsaved);
+            let calls = guest.calls();
+            prop_assert_eq!(calls[0], Call::Unmount);
+            prop_assert_eq!(calls.iter().filter(|call| **call == Call::Unmount).count(), 1);
         }
 
         /// A machine is saved or cut only after a sync, and nothing touches a machine whose
