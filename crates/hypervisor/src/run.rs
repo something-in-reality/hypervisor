@@ -30,8 +30,8 @@ const TICK: Duration = Duration::from_secs(2);
 const WATCH: Duration = Duration::from_millis(250);
 /// The waits before mounting the home again after a mount timed out: the first, then every other.
 const BACKOFF: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(300)];
-/// How long a stop may take from SIGTERM: launchd sends SIGKILL 60 s after SIGTERM whatever the
-/// job's `ExitTimeOut` (it lowers larger values to 60), and a SIGKILL cuts the guest's power.
+/// How long a stop may take from SIGTERM: launchd sends SIGKILL `ExitTimeOut` after SIGTERM, at
+/// most 60 s (it lowers larger values to 60), and a SIGKILL cuts the guest's power.
 const STOP: Duration = Duration::from_secs(50);
 /// Of `STOP`, what a save is given after the sync.
 const SAVE: Duration = Duration::from_secs(15);

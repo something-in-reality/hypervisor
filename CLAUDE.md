@@ -28,8 +28,8 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   tags sha256(path)[0..36], memory default (the Mac's less 2 GiB).
 - Host↔guest is virtio-vsock only, dialled by the hypervisor: 22 sshd, 1024 agent, 1025 input,
   1026 session clipboard, 445 the home over SMB; `[[forward]]` reaches any other port.
-- Stop (SIGTERM) ends within 50 s, because launchd caps `ExitTimeOut` at 60 s and then sends
-  SIGKILL: the home is unmounted; if the file's hardware matches the running machine and there is
+- Stop (SIGTERM) ends within 50 s, because launchd caps `ExitTimeOut` at 60 s (the agent sets 60;
+  without the key launchd allows 5 s) and then sends SIGKILL: the home is unmounted; if the file's hardware matches the running machine and there is
   no nested virtualization, the guest is synced and its state saved (restored once, only if the
   hardware record and the disk's inode, size and mtime match); otherwise the power button is
   pressed and a guest that has not powered off by 45 s is stopped by force, logged `FORCED STOP`.
