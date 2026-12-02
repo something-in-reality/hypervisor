@@ -735,3 +735,25 @@ fsync from 180 to 331/s over the three rounds); the guest's cells moved with it.
 - **A custom virtio-blk is not built.** `cached` meets every target but fsync, and fsync stops at
   two full syncs per ext4 commit on any device without a durable FUA; a device of our own doing
   `pwrite` and `F_FULLFSYNC` would do the same two syncs.
+
+## P. GPU composition, tried 2026-12-02 (branch `display`, not landed)
+
+- **What works.** With upstream virglrenderer (main of 2026-12-01, Venus on macOS: shm imported
+  as host memory, the Vulkan 1.4 protocol), a patch that advertises dma-bufs to the guest
+  (`VK_EXT_external_memory_dma_buf`, `VK_EXT_queue_family_foreign`, the linear format modifier
+  as linear tiling) and the render server's fences on its sync thread, zink runs on Venus on
+  KosmicKrisp: `eglinfo -p gbm` names "zink Vulkan 1.4(Virtio-GPU Venus (Apple M3 Pro)
+  (MESA_KOSMICKRISP))", GL 2.1 and GLES 2.0 (3.3 with `MESA_GL_VERSION_OVERRIDE`; KosmicKrisp has
+  no transform feedback and no custom border colour, so Mesa's own fallback skips zink and
+  `MESA_LOADER_DRIVER_OVERRIDE=zink` is needed). The krunkit fork cannot run zink at all: its
+  protocol lacks `VK_KHR_maintenance5`.
+- **What blocks.** KosmicKrisp gives linear images no colour-attachment feature, and a dma-buf
+  shared with the scanout is linear: niri starts on zink and fails with
+  `NoSupportedPlaneFormat`. Advertising linear render targets from the renderer makes
+  KosmicKrisp create a 2D-array view of a linear texture, which Metal's validation rejects
+  (`Linear texture: must be of type MTLTextureType2D`), aborting the hypervisor.
+- **Routes forward.** (a) KosmicKrisp: 2D views of linear images and linear colour attachments,
+  a small driver change upstream (Metal renders into linear textures). (b) The renderer shares
+  optimal images as Metal heaps (`VK_EXT_external_memory_metal`) between contexts, and the device
+  presents scanouts by blitting from the texture: a new export path through virglrenderer,
+  rutabaga and the device, several days.

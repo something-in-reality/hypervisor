@@ -119,8 +119,8 @@ only as the first guest, used for parity in C1.
 - **Display: one Mac window per guest display, normally full screen; niri is the only window
   manager.** C2 passed (E§J): the custom GPU (Venus on KosmicKrisp) presents into each window's
   `CAMetalLayer`, and the keyboard and trackpad reach the guest's uinput devices over vsock.
-  Until the renderer exports dma-bufs, niri composites with llvmpipe and only Vulkan clients
-  reach the GPU (E§J, E§K); each window covers its screen without a full-screen space.
+  niri composites with llvmpipe and only Vulkan clients reach the GPU (E§J, E§K, E§P); each
+  window covers its screen without a full-screen space.
 - **Clipboard through the session agent**; VZ's SPICE port offers only on/off.
   - In the guest, `hypervisor-agent session` is a clipboard manager through the compositor's
     `ext-data-control-v1` (niri 26.04 and sway 1.12 both have it, so `wlr-data-control` is not
@@ -469,6 +469,9 @@ its checks.
 
 ### Deferred, with the reason
 
+- **GPU composition and GL (R4.3 at the panel's rate, R4.4's hardware WebRender)**: zink on
+  Venus runs on KosmicKrisp, but KosmicKrisp renders into no linear image and a dma-buf is
+  linear, so niri cannot composite on the GPU (E§P).
 - **Live shares (R8.3's share, R10)**: C1 keeps belmont's one device per share so `dev` boots
   unchanged; C8 replaces them with one device and makes shares live.
 - **Returning memory to the Mac (R3.2, R3.4, E-mem)**: not possible on macOS 27 (see "Memory").
