@@ -3,6 +3,9 @@
 
 use std::fmt;
 
+#[cfg(test)]
+mod replay;
+
 /// The guest's mode on a Mac screen, in pixels: the grid that reaches the panel resampled at most
 /// once.
 ///
@@ -258,6 +261,123 @@ impl Frames {
     }
 }
 
+/// The drawables of a display's layer: one on the screen, one the window server holds until its
+/// next refresh, and one to fill.
+///
+/// After a still picture macOS returns the drawable it last showed only at the display's next
+/// refresh, which an adaptive panel delays up to its slowest interval; with two drawables the
+/// first frames of a burst wait for it.
+pub const DRAWABLES: usize = 3;
+
+/// A display's request for its full refresh rate, held from the guest's first input or flush
+/// after a quiet time until [`QUIET`](Self::QUIET) seconds pass without either.
+///
+/// An adaptive panel slows down under a still picture, and the first frames after it wait for
+/// its slow refresh; the request holds the panel at its full rate while the guest is in use.
+#[derive(Default)]
+pub struct Refresh {
+    /// When the guest was last active, in seconds.
+    active: f64,
+    held: bool,
+}
+
+impl Refresh {
+    /// How long the request outlives the guest's last input or flush, in seconds.
+    pub const QUIET: f64 = 1.0;
+
+    /// The guest took input or flushed a frame at `now`; whether the request begins.
+    pub fn touch(&mut self, now: f64) -> bool {
+        self.active = now;
+        !std::mem::replace(&mut self.held, true)
+    }
+
+    /// Whether the request is held.
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    /// The display refreshed at `now`; whether the request ends.
+    pub fn tick(&mut self, now: f64) -> bool {
+        let ends = self.held && now - self.active >= Self::QUIET;
+        self.held &= !ends;
+        ends
+    }
+}
+
+/// What a display's presenter saw, as a recording holds it: one event a line, `<seconds> <event>
+/// <display> …`, the seconds on the presenter's clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    /// The guest took input.
+    Input,
+    /// The guest flushed frame `number` of `width` by `height` pixels.
+    Flush {
+        display: usize,
+        number: u64,
+        width: u32,
+        height: u32,
+    },
+    /// The presenter waited `waited` seconds for a drawable.
+    Drawable { display: usize, waited: f64 },
+    /// Frame `number` reached the screen at `at`.
+    Shown {
+        display: usize,
+        number: u64,
+        at: f64,
+    },
+}
+
+impl fmt::Display for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Event::Input => write!(f, "input"),
+            Event::Flush {
+                display,
+                number,
+                width,
+                height,
+            } => write!(f, "flush {display} {number} {width} {height}"),
+            Event::Drawable { display, waited } => write!(f, "drawable {display} {waited:.6}"),
+            Event::Shown {
+                display,
+                number,
+                at,
+            } => write!(f, "shown {display} {number} {at:.6}"),
+        }
+    }
+}
+
+/// Parses a recording: each line's time and event. A line that is no event is skipped.
+pub fn recording(text: &str) -> Vec<(f64, Event)> {
+    fn line(line: &str) -> Option<(f64, Event)> {
+        let mut words = line.split_whitespace();
+        let time = words.next()?.parse().ok()?;
+        let kind = words.next()?;
+        let mut number = || words.next()?.parse::<f64>().ok();
+        let event = match kind {
+            "input" => Event::Input,
+            "flush" => Event::Flush {
+                display: number()? as usize,
+                number: number()? as u64,
+                width: number()? as u32,
+                height: number()? as u32,
+            },
+            "drawable" => Event::Drawable {
+                display: number()? as usize,
+                waited: number()?,
+            },
+            "shown" => Event::Shown {
+                display: number()? as usize,
+                number: number()? as u64,
+                at: number()?,
+            },
+            _ => return None,
+        };
+        Some((time, event))
+    }
+    text.lines().filter_map(line).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,5 +495,53 @@ mod tests {
         let mut frames = Frames::default();
         let reported: Vec<_> = (0..9).filter_map(|_| frames.unshown()).collect();
         assert_eq!(reported, [1, 2, 4, 8]);
+    }
+
+    #[test]
+    fn the_refresh_request_is_held_from_activity_until_a_quiet_second() {
+        let mut refresh = Refresh::default();
+        assert!(!refresh.tick(5.0));
+        assert!(refresh.touch(10.0));
+        assert!(!refresh.touch(10.5));
+        assert!(!refresh.tick(11.4));
+        assert!(refresh.tick(11.5));
+        assert!(!refresh.tick(11.6));
+        assert!(refresh.touch(12.0));
+    }
+
+    #[test]
+    fn a_recording_reads_back() {
+        let events = [
+            (0.5, Event::Input),
+            (
+                0.516,
+                Event::Flush {
+                    display: 0,
+                    number: 7,
+                    width: 3600,
+                    height: 2338,
+                },
+            ),
+            (
+                0.517,
+                Event::Drawable {
+                    display: 0,
+                    waited: 0.0125,
+                },
+            ),
+            (
+                0.526,
+                Event::Shown {
+                    display: 1,
+                    number: 7,
+                    at: 0.525,
+                },
+            ),
+        ];
+        let text: String = events
+            .iter()
+            .map(|(time, event)| format!("{time:.6} {event}\n"))
+            .collect();
+        assert_eq!(recording(&format!("# a comment\n{text}")), events);
     }
 }

@@ -55,6 +55,17 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   presenter driven by `CAMetalDisplayLink` shows the same frames after 29 ms. The renderer's
   textures have no IOSurface a layer could show, and the copy is what orders a frame after the
   renderer's own GPU work on it.
+- A burst after stillness (a window's open or close animation, 150 ms) is what an adaptive
+  panel loses: under a still picture the built-in panel refreshes every 41.7 ms, and the first
+  frames wait for that refresh (measured: first frame on the screen 36 to 77 ms after its
+  flush, 5 to 14 of a burst's 19 frames shown). So each view holds a `CADisplayLink` at the
+  display's full rate from the guest's input or flush until a quiet second (`Refresh`): a burst
+  inside it shows 19 of 19 frames, the first after 7 to 9 ms. The layer has three drawables,
+  as macOS returns the one last shown only at the next refresh. A panel of a fixed rate has no
+  slow refresh to wait for.
+- `HYPERVISOR_RECORD=<file>` records what the presenters see (input, flushes, waits for a
+  drawable, frames on the screen) a line an event; `core::display::replay` replays a recording
+  against a model of the display in tests, on Linux.
 - A guest client that renders without waiting for the compositor (glmark2, 1,700 frames/s) fills
   the GPU's queue: the copy waits 27 to 35 ms for the GPU behind the client's frames, as the
   guest compositor's pass does before it, and the layer's two drawables then bound the rate at

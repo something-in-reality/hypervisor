@@ -3,7 +3,7 @@
 //! Control-Option-Command-Escape releases the keyboard and pointer to macOS until the window is
 //! clicked.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -13,7 +13,9 @@ use hypervisor_core::input::{self, Pointer};
 use hypervisor_core::protocol::InputEvent;
 use hypervisor_devices::gpu::{CURSOR, Cursor};
 use objc2::rc::Retained;
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
     NSApplication, NSCursor, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSResponder,
     NSView,
@@ -27,7 +29,8 @@ use objc2_core_graphics::{
     CGEventTapProxy, CGEventType, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
     CGPreflightPostEventAccess, kCGColorSpaceSRGB,
 };
-use objc2_foundation::NSObject;
+use objc2_foundation::{NSObject, NSRunLoop, NSRunLoopCommonModes};
+use objc2_quartz_core::{CACurrentMediaTime, CADisplayLink, CAFrameRateRange};
 
 use super::Screens;
 use super::window::{cover, uncover};
@@ -180,6 +183,15 @@ pub(super) fn cursor(cursor: Cursor) {
     });
 }
 
+/// Asks display `index`'s Mac display for its full refresh rate, on the main thread.
+pub(super) fn refresh(index: usize) {
+    VIEWS.with_borrow(|views| {
+        if let Some(link) = views.get(index).and_then(|view| view.ivars().link.get()) {
+            link.setPaused(false);
+        }
+    });
+}
+
 /// Forgets the views, on the main thread.
 pub(super) fn close() {
     VIEWS.with_borrow_mut(Vec::clear);
@@ -204,6 +216,9 @@ pub(super) struct ViewIvars {
     /// The keys held down, released when Command is: macOS sends no key up for a key pressed
     /// with Command.
     held: RefCell<HashSet<u16>>,
+    /// The display link whose frame rate is the request for the display's full refresh rate,
+    /// paused while the guest is quiet.
+    link: OnceCell<Retained<CADisplayLink>>,
 }
 
 /// The modifier keys' device-dependent flags in `NSEvent.modifierFlags`, by Mac key code.
@@ -230,6 +245,21 @@ define_class!(
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             true
+        }
+
+        /// The display refreshed while its full rate is requested: the request ends once the
+        /// guest is quiet.
+        #[unsafe(method(refreshed:))]
+        fn refreshed(&self, link: &CADisplayLink) {
+            let ivars = self.ivars();
+            if ivars.screens.0.screens[ivars.index]
+                .refresh
+                .lock()
+                .unwrap()
+                .tick(CACurrentMediaTime())
+            {
+                link.setPaused(true);
+            }
         }
 
         #[unsafe(method(keyDown:))]
@@ -367,10 +397,23 @@ impl InputView {
             shown: RefCell::new(Shown::Arrow),
             captured: Cell::new(captured),
             held: RefCell::default(),
+            link: OnceCell::new(),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), init] };
         VIEWS.with_borrow_mut(|views| views.push(view.clone()));
         view
+    }
+
+    /// Makes the view's request for `rate` refreshes a second of its display, which begins
+    /// with the guest's activity: a display link of the view, which follows it across displays.
+    pub(super) fn request_refresh(&self, rate: f32) {
+        // The view implements `refreshed:`, which takes the link.
+        let link = unsafe { self.displayLinkWithTarget_selector(self, sel!(refreshed:)) };
+        link.setPreferredFrameRateRange(CAFrameRateRange::new(rate, rate, rate));
+        link.setPaused(true);
+        // A constant Foundation defines.
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        let _ = self.ivars().link.set(link);
     }
 
     fn pressed(&self, event: &NSEvent) {

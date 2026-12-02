@@ -68,6 +68,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSNotification",
     "NSObject",
     "NSProcessInfo",
+    "NSObjCRuntime",
+    "NSRunLoop",
     "NSString",
     "NSURL",
 ] }
@@ -185,6 +187,8 @@ objc2-quartz-core = { version = "0.3", optional = true, default-features = false
     "objc2-core-graphics",
     "CABase",
     "CALayer",
+    "CADisplayLink",
+    "CAFrameRateRange",
     "CAMetalLayer",
     "CATransaction",
 ] }

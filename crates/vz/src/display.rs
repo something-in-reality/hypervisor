@@ -12,12 +12,14 @@
 
 mod input;
 mod presenter;
+mod record;
 mod window;
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use dispatch2::DispatchQueue;
+use hypervisor_core::display::{Event, Refresh};
 use hypervisor_core::protocol::InputEvent;
 use hypervisor_devices::gpu::{Cursor, Display, Frame};
 use objc2::MainThreadMarker;
@@ -58,6 +60,8 @@ struct Screen {
     size: Mutex<Display>,
     /// Called with the new size when the view's size in pixels changes.
     resized: Mutex<Option<Resized>>,
+    /// The request for the Mac display's full refresh rate while the guest is in use.
+    refresh: Mutex<Refresh>,
 }
 
 /// Seconds since the Unix epoch at `time` on the media clock that `presentedTime` uses.
@@ -105,8 +109,19 @@ impl Screens {
         *self.0.input.lock().unwrap() = Some(events);
     }
 
+    /// The guest took input or flushed a frame for display `index`: its Mac display is asked for
+    /// its full refresh rate, if it is not already.
+    fn active(&self, index: usize) {
+        let now = CACurrentMediaTime();
+        if self.0.screens[index].refresh.lock().unwrap().touch(now) {
+            DispatchQueue::main().exec_async(move || input::refresh(index));
+        }
+    }
+
     /// Sends `events` to the guest.
     fn input(&self, events: &[InputEvent]) {
+        record::record(CACurrentMediaTime(), Event::Input);
+        (0..self.count()).for_each(|index| self.active(index));
         if let Some(input) = &*self.0.input.lock().unwrap() {
             let _ = input.send(events.to_vec());
         }
@@ -123,6 +138,7 @@ impl Screens {
     /// the guest is paced by [`after`](Self::after), which holds each flush's answer until its
     /// frame is copied. A frame that cannot be shown is number 0, which waits for nothing.
     pub fn present(&self, index: usize, frame: Frame<'_, FrameBuffer>) -> u64 {
+        self.active(index);
         self.0.screens[index].presenter.stage(frame)
     }
 
@@ -215,6 +231,7 @@ pub fn run<T: Send + 'static>(
             moved: Mutex::new(0.0),
             size: Mutex::new(size),
             resized: Mutex::new(None),
+            refresh: Mutex::default(),
         });
         windows.push(window);
     }
@@ -232,6 +249,7 @@ pub fn run<T: Send + 'static>(
         view.setLayer(Some(screen.presenter.layer()));
         window.setContentView(Some(&view));
         window.makeFirstResponder(Some(&view));
+        view.request_refresh(screen.size.lock().unwrap().refresh as f32);
     }
     if !scratch {
         input::tap_keys();

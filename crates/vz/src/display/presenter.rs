@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use hypervisor_core::display::{Frames, Mailbox};
+use hypervisor_core::display::{DRAWABLES, Event, Frames, Mailbox};
 use hypervisor_devices::gpu::{Frame, Pixels};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -24,6 +24,7 @@ use objc2_quartz_core::{
     kCAFilterNearest,
 };
 
+use super::record::record;
 use super::wall;
 
 /// The pixels of the guest's scanouts, which the GPU copies into drawables directly: Metal buffers
@@ -194,8 +195,7 @@ impl Presenter {
         let srgb = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) };
         layer.setColorspace(srgb.as_deref());
         layer.setFramebufferOnly(false);
-        // One drawable on the screen and one being filled: a frame is shown at the next refresh.
-        layer.setMaximumDrawableCount(2);
+        layer.setMaximumDrawableCount(DRAWABLES);
         layer.setOpaque(true);
         layer.setContentsScale(scale);
         let presenter = Arc::new(Self {
@@ -250,6 +250,15 @@ impl Presenter {
             flushed,
         });
         self.staged.notify_one();
+        record(
+            flushed,
+            Event::Flush {
+                display: index,
+                number,
+                width: frame.width,
+                height: frame.height,
+            },
+        );
         number
     }
 
@@ -321,7 +330,15 @@ impl Presenter {
                 CATransaction::flush();
             }
             // Waits while the display and the GPU hold every drawable, a second at most.
+            let asked = CACurrentMediaTime();
             let drawable = self.layer.nextDrawable();
+            record(
+                asked,
+                Event::Drawable {
+                    display: index,
+                    waited: CACurrentMediaTime() - asked,
+                },
+            );
             // The newest frame; one of another size waits for a drawable of its own.
             let staged = self
                 .mailbox
@@ -401,7 +418,7 @@ impl Presenter {
         let presenter = Arc::clone(self);
         let shown = RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
             let time = unsafe { drawable.as_ref() }.presentedTime();
-            presenter.presented(flushed, time);
+            presenter.presented(number, flushed, time);
         });
         let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(drawable);
         unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&shown)) };
@@ -428,10 +445,18 @@ impl Presenter {
         true
     }
 
-    /// A frame flushed at `flushed` was presented at `time` on the media clock, 0 if its drawable
+    /// Frame `number`, flushed at `flushed`, was presented at `time` on the media clock, 0 if its drawable
     /// was dropped unshown.
-    fn presented(&self, flushed: f64, time: f64) {
+    fn presented(&self, number: u64, flushed: f64, time: f64) {
         let index = self.index;
+        record(
+            CACurrentMediaTime(),
+            Event::Shown {
+                display: index,
+                number,
+                at: time,
+            },
+        );
         let mut frames = self.frames.lock().unwrap();
         if time == 0.0 {
             if let Some(unshown) = frames.unshown() {
