@@ -1,6 +1,6 @@
 # The scratch guest with a desktop, for the display checks: the GPU scratch guest plus niri, started
 # for the user `scratch` at boot, and a terminal.
-{ pkgs, ... }:
+{ lib, pkgs, ... }:
 {
   imports = [ ./scratch-gpu.nix ];
 
@@ -24,6 +24,10 @@
     cat ${pkgs.niri.src}/resources/default-config.kdl > $out
     echo 'debug { disable-cursor-plane; }' >> $out
   '';
+  # niri is the session: the headless sway of the plain scratch guest does not start.
+  systemd.user.services.session.enable = lib.mkForce false;
+  systemd.user.services.sway.enable = lib.mkForce false;
+
   services.greetd = {
     enable = true;
     settings.default_session = {

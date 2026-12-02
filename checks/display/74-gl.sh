@@ -10,7 +10,7 @@ sleep 10
 info=$(guest "eglinfo -B -p gbm 2>&1")
 renderer=$(echo "$info" | sed -n 's/^OpenGL ES profile renderer: //p' | head -1)
 host=$(sed -n "s/.*renderer='\([^']*\)'.*/\1/p" "$RUN/hypervisor.log" | head -1)
-mark=$(guest "cd /tmp && XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=\$(basename \$(ls /run/user/1000/wayland-* | grep -v lock | head -1)) timeout 60 runuser -u scratch -- glmark2-es2-wayland --off-screen -s 1920x1080 -b build:duration=5 -b texture:duration=5 2>&1" || true)
+mark=$(guest "cd /tmp && XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=\$(basename \$(ls /run/user/1000/niri.*.sock | head -1) | cut -d. -f2) timeout 60 runuser -u scratch -- glmark2-es2-wayland --off-screen -s 1920x1080 -b build:duration=5 -b texture:duration=5 2>&1" || true)
 echo "$mark"
 client=$(echo "$mark" | sed -n 's/^ *GL_RENDERER: *//p' | head -1)
 score=$(echo "$mark" | sed -n 's/^ *glmark2 Score: //p' | head -1)
