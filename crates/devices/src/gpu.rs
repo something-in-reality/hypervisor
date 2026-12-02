@@ -1,18 +1,69 @@
-//! A virtio-gpu device: Venus contexts and blob resources through rutabaga_gfx and virglrenderer,
-//! and 2D resources (the guest's dumb buffers) in host memory for the scanout.
+//! A virtio-gpu device: Venus contexts and blob resources forwarded to a [`Renderer`], and 2D
+//! resources (the guest's dumb buffers) in host memory for the scanout.
 
 use std::collections::HashMap;
 use std::ops::DerefMut;
 
-use rutabaga_gfx::{
-    RUTABAGA_BLOB_MEM_GUEST, RUTABAGA_BLOB_MEM_HOST3D_GUEST, RUTABAGA_CAPSET_VENUS,
-    RUTABAGA_MAP_CACHE_MASK, ResourceCreateBlob, Rutabaga, RutabagaBuilder, RutabagaComponentType,
-    RutabagaFence, RutabagaFenceHandler, RutabagaIovec, VirglRendererFlags,
-};
 use zerocopy::IntoBytes;
 
-use crate::Error;
 use crate::virtio_gpu::*;
+
+#[cfg(feature = "gpu")]
+mod venus;
+#[cfg(feature = "gpu")]
+pub use venus::Venus;
+
+/// The renderer's refusal of a call, which it has logged.
+#[derive(Debug)]
+pub struct Refused;
+
+/// Host memory backing part of a resource: `len` bytes at `base`, mapped while the machine
+/// runs.
+pub struct Region {
+    pub base: *mut u8,
+    pub len: usize,
+}
+
+/// A blob resource as `RESOURCE_CREATE_BLOB` describes it.
+pub struct CreateBlob {
+    pub mem: u32,
+    pub flags: u32,
+    pub id: u64,
+    pub size: u64,
+}
+
+/// What the device forwards to: the guest's contexts, their command streams and fences, and the
+/// blob resources they share with the guest.
+pub trait Renderer {
+    /// The number of capsets offered to the guest.
+    fn capsets(&self) -> u32;
+    /// The id, greatest version and greatest size of the capset at `index`.
+    fn capset_info(&self, index: u32) -> Result<(u32, u32, u32), Refused>;
+    fn capset(&self, id: u32, version: u32) -> Result<Vec<u8>, Refused>;
+    fn create_context(&mut self, ctx_id: u32, init: u32, name: &str) -> Result<(), Refused>;
+    fn destroy_context(&mut self, ctx_id: u32) -> Result<(), Refused>;
+    /// Runs a context's command stream, after the fences `fences` of other contexts.
+    fn submit(&mut self, ctx_id: u32, commands: &mut [u8], fences: &[u64]) -> Result<(), Refused>;
+    /// Orders `fence` after the work its ring holds; the renderer signals it once that is done.
+    fn create_fence(&mut self, fence: Fence) -> Result<(), Refused>;
+    fn create_blob(
+        &mut self,
+        ctx_id: u32,
+        resource_id: u32,
+        blob: CreateBlob,
+        backing: Option<Vec<Region>>,
+    ) -> Result<(), Refused>;
+    fn unref(&mut self, resource_id: u32) -> Result<(), Refused>;
+    fn attach_backing(&mut self, resource_id: u32, backing: Vec<Region>) -> Result<(), Refused>;
+    fn detach_backing(&mut self, resource_id: u32) -> Result<(), Refused>;
+    /// Gives context `ctx_id` the resource.
+    fn attach(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Refused>;
+    fn detach(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Refused>;
+    /// The host address of a blob's memory, page-aligned and kept while the blob lives.
+    fn map(&mut self, resource_id: u32) -> Result<u64, Refused>;
+    /// How the guest may cache a blob's mapping (`VIRTIO_GPU_MAP_CACHE_*`).
+    fn map_info(&mut self, resource_id: u32) -> Result<u32, Refused>;
+}
 
 /// Guest RAM as the host sees it.
 pub trait GuestMemory {
@@ -30,15 +81,6 @@ pub struct Ring {
     pub ring_idx: u8,
 }
 
-impl Ring {
-    fn of(fence: &RutabagaFence) -> Ring {
-        Ring {
-            ctx_id: fence.ctx_id,
-            ring_idx: fence.ring_idx,
-        }
-    }
-}
-
 /// The longest side of a 2D resource: Linux's virtio-gpu offers no mode beyond it.
 pub const SIDE_MAX: u32 = 8192;
 
@@ -52,13 +94,14 @@ fn image_size(width: u32, height: u32) -> Option<usize> {
 /// The fence a command asks for with `FLAG_FENCE` on a ring of its context: the command is
 /// answered when the renderer signals it, once the GPU has done the command's work. A fenced
 /// command that names no ring is the device's own work, done when it is answered.
-fn fence(hdr: &ctrl_hdr) -> Option<RutabagaFence> {
+fn fence(hdr: &ctrl_hdr) -> Option<Fence> {
     let ring = FLAG_FENCE | FLAG_INFO_RING_IDX;
-    (hdr.flags & ring == ring).then_some(RutabagaFence {
-        flags: hdr.flags,
+    (hdr.flags & ring == ring).then_some(Fence {
+        ring: Ring {
+            ctx_id: hdr.ctx_id,
+            ring_idx: hdr.ring_idx,
+        },
         fence_id: hdr.fence_id,
-        ctx_id: hdr.ctx_id,
-        ring_idx: hdr.ring_idx,
     })
 }
 
@@ -282,8 +325,8 @@ pub enum Cursor {
     Hidden { scanout: usize },
 }
 
-pub struct Gpu<P: Pixels = Vec<u8>> {
-    rutabaga: Rutabaga,
+pub struct Gpu<R, P: Pixels = Vec<u8>> {
+    renderer: R,
     /// The scanouts' sizes.
     displays: Vec<Display>,
     images: HashMap<u32, Image<P>>,
@@ -298,49 +341,25 @@ pub struct Gpu<P: Pixels = Vec<u8>> {
 /// The host's page size: the alignment of blob sizes and offsets in the host-visible region.
 const PAGE: u64 = 16 << 10;
 
-impl<P: Pixels> Gpu<P> {
-    /// A device with one scanout per display, offering the guest Venus. `present` takes each
-    /// flushed
-    /// frame of a scanout and returns its number, by which the flush's answer waits for the
-    /// display (`Wait::Shown`); `fence` is called, from the renderer's threads, for each
-    /// signalled fence.
+impl<R: Renderer, P: Pixels> Gpu<R, P> {
+    /// A device with one scanout per display, forwarding to `renderer`. `present` takes each
+    /// flushed frame of a scanout and returns its number, by which the flush's answer waits for
+    /// the display (`Wait::Shown`).
     pub fn new(
+        renderer: R,
         displays: Vec<Display>,
         present: impl FnMut(usize, Frame<'_, P>) -> u64 + 'static,
         cursor: impl FnMut(Cursor) + 'static,
-        fence: impl Fn(Fence) + Send + Sync + 'static,
-    ) -> Result<Gpu<P>, Error> {
-        let handler = RutabagaFenceHandler::new(move |f: RutabagaFence| {
-            fence(Fence {
-                ring: Ring::of(&f),
-                fence_id: f.fence_id,
-            });
-        });
-        // Venus alone, in virglrenderer's render server (a process of its own, one worker
-        // process per context, so a fault in the Vulkan driver ends the context alone); each
-        // context's ring thread signals its fences as they retire.
-        let flags = VirglRendererFlags::new()
-            .use_virgl(false)
-            .use_venus(true)
-            .use_render_server(true)
-            .use_thread_sync(true)
-            .use_async_fence_cb(true);
-        let rutabaga = RutabagaBuilder::new(
-            RutabagaComponentType::VirglRenderer,
-            i32::from(flags) as u32,
-            1 << RUTABAGA_CAPSET_VENUS,
-        )
-        .build(handler, None)
-        .map_err(|error| Error::Gpu(format!("rutabaga: {error}")))?;
-        Ok(Gpu {
-            rutabaga,
+    ) -> Gpu<R, P> {
+        Gpu {
+            renderer,
             scanouts: vec![Scanout::None; displays.len()],
             displays,
             images: HashMap::new(),
             blobs: HashMap::new(),
             present: Box::new(present),
             cursor: Box::new(cursor),
-        })
+        }
     }
 
     /// Sets scanout `index`'s size and returns the configuration space that tells the guest
@@ -358,7 +377,7 @@ impl<P: Pixels> Gpu<P> {
     pub fn config(&self) -> Vec<u8> {
         config {
             num_scanouts: self.displays.len() as u32,
-            num_capsets: self.rutabaga.get_num_capsets(),
+            num_capsets: self.renderer.capsets(),
             blob_alignment: PAGE as u32,
             ..Default::default()
         }
@@ -384,9 +403,9 @@ impl<P: Pixels> Gpu<P> {
         };
         if let Some(fence) = fence(&hdr)
             && matches!(reply.wait, Wait::Now)
-            && self.rutabaga.create_fence(fence).is_ok()
+            && self.renderer.create_fence(fence).is_ok()
         {
-            reply.wait = Wait::Fence(Ring::of(&fence), fence.fence_id);
+            reply.wait = Wait::Fence(fence.ring, fence.fence_id);
         }
         reply
     }
@@ -441,10 +460,8 @@ impl<P: Pixels> Gpu<P> {
             }
             CMD_GET_CAPSET_INFO => {
                 let (c, _) = parse::<get_capset_info>(body)?;
-                let (capset_id, version, size) = self
-                    .rutabaga
-                    .get_capset_info(c.capset_index)
-                    .map_err(unspec)?;
+                let (capset_id, version, size) =
+                    self.renderer.capset_info(c.capset_index).map_err(unspec)?;
                 let info = resp_capset_info {
                     hdr: reply(RESP_OK_CAPSET_INFO, hdr),
                     capset_id,
@@ -457,8 +474,8 @@ impl<P: Pixels> Gpu<P> {
             CMD_GET_CAPSET => {
                 let (c, _) = parse::<get_capset>(body)?;
                 let capset = self
-                    .rutabaga
-                    .get_capset(c.capset_id, c.capset_version)
+                    .renderer
+                    .capset(c.capset_id, c.capset_version)
                     .map_err(unspec)?;
                 let mut bytes = reply(RESP_OK_CAPSET, hdr).as_bytes().to_vec();
                 bytes.extend_from_slice(&capset);
@@ -487,8 +504,8 @@ impl<P: Pixels> Gpu<P> {
                 let (c, _) = parse::<resource_id>(body)?;
                 if self.images.remove(&c.resource_id).is_none() {
                     self.blobs.remove(&c.resource_id);
-                    self.rutabaga
-                        .unref_resource(c.resource_id)
+                    self.renderer
+                        .unref(c.resource_id)
                         .map_err(|_| RESP_ERR_INVALID_RESOURCE_ID)?;
                 }
                 for shown in &mut self.scanouts {
@@ -515,7 +532,7 @@ impl<P: Pixels> Gpu<P> {
                 let scanout = if c.resource_id == 0 {
                     Scanout::None
                 } else {
-                    let address = self.map_ptr(c.resource_id)?;
+                    let address = self.renderer.map(c.resource_id).map_err(unspec)?;
                     let blob = self
                         .blobs
                         .get_mut(&c.resource_id)
@@ -574,7 +591,7 @@ impl<P: Pixels> Gpu<P> {
                     image.backing = Backing::new(entries);
                 } else {
                     let iovecs = iovecs(&entries, memory)?;
-                    self.rutabaga
+                    self.renderer
                         .attach_backing(c.resource_id, iovecs)
                         .map_err(|_| RESP_ERR_INVALID_RESOURCE_ID)?;
                 }
@@ -585,7 +602,7 @@ impl<P: Pixels> Gpu<P> {
                 if let Some(image) = self.images.get_mut(&c.resource_id) {
                     image.backing = Backing::default();
                 } else {
-                    self.rutabaga
+                    self.renderer
                         .detach_backing(c.resource_id)
                         .map_err(|_| RESP_ERR_INVALID_RESOURCE_ID)?;
                 }
@@ -595,13 +612,13 @@ impl<P: Pixels> Gpu<P> {
                 let (c, _) = parse::<ctx_create>(body)?;
                 let length = (c.nlen as usize).min(c.debug_name.len());
                 let name = String::from_utf8_lossy(&c.debug_name[..length]).into_owned();
-                self.rutabaga
-                    .create_context(hdr.ctx_id, c.context_init, Some(&name))
+                self.renderer
+                    .create_context(hdr.ctx_id, c.context_init, &name)
                     .map_err(|_| RESP_ERR_INVALID_CONTEXT_ID)?;
                 nodata()
             }
             CMD_CTX_DESTROY => {
-                self.rutabaga
+                self.renderer
                     .destroy_context(hdr.ctx_id)
                     .map_err(|_| RESP_ERR_INVALID_CONTEXT_ID)?;
                 nodata()
@@ -610,11 +627,9 @@ impl<P: Pixels> Gpu<P> {
                 let (c, _) = parse::<resource_id>(body)?;
                 if !self.images.contains_key(&c.resource_id) {
                     let result = if hdr.type_ == CMD_CTX_ATTACH_RESOURCE {
-                        self.rutabaga
-                            .context_attach_resource(hdr.ctx_id, c.resource_id)
+                        self.renderer.attach(hdr.ctx_id, c.resource_id)
                     } else {
-                        self.rutabaga
-                            .context_detach_resource(hdr.ctx_id, c.resource_id)
+                        self.renderer.detach(hdr.ctx_id, c.resource_id)
                     };
                     result.map_err(unspec)?;
                 }
@@ -634,8 +649,8 @@ impl<P: Pixels> Gpu<P> {
                     .iter()
                     .map(|id| u64::from_le_bytes(*id))
                     .collect();
-                self.rutabaga
-                    .submit_command(hdr.ctx_id, &mut commands, &fence_ids)
+                self.renderer
+                    .submit(hdr.ctx_id, &mut commands, &fence_ids)
                     .map_err(unspec)?;
                 nodata()
             }
@@ -643,24 +658,17 @@ impl<P: Pixels> Gpu<P> {
                 let (c, rest) = parse::<resource_create_blob>(body)?;
                 let entries = entries(rest, c.nr_entries)?;
                 let iovecs = match c.blob_mem {
-                    RUTABAGA_BLOB_MEM_GUEST | RUTABAGA_BLOB_MEM_HOST3D_GUEST => {
-                        Some(iovecs(&entries, memory)?)
-                    }
+                    BLOB_MEM_GUEST | BLOB_MEM_HOST3D_GUEST => Some(iovecs(&entries, memory)?),
                     _ => None,
                 };
-                self.rutabaga
-                    .resource_create_blob(
-                        hdr.ctx_id,
-                        c.resource_id,
-                        ResourceCreateBlob {
-                            blob_mem: c.blob_mem,
-                            blob_flags: c.blob_flags,
-                            blob_id: c.blob_id,
-                            size: c.size,
-                        },
-                        iovecs,
-                        None,
-                    )
+                let blob = CreateBlob {
+                    mem: c.blob_mem,
+                    flags: c.blob_flags,
+                    id: c.blob_id,
+                    size: c.size,
+                };
+                self.renderer
+                    .create_blob(hdr.ctx_id, c.resource_id, blob, iovecs)
                     .map_err(unspec)?;
                 self.blobs.insert(
                     c.resource_id,
@@ -679,8 +687,8 @@ impl<P: Pixels> Gpu<P> {
                     .get(&c.resource_id)
                     .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?
                     .size;
-                let address = self.map_ptr(c.resource_id)?;
-                let map_info = self.rutabaga.map_info(c.resource_id).map_err(unspec)?;
+                let address = self.renderer.map(c.resource_id).map_err(unspec)?;
+                let map_info = self.renderer.map_info(c.resource_id).map_err(unspec)?;
                 let size = size.next_multiple_of(PAGE);
                 if address % PAGE != 0 || c.offset % PAGE != 0 {
                     eprintln!(
@@ -694,7 +702,7 @@ impl<P: Pixels> Gpu<P> {
                 }
                 let info = resp_map_info {
                     hdr: reply(RESP_OK_MAP_INFO, hdr),
-                    map_info: map_info & RUTABAGA_MAP_CACHE_MASK,
+                    map_info: map_info & MAP_CACHE_MASK,
                     padding: 0,
                 };
                 Ok(Reply {
@@ -744,21 +752,6 @@ impl<P: Pixels> Gpu<P> {
             }
             _ => Err(RESP_ERR_UNSPEC),
         }
-    }
-
-    /// The host address of a blob's memory: virglrenderer's macOS export of host-visible Vulkan
-    /// memory.
-    #[cfg(target_os = "macos")]
-    fn map_ptr(&self, resource_id: u32) -> Result<u64, u32> {
-        self.rutabaga
-            .map_ptr(resource_id)
-            .map_err(|_| RESP_ERR_UNSPEC)
-    }
-
-    /// Elsewhere blobs are exported as descriptors, which this device does not map.
-    #[cfg(not(target_os = "macos"))]
-    fn map_ptr(&self, _resource_id: u32) -> Result<u64, u32> {
-        Err(RESP_ERR_UNSPEC)
     }
 
     /// The cursor image in the 2D resource `resource_id`.
@@ -862,7 +855,7 @@ fn entries(bytes: &[u8], count: u32) -> Result<Vec<mem_entry>, u32> {
         .collect())
 }
 
-fn iovecs(entries: &[mem_entry], memory: &dyn GuestMemory) -> Result<Vec<RutabagaIovec>, u32> {
+fn iovecs(entries: &[mem_entry], memory: &dyn GuestMemory) -> Result<Vec<Region>, u32> {
     entries
         .iter()
         .map(|entry| {
@@ -870,10 +863,7 @@ fn iovecs(entries: &[mem_entry], memory: &dyn GuestMemory) -> Result<Vec<Rutabag
             let base = memory
                 .host(entry.addr, len)
                 .ok_or(RESP_ERR_INVALID_PARAMETER)?;
-            Ok(RutabagaIovec {
-                base: base.cast(),
-                len,
-            })
+            Ok(Region { base, len })
         })
         .collect()
 }
@@ -929,6 +919,240 @@ mod tests {
         }
     }
 
+    /// A renderer that records the calls it takes and refuses fences when told to.
+    #[derive(Default)]
+    struct Recorded {
+        calls: Vec<String>,
+        no_fences: bool,
+    }
+
+    impl Recorded {
+        fn call(&mut self, call: String) -> Result<(), Refused> {
+            self.calls.push(call);
+            Ok(())
+        }
+    }
+
+    impl Renderer for Recorded {
+        fn capsets(&self) -> u32 {
+            1
+        }
+        fn capset_info(&self, _: u32) -> Result<(u32, u32, u32), Refused> {
+            Err(Refused)
+        }
+        fn capset(&self, _: u32, _: u32) -> Result<Vec<u8>, Refused> {
+            Err(Refused)
+        }
+        fn create_context(&mut self, ctx_id: u32, _: u32, name: &str) -> Result<(), Refused> {
+            self.call(format!("context {ctx_id} {name}"))
+        }
+        fn destroy_context(&mut self, ctx_id: u32) -> Result<(), Refused> {
+            self.call(format!("destroy {ctx_id}"))
+        }
+        fn submit(&mut self, ctx_id: u32, commands: &mut [u8], f: &[u64]) -> Result<(), Refused> {
+            self.call(format!("submit {ctx_id} {commands:?} after {f:?}"))
+        }
+        fn create_fence(&mut self, fence: Fence) -> Result<(), Refused> {
+            if self.no_fences {
+                return Err(Refused);
+            }
+            self.call(format!("fence {}", fence.fence_id))
+        }
+        fn create_blob(
+            &mut self,
+            _: u32,
+            resource_id: u32,
+            blob: CreateBlob,
+            _: Option<Vec<Region>>,
+        ) -> Result<(), Refused> {
+            self.call(format!("blob {resource_id} of {}", blob.size))
+        }
+        fn unref(&mut self, resource_id: u32) -> Result<(), Refused> {
+            self.call(format!("unref {resource_id}"))
+        }
+        fn attach_backing(&mut self, _: u32, _: Vec<Region>) -> Result<(), Refused> {
+            Err(Refused)
+        }
+        fn detach_backing(&mut self, _: u32) -> Result<(), Refused> {
+            Err(Refused)
+        }
+        fn attach(&mut self, _: u32, _: u32) -> Result<(), Refused> {
+            Err(Refused)
+        }
+        fn detach(&mut self, _: u32, _: u32) -> Result<(), Refused> {
+            Err(Refused)
+        }
+        fn map(&mut self, _: u32) -> Result<u64, Refused> {
+            Err(Refused)
+        }
+        fn map_info(&mut self, _: u32) -> Result<u32, Refused> {
+            Err(Refused)
+        }
+    }
+
+    /// The frames a device presented: each one's scanout, size and pixels.
+    type Shown = std::rc::Rc<std::cell::RefCell<Vec<(usize, u32, u32, Vec<u8>)>>>;
+
+    /// A device with one display on `renderer`, and the frames it presents.
+    fn device(renderer: Recorded) -> (Gpu<Recorded>, Shown) {
+        let shown = Shown::default();
+        let display = Display {
+            pixels: (2, 2),
+            millimetres: (1, 1),
+            refresh: 60,
+        };
+        let present = {
+            let shown = shown.clone();
+            move |index, frame: Frame<'_, Vec<u8>>| {
+                let mut shown = shown.borrow_mut();
+                shown.push((index, frame.width, frame.height, frame.pixels.clone()));
+                shown.len() as u64
+            }
+        };
+        (Gpu::new(renderer, vec![display], present, |_| {}), shown)
+    }
+
+    /// A request: its header, then the bytes of `body`.
+    fn request(type_: u32, flags: u32, ctx_id: u32, body: &[&[u8]]) -> Vec<u8> {
+        let hdr = ctrl_hdr {
+            type_,
+            flags,
+            fence_id: 5,
+            ctx_id,
+            ring_idx: 1,
+            ..Default::default()
+        };
+        let mut bytes = hdr.as_bytes().to_vec();
+        for part in body {
+            bytes.extend_from_slice(part);
+        }
+        bytes
+    }
+
+    /// The response type of a reply.
+    fn answered(reply: &Reply) -> u32 {
+        split::<ctrl_hdr>(&reply.bytes).unwrap().0.type_
+    }
+
+    #[test]
+    fn a_2d_resource_is_shown_from_its_backing_until_it_is_unreferenced() {
+        let ram = Ram((0..64).collect());
+        let (mut gpu, shown) = device(Recorded::default());
+        let r = rect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        let create = resource_create_2d {
+            resource_id: 1,
+            format: FORMAT_B8G8R8X8_UNORM,
+            width: 2,
+            height: 2,
+        };
+        let backing = resource_attach_backing {
+            resource_id: 1,
+            nr_entries: 1,
+        };
+        let entry = mem_entry {
+            addr: 8,
+            length: 16,
+            padding: 0,
+        };
+        let transfer = transfer_to_host_2d {
+            r,
+            offset: 0,
+            resource_id: 1,
+            padding: 0,
+        };
+        let scanout = set_scanout {
+            r,
+            scanout_id: 0,
+            resource_id: 1,
+        };
+        let flush = resource_flush {
+            r,
+            resource_id: 1,
+            padding: 0,
+        };
+        let id = resource_id {
+            resource_id: 1,
+            padding: 0,
+        };
+        let setup = [
+            request(CMD_RESOURCE_CREATE_2D, 0, 0, &[create.as_bytes()]),
+            request(
+                CMD_RESOURCE_ATTACH_BACKING,
+                0,
+                0,
+                &[backing.as_bytes(), entry.as_bytes()],
+            ),
+            request(CMD_TRANSFER_TO_HOST_2D, 0, 0, &[transfer.as_bytes()]),
+            request(CMD_SET_SCANOUT, 0, 0, &[scanout.as_bytes()]),
+        ];
+        for request in setup {
+            assert_eq!(answered(&gpu.process(&request, &ram)), RESP_OK_NODATA);
+        }
+        let flush = request(CMD_RESOURCE_FLUSH, FLAG_FENCE, 0, &[flush.as_bytes()]);
+        let reply = gpu.process(&flush, &ram);
+        // The flush waits for its frame, not for a fence: the device's own work names no ring.
+        assert!(matches!(
+            reply.wait,
+            Wait::Shown {
+                display: 0,
+                frame: 1
+            }
+        ));
+        assert_eq!(*shown.borrow(), [(0, 2, 2, (8..24).collect())]);
+        let unref = request(CMD_RESOURCE_UNREF, 0, 0, &[id.as_bytes()]);
+        assert_eq!(answered(&gpu.process(&unref, &ram)), RESP_OK_NODATA);
+        assert!(matches!(gpu.process(&flush, &ram).wait, Wait::Now));
+        assert_eq!(shown.borrow().len(), 1);
+        // The renderer never saw the 2D resource.
+        assert!(gpu.renderer.calls.is_empty());
+    }
+
+    #[test]
+    fn a_submission_fenced_on_a_ring_waits_for_the_renderer() {
+        let ram = Ram(Vec::new());
+        let submit = cmd_submit {
+            size: 2,
+            num_in_fences: 1,
+        };
+        let ring = FLAG_FENCE | FLAG_INFO_RING_IDX;
+        let request = request(
+            CMD_SUBMIT_3D,
+            ring,
+            3,
+            &[submit.as_bytes(), &[7, 9], &4u64.to_le_bytes()],
+        );
+        let (mut gpu, _) = device(Recorded::default());
+        let reply = gpu.process(&request, &ram);
+        let on = Ring {
+            ctx_id: 3,
+            ring_idx: 1,
+        };
+        assert!(matches!(reply.wait, Wait::Fence(ring, 5) if ring == on));
+        assert_eq!(gpu.renderer.calls, ["submit 3 [7, 9] after [4]", "fence 5"]);
+        // A renderer that takes no fence has done the work when it returns.
+        let (mut gpu, _) = device(Recorded {
+            no_fences: true,
+            ..Default::default()
+        });
+        assert!(matches!(gpu.process(&request, &ram).wait, Wait::Now));
+    }
+
+    #[test]
+    fn a_command_the_device_does_not_have_is_refused() {
+        let (mut gpu, _) = device(Recorded::default());
+        let reply = gpu.process(
+            &request(CMD_RESOURCE_CREATE_3D, 0, 1, &[&[0; 64]]),
+            &Ram(vec![]),
+        );
+        assert_eq!(answered(&reply), RESP_ERR_UNSPEC);
+        assert!(matches!(reply.wait, Wait::Now));
+    }
+
     #[test]
     fn backing_reads_across_pages() {
         let ram = Ram((0..=255).cycle().take(64).collect());
@@ -972,7 +1196,7 @@ mod tests {
             ctx_id: 3,
             ring_idx: 2,
         };
-        assert_eq!((Ring::of(&ring), ring.fence_id), (context, 7));
+        assert_eq!((ring.ring, ring.fence_id), (context, 7));
     }
 
     #[test]

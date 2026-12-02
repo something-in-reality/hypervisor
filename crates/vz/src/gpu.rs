@@ -16,7 +16,7 @@ use std::sync::{Arc, mpsc};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use hypervisor_devices::gpu::{self, Display, Fences, Frame, Gpu, Reply, Wait};
+use hypervisor_devices::gpu::{self, Display, Fences, Frame, Gpu, Reply, Venus, Wait};
 use hypervisor_devices::virtio_gpu;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -169,8 +169,8 @@ impl GpuDevice {
         let (made, configured) = mpsc::channel();
         let (replies, answered) = mpsc::channel::<OnQueue<Answer>>();
         crate::qos::interactive("hypervisor-gpu", move || {
-            let gpu = match Gpu::new(displays, present, cursor, on_fence) {
-                Ok(gpu) => gpu,
+            let gpu = match Venus::new(on_fence) {
+                Ok(venus) => Gpu::new(venus, displays, present, cursor),
                 Err(error) => {
                     let _ = made.send(Err(error.to_string()));
                     return;
@@ -379,7 +379,7 @@ impl GpuDevice {
 /// The renderer's thread: runs each job on the device, guest memory read through the device's
 /// mappings, and hands the answers back.
 fn render(
-    mut gpu: Gpu<FrameBuffer>,
+    mut gpu: Gpu<Venus, FrameBuffer>,
     jobs: mpsc::Receiver<OnQueue<Job>>,
     answers: mpsc::Sender<OnQueue<Answer>>,
 ) {

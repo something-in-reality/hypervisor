@@ -67,6 +67,9 @@ pub const FLAG_FENCE: u32 = 1 << 0;
 pub const FLAG_INFO_RING_IDX: u32 = 1 << 1;
 
 pub const BLOB_MEM_GUEST: u32 = 1;
+pub const BLOB_MEM_HOST3D_GUEST: u32 = 3;
+/// The cache mode's bits of a blob's map info.
+pub const MAP_CACHE_MASK: u32 = 0x0f;
 
 pub const FORMAT_B8G8R8A8_UNORM: u32 = 1;
 pub const FORMAT_B8G8R8X8_UNORM: u32 = 2;

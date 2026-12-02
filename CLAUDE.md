@@ -12,7 +12,7 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
 | `vz` | Everything that touches macOS: `Machine` over objc2-virtualization, the pasteboard, IOKit power, notifications, display windows and the custom GPU device (feature `gpu`) | Mac |
 | `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick; also `plan`), `console`, `connect`; `stop` (a stop's sequence within 50 s), `saved` (the saved state and its record), `agent` (the tick's exchange with the guest), `control` (the socket), `home` (the mount), `forward`, `reconcile`, `clipboard` | Mac (its modules but `run` and `clipboard` test on Linux) |
 | `agent` | The guest side: sync, clock, battery, notifications, uinput devices, the session clipboard | Linux |
-| `devices` | The virtio-gpu device's state machine over rutabaga | Linux and Mac |
+| `devices` | The virtio-gpu device's state machine over a `gpu::Renderer`, tested with a recording one; `gpu::Venus` (feature `gpu`) is rutabaga and virglrenderer | Linux and Mac; `Venus` links on the Mac |
 
 `nix/`: `app.nix` (Hypervisor.app, `hypervisor-install`), `guest.nix` (the NixOS guest module),
 `scratch.nix` (a scratch guest image), `workspace.nix` (crane).
