@@ -71,11 +71,20 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
   it no longer lists is unmounted and mounted again (`home::Mount`). Nothing in the process makes a
   file-system call on the mount point: a point whose server is gone (a mount a killed run left)
   blocks `open` for minutes. The point is listed, created, mounted, unmounted and removed by
-  commands that are killed at a limit (`ls`, `mkdir`, `mount_smbfs`, `umount`, `rmdir`; 10 s for
-  the mount, 5 s each other), and whether it is mounted is read from `/sbin/mount`, which asks
-  the kernel's table and no file system. Before a mount, a file system the Mac lists at the point
-  is unmounted, by force if it must be; a point that cannot be listed is unmounted by force and
-  tried again after 60 s, then every 5 minutes.
+  commands that are killed at a limit (`ls`, `mkdir`, `mount_smbfs`, `umount`, `diskutil`,
+  `rmdir`; 10 s for the mount, 5 s for an unmount, 2 s each other).
+- Whether the home is mounted is what `/sbin/mount` lists (the kernel's table, no file system
+  asked; the point's directory resolved, as the Mac lists it), read after every command and
+  never taken from a command's answer. A mount is there when the point is listed after
+  `mount_smbfs`, also when that was killed at its limit or by the stop. An unmount is `umount`,
+  then `diskutil unmount force` while the point is listed still (a file open, or the server
+  gone; `umount -f` answers "Operation not permitted" to the owner), and has succeeded when the
+  point is no longer listed; otherwise it fails with what each command said, which the stop logs
+  as `stopping: home not unmounted after <s> s: …`. The stop's unmount runs after the ticker's
+  end, so after a `mount_smbfs` it killed has died (waited for 3 s). Before a mount, a file
+  system listed at the point is unmounted the same way; a point that cannot be listed with
+  nothing mounted there is unmounted by force and listed again. A mount that cannot clear its
+  point is tried again after 60 s, then every 5 minutes.
 - Memory: the balloon target is the limit; nothing returns a guest's touched memory to the Mac on
   macOS 27.
 

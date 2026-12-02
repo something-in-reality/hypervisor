@@ -374,11 +374,15 @@ fn guest(
     }
     let running = guest.running.lock().unwrap().clone();
     if let Some(home) = guest.mount(&running.config) {
-        home.unmount(&AtomicBool::new(false));
-        eprintln!(
-            "stopping: home unmounted after {:.1} s",
-            began.elapsed().as_secs_f32()
-        );
+        let after = |began: Instant| began.elapsed().as_secs_f32();
+        match home.unmount(&home::Children(&AtomicBool::new(false))) {
+            Ok(()) => eprintln!("stopping: home unmounted after {:.1} s", after(began)),
+            Err(error) => eprintln!(
+                "stopping: home not unmounted after {:.1} s: {}",
+                after(began),
+                chain(&error)
+            ),
+        }
     }
     Ok(match event {
         Ok(Event::Terminate) | Err(_) => Stopping {
@@ -498,7 +502,8 @@ impl Watch {
             }
         })?;
         ticks.with(|held| {
-            held.mount.tick(wanted, answered, &held.smb, ticks.ended());
+            let run = home::Children(ticks.ended());
+            held.mount.tick(wanted, answered, &held.smb, &run);
         })
     }
 }
