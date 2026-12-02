@@ -677,7 +677,8 @@ With the build that ships it (no seam, check 66, load 3.3, the image's disk stil
 with `mq-deadline`), virtio-blk, `cached`, `full`
 against the Mac: write 6,918 against 2,775 MiB/s (2.49), read 8,827 against 2,775 (3.18), random
 4k read 31,200 against 11,953 IOPS (2.61), fsync 177 against 331/s (0.53), fdatasync 330/s
-(1.00 of the Mac's `F_FULLFSYNC`). Three further runs gave fsync factors of 0.47, 0.53 and 0.58.
+(1.00 of the Mac's `F_FULLFSYNC`). Six further runs gave fsync factors of 0.45, 0.47, 0.47, 0.53, 0.55 and 0.58; the 0.45 (144
+against 323/s, load 6.6) fell just under check 66's bound and the run after it passed at 0.55.
 
 The spread is wide, the Mac's own included (its write ranged from 531 to 4,266 MiB/s and its
 fsync from 180 to 331/s over the three rounds); the guest's cells moved with it.
