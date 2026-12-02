@@ -568,7 +568,7 @@ mod tests {
 
     /// `printf %s dev | sha256sum` gives `ef260e9aa3c673af…`.
     #[test]
-    fn mac_follows_belmont() {
+    fn mac_is_derived_from_the_name() {
         let config = parse("name = \"dev\"").unwrap();
         assert_eq!(config.mac(), Mac([0x02, 0xef, 0x26, 0x0e, 0x9a, 0xa3]));
         assert_eq!(config.mac().to_string(), "02:ef:26:0e:9a:a3");
@@ -576,7 +576,7 @@ mod tests {
 
     /// `printf %s /Users/dyl/code | sha256sum` gives `eff54f52738ef6db9227488a6db8af4ffa98e66a…`.
     #[test]
-    fn tag_follows_belmont() {
+    fn tag_is_derived_from_the_path() {
         let share = Share {
             path: "/Users/dyl/code".into(),
             read_only: false,

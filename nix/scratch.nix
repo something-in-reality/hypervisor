@@ -153,14 +153,7 @@ in
     ''}";
   };
 
-  # The stand-in for belmont's own service, which a check restarts.
-  systemd.services.belmont = {
-    description = "Stand-in for belmont";
-    wantedBy = [ "multi-user.target" ];
-    serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
-  };
-
-  # An HTTP responder on vsock port 8080, which the forward check reaches from the Mac.
+  # An HTTP responder on vsock port 8080, for a `[[forward]]` from the Mac.
   systemd.sockets.scratch-http = {
     wantedBy = [ "sockets.target" ];
     listenStreams = [ "vsock::8080" ];
