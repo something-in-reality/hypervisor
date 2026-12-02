@@ -145,10 +145,6 @@ struct Guest {
     _control: control::Control,
 }
 
-fn stamp(path: &Path) -> Option<Stamp> {
-    fs::metadata(path).ok().map(|metadata| Stamp::of(&metadata))
-}
-
 /// Starts the machine: from the saved state when it matches the hardware and the disk, else by a
 /// cold boot. The saved state is removed either way.
 fn start(
@@ -180,7 +176,7 @@ fn start(
     let saved: Option<Saved> = fs::read(&record)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    let valid = saved.is_some_and(|saved| saved.restores(hardware, stamp(&hardware.disk)))
+    let valid = saved.is_some_and(|saved| saved.restores(hardware, Stamp::of(&hardware.disk)))
         && state.exists();
     let restored = valid.then(|| launch(Start::Restore(&state)));
     // A state is restored once; missing files are as good as removed.
@@ -267,7 +263,7 @@ fn guest(
     home: PathBuf,
     screens: Option<Screens>,
 ) -> Result<ExitCode, Error> {
-    let seen = stamp(path);
+    let seen = Stamp::of(path);
     let host = vz::host();
     if control::state(&config.control_socket()).is_some() {
         return Err(Error::Runs(config.name));
@@ -401,7 +397,7 @@ fn guest(
     loop {
         match events.recv_timeout(WATCH) {
             Err(RecvTimeoutError::Timeout) => {
-                if ticked.elapsed() >= TICK || stamp(&guest.path) != guest.seen {
+                if ticked.elapsed() >= TICK || Stamp::of(&guest.path) != guest.seen {
                     guest.tick();
                     ticked = Instant::now();
                 }
@@ -429,7 +425,7 @@ fn guest(
 impl Guest {
     /// Re-reads the configuration when its file changed, and applies it unless it is refused.
     fn reload(&mut self) {
-        let seen = stamp(&self.path);
+        let seen = Stamp::of(&self.path);
         if seen == self.seen {
             return;
         }
@@ -445,14 +441,10 @@ impl Guest {
         if plan.refused() {
             eprintln!("configuration not applied");
         } else {
-            // The live properties; the rest stay as the machine runs them.
-            running.config.memory = candidate.memory;
             if running.config.home != candidate.home {
                 self.backoff = None;
             }
-            running.config.home = candidate.home;
-            running.config.forwards = candidate.forwards;
-            running.config.usb = candidate.usb;
+            running.apply(&candidate);
         }
     }
 
@@ -699,7 +691,8 @@ impl Guest {
                         eprintln!("{}", chain(&error));
                     }
                     // Without its record the state is not restored, and the log says so.
-                    let saved = stamp(&running.hardware.disk).map(|disk| Saved { hardware, disk });
+                    let saved =
+                        Stamp::of(&running.hardware.disk).map(|disk| Saved { hardware, disk });
                     let written = saved.is_some_and(|saved| {
                         fs::write(&record, serde_json::to_vec(&saved).unwrap()).is_ok()
                     });
