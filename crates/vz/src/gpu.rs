@@ -16,7 +16,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use hypervisor_devices::gpu::{self, Display, Fences, Frame, Gpu, Renderer, Reply, Wait};
 use hypervisor_devices::virtio_gpu;
 use objc2::rc::Retained;
@@ -137,7 +137,16 @@ impl GpuDevice {
         if log::set_logger(&RendererLog).is_ok() {
             log::set_max_level(log::LevelFilter::Warn);
         }
-        let queue = DispatchQueue::new("hypervisor.gpu", DispatchQueueAttr::SERIAL);
+        // The device's queue runs at user-interactive quality of service: it carries each
+        // request to the renderer and each answer back.
+        let queue = DispatchQueue::new(
+            "hypervisor.gpu",
+            Some(&DispatchQueueAttr::with_qos_class(
+                DispatchQueueAttr::SERIAL,
+                DispatchQoS::UserInteractive,
+                0,
+            )),
+        );
         let pending: Pending = Arc::new(OnQueue(RefCell::new(Fences::default())));
         let on_fence = {
             let queue = queue.clone();
@@ -166,6 +175,7 @@ impl GpuDevice {
         thread::Builder::new()
             .name("hypervisor-gpu".into())
             .spawn(move || {
+                crate::display::interactive();
                 let gpu = match Gpu::new(displays, renderer, present, cursor, on_fence) {
                     Ok(gpu) => gpu,
                     Err(error) => {
@@ -202,6 +212,7 @@ impl GpuDevice {
         let device = Arc::new(OnQueue(this.clone()));
         let queue = this.ivars().queue.clone();
         thread::spawn(move || {
+            crate::display::interactive();
             for reply in answered {
                 let device = Arc::clone(&device);
                 queue.exec_async(move || {

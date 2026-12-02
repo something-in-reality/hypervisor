@@ -52,8 +52,24 @@ use objc2_metal::{
     MTLResourceOptions, MTLSize, MTLTexture,
 };
 use objc2_quartz_core::{
-    CACurrentMediaTime, CAMetalDrawable, CAMetalLayer, kCAFilterLinear, kCAFilterNearest,
+    CACurrentMediaTime, CAMetalDrawable, CAMetalLayer, CATransaction, kCAFilterLinear,
+    kCAFilterNearest,
 };
+
+unsafe extern "C" {
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+}
+
+/// `QOS_CLASS_USER_INTERACTIVE`.
+const USER_INTERACTIVE: u32 = 0x21;
+
+/// Runs the calling thread at user-interactive quality of service, as an app's main thread
+/// runs: the threads between a key and its frame on the screen are scheduled ahead of other
+/// work on a busy Mac.
+pub(crate) fn interactive() {
+    // Sets the calling thread's own scheduling class; it cannot fail for a valid class.
+    unsafe { pthread_set_qos_class_self_np(USER_INTERACTIVE, 0) };
+}
 
 /// The windows' layers, which the GPU device presents into.
 #[derive(Clone)]
@@ -225,9 +241,11 @@ impl DerefMut for FrameBuffer {
     }
 }
 
-/// Presented frames, from the drawables' `presentedTime`: every 5 s their rate, the longest
-/// interval and the time from a flush to its frame on the screen; the first frame, and each frame
-/// after the screen was idle for a second, with its wall-clock time.
+/// Flushed and presented frames. Every 5 s of presented frames, from the drawables'
+/// `presentedTime`: their rate, the longest interval, the time from a flush to its frame on the
+/// screen, and the time from a key going down to the next flush. The first frame presented, and
+/// each frame flushed after a second without one, with its wall-clock time. macOS reports a
+/// frame as presented only when the next one is, so what follows a pause is timed to its flush.
 #[derive(Default)]
 struct Presented {
     since: f64,
@@ -239,9 +257,11 @@ struct Presented {
     slowest: f64,
     /// Frames whose drawable was never shown.
     unshown: u64,
-    /// When the last key went down that no frame has shown since, on the media clock.
+    /// When the last frame was flushed, on the media clock.
+    flushed: f64,
+    /// When the last key went down that no frame was flushed since, on the media clock.
     pressed: Option<f64>,
-    /// Keys whose next frame was shown in this window, and the sum and the maximum of the time.
+    /// Keys whose next frame was flushed in this window, and the sum and the maximum of the time.
     keys: u32,
     typed: f64,
     slowest_key: f64,
@@ -301,6 +321,23 @@ fn wall(time: f64) -> f64 {
 }
 
 impl Presented {
+    /// A frame was flushed at `flushed`: the answer to the last key, if one waits.
+    fn flushed(&mut self, index: usize, flushed: f64) {
+        if self.flushed != 0.0 && flushed - self.flushed >= 1.0 {
+            eprintln!(
+                "display {index}: frame after {:.1} s idle flushed at {:.3}",
+                flushed - self.flushed,
+                wall(flushed)
+            );
+        }
+        self.flushed = flushed;
+        if let Some(pressed) = self.pressed.take() {
+            self.keys += 1;
+            self.typed += flushed - pressed;
+            self.slowest_key = self.slowest_key.max(flushed - pressed);
+        }
+    }
+
     /// Records a frame flushed at `flushed` and shown at `time`, both on the media clock.
     fn record(&mut self, index: usize, flushed: f64, time: f64) {
         if time == 0.0 {
@@ -310,16 +347,13 @@ impl Presented {
             }
             return;
         }
+        // A frame that a pause followed is reported when the pause ends, as presented then.
+        if self.flushed - flushed >= 0.1 && time >= self.flushed {
+            return;
+        }
         if self.last == 0.0 {
             eprintln!(
                 "display {index}: first frame presented at {:.3}",
-                wall(time)
-            );
-        } else if time - self.last >= 1.0 {
-            eprintln!(
-                "display {index}: frame after {:.1} s idle flushed at {:.3} presented at {:.3}",
-                time - self.last,
-                wall(flushed),
                 wall(time)
             );
         }
@@ -330,19 +364,13 @@ impl Presented {
         }
         self.last = time;
         self.frames += 1;
-        if let Some(pressed) = self.pressed.filter(|&pressed| pressed < time) {
-            self.pressed = None;
-            self.keys += 1;
-            self.typed += time - pressed;
-            self.slowest_key = self.slowest_key.max(time - pressed);
-        }
         self.waited += time - flushed;
         self.slowest = self.slowest.max(time - flushed);
         let elapsed = time - self.since;
         if elapsed >= 5.0 {
             if self.keys > 0 {
                 eprintln!(
-                    "display {index}: key to screen {:.1} ms mean, {:.1} ms max over {} keys",
+                    "display {index}: key to flush {:.1} ms mean, {:.1} ms max over {} keys",
                     self.typed / f64::from(self.keys) * 1e3,
                     self.slowest_key * 1e3,
                     self.keys
@@ -385,6 +413,7 @@ impl Screens {
         thread::Builder::new()
             .name("hypervisor-input".into())
             .spawn(move || {
+                interactive();
                 for events in received {
                     input(&events);
                 }
@@ -393,7 +422,7 @@ impl Screens {
         *self.0.input.lock().unwrap() = Some(events);
     }
 
-    /// A key went down: the next frame each display shows is its answer.
+    /// A key went down: the next frame flushed to each display is its answer.
     fn pressed(&self) {
         let now = CACurrentMediaTime();
         for screen in &self.0.screens {
@@ -421,6 +450,7 @@ impl Screens {
         {
             return 0;
         }
+        screen.presented.lock().unwrap().flushed(index, flushed);
         mailbox.staged += 1;
         let number = mailbox.staged;
         mailbox.frame = Some(Staged {
@@ -444,36 +474,10 @@ impl Screens {
                 hot,
                 pixels,
             } => match cursor_image(&pixels) {
-                Some(image) => {
-                    // TEMP: the opaque pixels' bounding box
-                    let side = CURSOR as usize;
-                    let opaque: Vec<(usize, usize)> = (0..side * side)
-                        .filter(|i| pixels[i * 4 + 3] != 0)
-                        .map(|i| (i % side, i / side))
-                        .collect();
-                    let (x0, x1) = (
-                        opaque.iter().map(|p| p.0).min(),
-                        opaque.iter().map(|p| p.0).max(),
-                    );
-                    let (y0, y1) = (
-                        opaque.iter().map(|p| p.1).min(),
-                        opaque.iter().map(|p| p.1).max(),
-                    );
-                    let first = opaque
-                        .first()
-                        .map(|&(x, y)| (x, y, pixels[(y * side + x) * 4..][..4].to_vec()));
-                    eprintln!(
-                        "display {scanout}: cursor image, hot spot {hot:?}, {} opaque pixels in x {x0:?}..{x1:?} y {y0:?}..{y1:?}, first {first:?}",
-                        opaque.len()
-                    );
-                    (scanout, Shown::Image(CursorImage(image), hot))
-                }
+                Some(image) => (scanout, Shown::Image(CursorImage(image), hot)),
                 None => (scanout, Shown::Nothing),
             },
-            Cursor::Hidden { scanout } => {
-                eprintln!("display {scanout}: cursor image hidden");
-                (scanout, Shown::Nothing)
-            }
+            Cursor::Hidden { scanout } => (scanout, Shown::Nothing),
         };
         DispatchQueue::main().exec_async(move || {
             VIEWS.with_borrow(|views| {
@@ -526,7 +530,10 @@ impl Screens {
     /// copies it into the layer's next drawable, which waits for the display to free one.
     fn presenter(&self, index: usize) {
         let screen = &self.0.screens[index];
+        interactive();
         let mut first = true;
+        // The frame size and filter the layer is set for.
+        let mut layout = None;
         // Frames taken and frames that got no drawable since `since`, reported every 5 s.
         let (mut since, mut taken, mut undrawn, mut staged_since) = (Instant::now(), 0, 0, 0);
         loop {
@@ -560,6 +567,26 @@ impl Screens {
             }
             taken += 1;
             let number = staged.number;
+            // The layer's drawable size and filter follow the frame: a frame the window shows at
+            // a whole multiple of its pixels keeps them sharp. They change in a transaction of
+            // their own, as this thread has no run loop to commit an implicit one.
+            let backing = screen.layer.bounds().size.width * screen.layer.contentsScale();
+            let whole = backing % staged.width as f64 == 0.0;
+            if layout != Some((staged.width, staged.height, whole)) {
+                layout = Some((staged.width, staged.height, whole));
+                CATransaction::begin();
+                screen.layer.setDrawableSize(CGSize {
+                    width: staged.width as f64,
+                    height: staged.height as f64,
+                });
+                screen.layer.setMagnificationFilter(if whole {
+                    unsafe { kCAFilterNearest }
+                } else {
+                    unsafe { kCAFilterLinear }
+                });
+                CATransaction::commit();
+                CATransaction::flush();
+            }
             if !self.show(index, staged) {
                 undrawn += 1;
                 self.copied(index, number);
@@ -582,18 +609,6 @@ impl Screens {
             flushed,
         } = staged;
         let screen = &self.0.screens[index];
-        screen.layer.setDrawableSize(CGSize {
-            width: width as f64,
-            height: height as f64,
-        });
-        // A frame the window shows at a whole multiple of its pixels keeps them sharp.
-        let backing = screen.layer.bounds().size.width * screen.layer.contentsScale();
-        let whole = backing % width as f64 == 0.0;
-        screen.layer.setMagnificationFilter(if whole {
-            unsafe { kCAFilterNearest }
-        } else {
-            unsafe { kCAFilterLinear }
-        });
         let commands = self.0.queue.commandBuffer();
         let (Some(drawable), Some(commands)) = (screen.layer.nextDrawable(), commands) else {
             return false;
@@ -712,14 +727,18 @@ pub fn run<T: Send + 'static>(
         unsafe { window.setReleasedWhenClosed(false) };
         cover(&window);
         let size = display(&window);
+        // A panel with an adaptive refresh rate slows down while its picture is still, and the
+        // first frame after a pause waits for its slow refresh.
         eprintln!(
-            "display {index} is on {}, {}x{} pixels, {}x{} mm at {} Hz",
+            "display {index} is on {}, {}x{} pixels, {}x{} mm at {} Hz, refreshed every {:.1} to {:.1} ms",
             mac.localizedName(),
             size.pixels.0,
             size.pixels.1,
             size.millimetres.0,
             size.millimetres.1,
-            size.refresh
+            size.refresh,
+            mac.minimumRefreshInterval() * 1e3,
+            mac.maximumRefreshInterval() * 1e3
         );
         window.setTitle(&NSString::from_str(title));
         let layer = CAMetalLayer::new();
