@@ -2,7 +2,7 @@
 
 Linux guests on the owner's Mac (M3 Pro, macOS 27) through Virtualization.framework (VZ), in Rust.
 One TOML file and one process per guest. README.md is the user's view; behaviour is documented in
-rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, builds against.
+rustdoc. "Interface" below is what locket, which runs the owner's guests, builds against.
 
 ## Layout
 
@@ -10,7 +10,7 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
 |---|---|---|
 | `core` | Configuration (`Config`, `Hardware`, the derivations), `plan` (live / at restart / refused, and whether a stop saves and a start restores), `memory` (the limit among peers), the agent `protocol`, `clipboard`'s connection, `input` mapping, `display` (the guest's mode on a screen, the frame mailbox, frame figures) | Linux and Mac |
 | `vz` | Everything that touches macOS: `Machine` over objc2-virtualization, the pasteboard, IOKit power, notifications, display windows and the custom GPU device (feature `gpu`) | Mac |
-| `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick; also `plan`), `console`, `connect`; `control` (the socket), `home` (the mount), `forward`, `reconcile`, `clipboard` | Mac (its modules but `run` and `clipboard` test on Linux) |
+| `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick; also `plan`), `console`, `connect`; `stop` (a stop's sequence within 50 s), `saved` (the saved state and its record), `agent` (the tick's exchange with the guest), `control` (the socket), `home` (the mount), `forward`, `reconcile`, `clipboard` | Mac (its modules but `run` and `clipboard` test on Linux) |
 | `agent` | The guest side: memory figures, sync, clock, battery, notifications, uinput devices, the session clipboard | Linux |
 | `devices` | The virtio-gpu device's state machine over rutabaga | Linux and Mac |
 
@@ -40,7 +40,9 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   the guest is synced and its state saved; the state is restored once, only if the hardware
   record and the disk's inode, size and mtime match (`Saved::restores`). Otherwise the power
   button is pressed. A guest that has not powered off by 45 s, or whose save has not finished by
-  49 s, is stopped by force, logged `FORCED STOP` with why.
+  49 s, is stopped by force, logged `FORCED STOP` with why (`stop::stop`). Memory lowered in the
+  file is live and is also other hardware: that guest is powered off at its stop and boots with
+  the smaller machine.
 - Replacing the app (copy to `.new`, `rm -rf`, rename) and renaming in a new file never stop a
   running guest; hardware changes apply at the next start, live properties within 2 s.
 - Disk: virtio-blk, caching `cached`, synchronization `full` (a guest flush is an `F_FULLFSYNC`).
@@ -49,13 +51,100 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   `cached`, not pinned.
 - A guest switch leaves ssh sessions and the home's SMB connection alone: switch-to-configuration
   otherwise stops every changed socket-activated service with its socket, and restarts smbd.
-  `hypervisor-ssh@` (belmont sets its `ExecStart`, so every belmont release changes it) and
+  `hypervisor-ssh@` (locket sets its `ExecStart`, so every locket release changes it) and
   `hypervisor-home` have `restartIfChanged = false`; `samba-smbd` has `reloadIfChanged = true`
   (SIGHUP, connections kept; a new binary runs from the next boot).
 - The home's mount is checked each tick while held: one the Mac no longer lists is unmounted and
-  mounted again (`home::step`).
+  mounted again (`home::Mount`).
 - Memory: the balloon target is the limit; nothing returns a guest's touched memory to the Mac on
   macOS 27.
+
+## Interface
+
+What locket builds against (`nix/darwin/guests.nix` and `nix/nixos/guest.nix` in `~/code/locket`),
+as anything else that runs guests would. The hypervisor knows nothing of it.
+
+- **Flake outputs.** `packages.aarch64-darwin.hypervisor` is the unsigned bundle,
+  `$out/Applications/Hypervisor.app`, never run from the store: macOS grants the virtualization
+  entitlement to the signed copy. `packages.aarch64-darwin.hypervisor-install` installs and
+  signs it. `nixosModules.guest` is the guest's side, with the option `hypervisor.home`;
+  `packages.aarch64-linux.hypervisor-agent` is what it runs.
+- **Install.** `hypervisor-install`, once per activation as the owner's user: it asks nothing
+  and uses no keychain. It creates the signing identity when missing, in
+  `~/Library/Application Support/hypervisor/identity/` (`key.pem` mode 0600, `cert.pem`; the
+  directory 0700), and places `~/Applications/Hypervisor.app` signed with it; it does nothing
+  when that build is installed. Losing the identity loses the permissions granted to it.
+- **The file.** `<name>.toml`, replaced in one rename, which is the whole of applying a change:
+  the running hypervisor reads it within 2 s. Any other key is an error.
+
+  ```toml
+  name = "dev"                              # the guest's host name; required
+  directory = "/var/lib/locket/guests/dev"  # holds disk.raw; default ~/Library/Application Support/hypervisor/<name>
+  disk_size = "200GiB"                      # disk.raw grows to at least this at a start
+  memory = "12GiB"                          # the machine's memory; default the Mac's less 2 GiB; at least 2GiB
+  home = true                               # the guest's home mounted at ~/<name>; default false
+  sound = { output = true, input = true }   # default both false
+  nested_virtualization = true              # /dev/kvm in the guest; default false; never saved with it
+  rosetta = true                            # x86-64 binaries through Rosetta, where installed; default false
+  displays = 1                              # Mac windows, one per guest display; default 0, headless
+
+  [[share]]                                 # a folder of the Mac, a virtiofs device; `read_only` optional
+  path = "/Users/dyl/code"
+
+  [[forward]]                               # a TCP listener on the Mac carried to a guest vsock port
+  guest = 8080
+  listen = "127.0.0.1:8080"
+
+  [[usb]]                                   # a disk image as USB mass storage; `read_only` optional
+  image = "/Users/dyl/extra.img"
+  ```
+
+  The directory is the owner's. The hypervisor writes `efi-variables`, `machine-identifier`,
+  `machine.vzsave`, `machine.json`, `console.log` and `control.sock` in it, and expects
+  `disk.raw`: it installs no system.
+- **The launchd agent**, one per guest, in the owner's login session (`gui/<uid>`, where
+  windows, sound and permission prompts live): `ProgramArguments`
+  `~/Applications/Hypervisor.app/Contents/MacOS/hypervisor run <file>`, `RunAtLoad`,
+  `KeepAlive.PathState.<directory>/disk.raw`, `ExitTimeOut = 60`, `ProcessType = Interactive`
+  (without it launchd throttles the job) and `StandardErrorPath`, which receives all logging.
+  A guest that powers itself off ends the process with status 0, and `KeepAlive` starts it
+  again. `launchctl bootout` returns while the stop still saves or shuts down: the disk is
+  free once the label is gone.
+- **A stop and the next start** are the "Stop" invariant above. For whoever writes the disk: a
+  saved state is restored only onto a `disk.raw` untouched since, so a deploy that writes the
+  disk makes the next start a boot.
+- **The guest** imports `nixosModules.guest` and sets `hypervisor.home = "<user>"` (unset, no
+  export). `networking.hostName` equals `name`: the SMB share is named for it. The module
+  configures `services.samba` itself. Its sshd is the unit `hypervisor-ssh@` behind
+  `hypervisor-ssh.socket` (`Accept`, the connection on standard input), with the system's sshd
+  configuration and host keys; replacing its `ExecStart` with another `sshd -i` is supported,
+  and is what locket does. Its notification server owns `org.freedesktop.Notifications` on
+  each session bus, so a guest runs no other. Without the module a guest boots and lacks ssh
+  over vsock, the home, the clock step after a restore, and the rest of "Invariants" that
+  names a guest unit.
+- **ssh on the Mac.** `hypervisor connect <file> [port]` joins its standard streams to that
+  vsock port (default 22), and fails with one line when the guest does not run or does not
+  answer:
+
+  ```
+  Host dev
+    ProxyCommand ~/Applications/Hypervisor.app/Contents/MacOS/hypervisor connect <file>
+    Ciphers aes128-gcm@openssh.com
+    ServerAliveInterval 15
+  ```
+
+  `ServerAliveInterval` ends a session to a guest that panicked or was reset: a vsock
+  connection to it does not close by itself. The log has a line for each connection that ends:
+  `a connection to port 22 ended after <s> s: ssh closed it`, `the guest closed it`, or
+  `` `hypervisor connect` ended without closing it``.
+- **`hypervisor plan <file>`** prints a line per changed property, `<property> <old> -> <new>`
+  then `live`, `at restart`, `reduced: <why>` or `refused: <why>`; nothing when nothing
+  changes; `<name> starts` when the guest does not run. It exits 1 when a line is refused. A
+  line `at restart` is a change that needs the guest restarted.
+- **Permissions**, each asked once per signing identity, by the owner's click: files on a
+  network volume at the first mount of a home (until then the mount is cut off after 10 s,
+  logged once, and tried again after 60 s and then every 5 minutes), the microphone at the
+  start of a guest with `sound.input`, notifications at a guest's first.
 
 ## Display
 
@@ -129,12 +218,17 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
 
 ## Build and test
 
-- dev (aarch64-linux): `nix develop`, `nice cargo test --workspace`, and
-  `cargo clippy -p vz -p hypervisor --target aarch64-apple-darwin` (add `--features vz/gpu`) to
-  type-check the Mac code. Follow `~/.cache/BUILD.md` (one cargo build directory per worktree,
-  at most two builds at once).
-- Tests are in-process Rust tests of logic: config, plans, protocol framing, device state machines,
-  input mapping. macOS-only units run on the Mac with `cargo test -p vz`.
+- Build on dev (aarch64-linux) in the flake's shell (direnv, or `nix develop -c`), under `nice`,
+  one worktree per branch (each has its own cargo build directory) and at most two builds at once.
+- A branch's gate: `cargo fmt --check`, `cargo clippy --workspace --all-targets`,
+  `cargo clippy -p vz -p hypervisor --target aarch64-apple-darwin --features vz/gpu` (the Mac
+  code, type-checked on dev) and `cargo test --workspace`.
+- Tests are in-process Rust tests of logic, with property tests (proptest) where a law holds:
+  configuration and its errors, plans, the memory limit, a stop's sequence and budget, the saved
+  state, the agent's exchange and wire, reconcile, the control socket, forwards, the console, the
+  clipboard's connection, input mapping, the display's model. The suite runs in under 2 s. What
+  touches Virtualization.framework, AppKit or IOKit (`vz`, and `run` and `clipboard` of the
+  binary) has no tests: what it decides is a function of `core` or of a module above.
 - One quiet benchmark, the same clean release build of nixpkgs' ripgrep source with nixpkgs'
   toolchain, run unchanged on the Mac and in a guest with nothing else running:
   ```sh
@@ -153,9 +247,12 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
 
 ## Mac rules
 
-- Reach the Mac with `belmont ssh laptop -- sh -c '…'`.
+- Reach the Mac with `locket ssh laptop -- sh -c '…'`; `belmont ssh` while dev has belmont's
+  release.
 - The owner's guest `dev` is this machine: never stop, signal or reconfigure
-  `org.nixos.hypervisor-dev`, `~/Applications/Hypervisor.app`, `/var/lib/belmont`, or dev's disk.
+  `org.nixos.hypervisor-dev`, `~/Applications/Hypervisor.app`, the guests' directory
+  (`/var/lib/locket/guests`; `/var/lib/belmont/guests` while the Mac has belmont's release), or
+  dev's disk.
 - One build or scratch guest at a time, under `/usr/bin/lockf /tmp/hypervisor-mac.lock`, shared
   with other agents; a scratch guest starts only above 25% free memory.
 - Windows on the owner's screens for seconds only; no `pkill`/`killall` by name; never change

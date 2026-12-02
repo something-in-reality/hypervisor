@@ -31,7 +31,7 @@ side. The owner logs in to macOS and is in the guest seconds later, where he lef
 
 ## How it is used
 
-One TOML file per guest (the keys are `Config`'s rustdoc; BELMONT.md lists them):
+One TOML file per guest (the keys are `Config`'s rustdoc; CLAUDE.md's "Interface" lists them):
 
 ```toml
 name = "work"
@@ -90,13 +90,12 @@ CLAUDE.md has the layout, the invariants, and how to build, test and run a scrat
 
 ## Boundaries
 
-**With belmont.**
-- The hypervisor knows nothing of belmont.
-- belmont, per guest:
+**With locket.**
+- The hypervisor knows nothing of locket.
+- locket, per guest:
   - writes the configuration file, which is how it applies a change;
   - runs one launchd agent with `hypervisor run`;
   - installs and signs the app with the owner's key;
-  - asks `hypervisor plan` whether a change restarts the guest;
   - imports the guest module into the guest's NixOS configuration.
 
 **With macOS.**
@@ -106,7 +105,7 @@ CLAUDE.md has the layout, the invariants, and how to build, test and run a scrat
 - It uses only public Virtualization.framework and AppKit APIs.
 - Reaching a guest uses no network, so it never triggers the Local Network prompt.
 
-BELMONT.md is what belmont does per guest.
+CLAUDE.md's "Interface" is what locket builds against.
 
 Not implemented: space the guest frees returning to the Mac (the guest sends its disk no
 discards), shares changed without a restart, mounting shares at their Mac paths in the guest, and
