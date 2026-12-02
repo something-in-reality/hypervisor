@@ -28,6 +28,15 @@ const KILL: Duration = Duration::from_secs(3);
 /// other in a row.
 const BACKOFF: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(300)];
 
+/// What a command on the mount point that was killed at its limit most likely waited for.
+///
+/// A command the app runs is the app's to macOS, which holds its `open` of a point on a network
+/// volume until the owner has allowed the app's identity that access; no command here asks.
+const CONSENT: &str = "the likely cause is that macOS has not been allowed to give this app \
+                       access to files on network volumes: allow it under System Settings > \
+                       Privacy & Security > Files & Folders (Network Volumes), or give it Full \
+                       Disk Access";
+
 /// Why the guest's home was not mounted, or not unmounted.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -43,7 +52,7 @@ pub enum Error {
     Occupied(PathBuf),
     /// The mount point holds a file system that does not answer, as a mount whose server is
     /// gone does: `ls` was killed at `LIST`.
-    #[error("`{0}` does not answer; the guest's home stays unmounted")]
+    #[error("`{0}` does not answer, so the guest's home stays unmounted; {CONSENT}")]
     Dead(PathBuf),
     /// The mount point could not be listed or created, or `mount_smbfs` could not be run.
     #[error("mount of `{point}` failed")]
@@ -60,7 +69,7 @@ pub enum Error {
         stderr: String,
     },
     /// `mount_smbfs` was killed at `MOUNT`.
-    #[error("mount of `{0}` timed out; macOS may be asking for access to network volumes")]
+    #[error("mount of `{0}` timed out; {CONSENT}")]
     TimedOut(PathBuf),
 }
 
@@ -300,6 +309,7 @@ impl Home {
                 "`{program}`: {}",
                 said(&output.status, &String::from_utf8_lossy(&output.stderr))
             ),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => format!("{error}; {CONSENT}"),
             Err(error) => error.to_string(),
         };
         match self.mounted(run)? {
@@ -738,7 +748,10 @@ mod tests {
                 Ends::Refuses,
                 "`/usr/sbin/diskutil`: diskutil: Operation not permitted",
             ),
-            (Ends::Killed(io::ErrorKind::TimedOut), "killed"),
+            (
+                Ends::Killed(io::ErrorKind::TimedOut),
+                &format!("killed; {CONSENT}"),
+            ),
         ] {
             let mac = Mac {
                 diskutil,
@@ -1106,6 +1119,18 @@ mod tests {
             refused(" \n").to_string(),
             "mount of `/Users/dyl/dev` refused: exit status: 68"
         );
+    }
+
+    /// Each command on the point that is killed at its limit names the consent it most likely
+    /// waited for.
+    #[test]
+    fn a_timeout_on_the_point_names_the_consent_for_network_volumes() {
+        assert!(CONSENT.contains("Privacy & Security > Files & Folders (Network Volumes)"));
+        assert!(CONSENT.contains("Full Disk Access"));
+        for error in [Error::TimedOut, Error::Dead] {
+            let message = error("/Users/dyl/dev".into()).to_string();
+            assert!(message.ends_with(CONSENT), "{message}");
+        }
     }
 
     #[test]

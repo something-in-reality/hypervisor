@@ -188,10 +188,23 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   saving: <why>`, changed or not: `a machine with a display cannot be saved` or `a machine with
   nested virtualization cannot be restored`. `hypervisor run` logs the same at the start, and
   the stop logs `stopping: asking the guest to power off (<why>)`.
-- **Permissions**, each asked once per signing identity, by the owner's click: files on a
-  network volume at the first mount of a home (until then the mount is cut off after 10 s,
-  logged once, and tried again after 60 s and then every 5 minutes), the microphone at the
-  start of a guest with `sound.input`, notifications at a guest's first.
+- **Permissions**, each given once per signing identity by the owner: the microphone at the
+  start of a guest with `sound.input`, notifications at a guest's first, and files on network
+  volumes for the home.
+- **The home needs the app's identity allowed access to files on network volumes** (TCC's
+  `SystemPolicyNetworkVolumes`, "Network volumes: allows specified apps access to files on
+  network volumes" in Apple's Privacy Preferences Policy Control reference; the owner's switch
+  is under System Settings > Privacy & Security > Files & Folders, and Full Disk Access,
+  `SystemPolicyAllFiles`, which tccd asks first, grants it too). macOS counts a command the app
+  runs as the app (its responsible process), so without the consent every `open` of the mount
+  point by `ls`, `mount_smbfs` or `diskutil` waits on tccd past its limit: such an identity can
+  neither list the point, mount over it nor unmount it, and a stop leaves the mount behind. The
+  consent cannot be read: there is no documented API for these services, and the probe is the
+  `open` that waits. So nothing is checked at start; each command killed at its limit says in
+  its error that this consent is the likely cause and where it is given, logged once, and the
+  mount is tried again after 60 s and then every 5 minutes. A scratch identity
+  (`local.hypervisor.scratch`) needs its own consent. The commands are run as the app's, never
+  with responsibility disclaimed: that would pass by the owner's consent.
 
 ## Display
 
