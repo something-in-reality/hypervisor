@@ -317,8 +317,9 @@ impl Presented {
             );
         } else if time - self.last >= 1.0 {
             eprintln!(
-                "display {index}: frame after {:.1} s idle presented at {:.3}",
+                "display {index}: frame after {:.1} s idle flushed at {:.3} presented at {:.3}",
                 time - self.last,
+                wall(flushed),
                 wall(time)
             );
         }
@@ -443,10 +444,36 @@ impl Screens {
                 hot,
                 pixels,
             } => match cursor_image(&pixels) {
-                Some(image) => (scanout, Shown::Image(CursorImage(image), hot)),
+                Some(image) => {
+                    // TEMP: the opaque pixels' bounding box
+                    let side = CURSOR as usize;
+                    let opaque: Vec<(usize, usize)> = (0..side * side)
+                        .filter(|i| pixels[i * 4 + 3] != 0)
+                        .map(|i| (i % side, i / side))
+                        .collect();
+                    let (x0, x1) = (
+                        opaque.iter().map(|p| p.0).min(),
+                        opaque.iter().map(|p| p.0).max(),
+                    );
+                    let (y0, y1) = (
+                        opaque.iter().map(|p| p.1).min(),
+                        opaque.iter().map(|p| p.1).max(),
+                    );
+                    let first = opaque
+                        .first()
+                        .map(|&(x, y)| (x, y, pixels[(y * side + x) * 4..][..4].to_vec()));
+                    eprintln!(
+                        "display {scanout}: cursor image, hot spot {hot:?}, {} opaque pixels in x {x0:?}..{x1:?} y {y0:?}..{y1:?}, first {first:?}",
+                        opaque.len()
+                    );
+                    (scanout, Shown::Image(CursorImage(image), hot))
+                }
                 None => (scanout, Shown::Nothing),
             },
-            Cursor::Hidden { scanout } => (scanout, Shown::Nothing),
+            Cursor::Hidden { scanout } => {
+                eprintln!("display {scanout}: cursor image hidden");
+                (scanout, Shown::Nothing)
+            }
         };
         DispatchQueue::main().exec_async(move || {
             VIEWS.with_borrow(|views| {
@@ -1221,22 +1248,22 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
-            self.moved(event);
+            self.moved(event, false);
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
-            self.moved(event);
+            self.moved(event, true);
         }
 
         #[unsafe(method(rightMouseDragged:))]
         fn right_mouse_dragged(&self, event: &NSEvent) {
-            self.moved(event);
+            self.moved(event, true);
         }
 
         #[unsafe(method(otherMouseDragged:))]
         fn other_mouse_dragged(&self, event: &NSEvent) {
-            self.moved(event);
+            self.moved(event, true);
         }
 
         #[unsafe(method(scrollWheel:))]
@@ -1359,30 +1386,38 @@ impl InputView {
         }
     }
 
-    /// The pointer's position at `event`: the Mac cursor's place in the view.
-    fn position(&self, event: &NSEvent) -> [InputEvent; 3] {
+    /// The pointer's position at `event`: the Mac cursor's place in the view, or on its nearest
+    /// edge while `held` there by a button. `None` where the cursor is outside the view: the key
+    /// window is sent the cursor's moves over the whole screen.
+    fn position(&self, event: &NSEvent, held: bool) -> Option<[InputEvent; 3]> {
         let ivars = self.ivars();
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
         let size = self.bounds().size;
         // The view's origin is its bottom left; the display's is its top left.
-        Pointer::position(
-            &ivars.screens.sizes(),
-            ivars.index,
+        let (x, y) = (
             point.x / size.width.max(1.0),
             1.0 - point.y / size.height.max(1.0),
-        )
+        );
+        let inside = (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y);
+        (inside || held).then(|| Pointer::position(&ivars.screens.sizes(), ivars.index, x, y))
     }
 
     /// A button of the mouse or the trackpad, pressed or released where the cursor is.
     fn button(&self, event: &NSEvent, down: bool) {
-        if let Some(code) = Pointer::button_code(event.buttonNumber()) {
-            self.send(&self.position(event));
+        if let (Some(code), Some(position)) = (
+            Pointer::button_code(event.buttonNumber()),
+            self.position(event, true),
+        ) {
+            self.send(&position);
             self.send(&Pointer::button(code, down));
         }
     }
 
-    fn moved(&self, event: &NSEvent) {
-        self.send(&self.position(event));
+    /// The cursor moved, `held` by a button or free.
+    fn moved(&self, event: &NSEvent, held: bool) {
+        if let Some(position) = self.position(event, held) {
+            self.send(&position);
+        }
     }
 
     /// Scrolling, as macOS gives it: a wheel's lines, or the trackpad's points with their
