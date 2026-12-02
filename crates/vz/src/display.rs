@@ -113,33 +113,22 @@ pub enum FrameBuffer {
 #[expect(unsafe_code, reason = "Metal buffers and textures are thread-safe")]
 unsafe impl Send for FrameBuffer {}
 
-/// `struct virgl_renderer_resource_info_ext` (UTM's virglrenderer), whose native handle is the
-/// resource's texture.
-#[repr(C)]
-struct ResourceInfo {
-    version: i32,
-    handle: u32,
-    virgl_format: u32,
-    width: u32,
-    height: u32,
-    depth: u32,
-    flags: u32,
-    tex_id: u32,
-    stride: u32,
-    drm_fourcc: i32,
-    fd: i32,
-    has_dmabuf_export: bool,
-    planes: i32,
-    modifiers: u64,
-    native_handle: *mut c_void,
-    native_type: u32,
-}
-
 /// `VIRGL_NATIVE_HANDLE_METAL_TEXTURE`.
 const NATIVE_HANDLE_METAL_TEXTURE: u32 = 2;
 
 unsafe extern "C" {
-    fn virgl_renderer_resource_get_info_ext(res_handle: i32, info: *mut ResourceInfo) -> i32;
+    /// The resource's Metal texture for a scanout of `width` by `height` pixels, retained for the
+    /// caller (UTM's virglrenderer).
+    fn virgl_renderer_create_handle_for_scanout(
+        res_id: u32,
+        width: u32,
+        height: u32,
+        virgl_format: u32,
+        padding: u32,
+        stride: u32,
+        offset: u32,
+        handle: *mut *mut c_void,
+    ) -> u32;
 }
 
 impl Pixels for FrameBuffer {
@@ -174,18 +163,29 @@ impl Pixels for FrameBuffer {
         buffer.map(FrameBuffer::Buffer)
     }
 
-    fn texture(resource_id: u32) -> Option<Self> {
-        // SAFETY: zeroed is a valid `ResourceInfo`, which the renderer fills.
-        let mut info: ResourceInfo = unsafe { std::mem::zeroed() };
-        info.version = 1;
-        let failed = unsafe { virgl_renderer_resource_get_info_ext(resource_id as i32, &mut info) };
-        if failed != 0 || info.native_type != NATIVE_HANDLE_METAL_TEXTURE {
+    fn texture(resource_id: u32, width: u32, height: u32) -> Option<Self> {
+        let mut handle = std::ptr::null_mut();
+        // A 3D resource's texture: the format, padding, stride and offset describe shared memory
+        // only.
+        let kind = unsafe {
+            virgl_renderer_create_handle_for_scanout(
+                resource_id,
+                width,
+                height,
+                0,
+                0,
+                0,
+                0,
+                &mut handle,
+            )
+        };
+        if kind != NATIVE_HANDLE_METAL_TEXTURE {
             eprintln!("display: resource {resource_id} has no Metal texture");
             return None;
         }
-        let texture = info.native_handle.cast::<ProtocolObject<dyn MTLTexture>>();
-        // The renderer's texture of the resource, retained here while the device shows it.
-        unsafe { Retained::retain(texture) }.map(FrameBuffer::Texture)
+        // A texture retained for this caller, released when the device drops it.
+        unsafe { Retained::from_raw(handle.cast::<ProtocolObject<dyn MTLTexture>>()) }
+            .map(FrameBuffer::Texture)
     }
 }
 

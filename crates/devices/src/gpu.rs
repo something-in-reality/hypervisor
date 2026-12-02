@@ -114,9 +114,9 @@ pub trait Pixels: DerefMut<Target = [u8]> + Sized + 'static {
     /// The `len` bytes of host memory at `address`, which the renderer keeps while the blob
     /// resource they back lives; `None` when they cannot be shown from there.
     fn host(address: u64, len: usize) -> Option<Self>;
-    /// The renderer's texture of the 3D resource `resource_id`, which it keeps while the resource
-    /// lives; `None` when it has none to show.
-    fn texture(resource_id: u32) -> Option<Self>;
+    /// The renderer's texture of the 3D resource `resource_id` as a scanout of `width` by
+    /// `height` pixels; `None` when it has none to show.
+    fn texture(resource_id: u32, width: u32, height: u32) -> Option<Self>;
 }
 
 impl Pixels for Vec<u8> {
@@ -128,7 +128,7 @@ impl Pixels for Vec<u8> {
         None
     }
 
-    fn texture(_resource_id: u32) -> Option<Self> {
+    fn texture(_resource_id: u32, _width: u32, _height: u32) -> Option<Self> {
         None
     }
 }
@@ -525,7 +525,8 @@ impl<P: Pixels> Gpu<P> {
                         if let std::collections::hash_map::Entry::Vacant(entry) =
                             self.textures.entry(id)
                         {
-                            entry.insert(P::texture(id).ok_or(RESP_ERR_INVALID_RESOURCE_ID)?);
+                            let texture = P::texture(id, c.r.width, c.r.height);
+                            entry.insert(texture.ok_or(RESP_ERR_INVALID_RESOURCE_ID)?);
                         }
                         Scanout::Texture {
                             resource_id: id,
