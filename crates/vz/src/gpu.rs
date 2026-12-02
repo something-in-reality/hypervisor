@@ -13,7 +13,6 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::{Arc, mpsc};
-use std::thread;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
@@ -172,24 +171,21 @@ impl GpuDevice {
         let (jobs, received) = mpsc::channel::<OnQueue<Job>>();
         let (made, configured) = mpsc::channel();
         let (replies, answered) = mpsc::channel::<OnQueue<Answer>>();
-        thread::Builder::new()
-            .name("hypervisor-gpu".into())
-            .spawn(move || {
-                crate::display::interactive();
-                let gpu = match Gpu::new(displays, renderer, present, cursor, on_fence) {
-                    Ok(gpu) => gpu,
-                    Err(error) => {
-                        let _ = made.send(Err(error.to_string()));
-                        return;
-                    }
-                };
-                let _ = made.send(Ok(gpu.config()));
-                render(gpu, received, replies);
-            })
-            .map_err(|error| Error::Framework {
-                operation: "gpu",
-                message: error.to_string(),
-            })?;
+        crate::qos::interactive("hypervisor-gpu", move || {
+            let gpu = match Gpu::new(displays, renderer, present, cursor, on_fence) {
+                Ok(gpu) => gpu,
+                Err(error) => {
+                    let _ = made.send(Err(error.to_string()));
+                    return;
+                }
+            };
+            let _ = made.send(Ok(gpu.config()));
+            render(gpu, received, replies);
+        })
+        .map_err(|error| Error::Framework {
+            operation: "gpu",
+            message: error.to_string(),
+        })?;
         let config = configured
             .recv()
             .map_err(|error| error.to_string())
@@ -211,8 +207,7 @@ impl GpuDevice {
         // Answers go back to the device's queue, in the order the renderer gave them.
         let device = Arc::new(OnQueue(this.clone()));
         let queue = this.ivars().queue.clone();
-        thread::spawn(move || {
-            crate::display::interactive();
+        crate::qos::interactive("hypervisor-gpu-answers", move || {
             for reply in answered {
                 let device = Arc::clone(&device);
                 queue.exec_async(move || {
@@ -224,7 +219,11 @@ impl GpuDevice {
                     }
                 });
             }
-        });
+        })
+        .map_err(|error| Error::Framework {
+            operation: "gpu",
+            message: error.to_string(),
+        })?;
         let device = Arc::new(OnQueue(this.clone()));
         for index in 0..screens.count() {
             let (device, queue) = (Arc::clone(&device), this.ivars().queue.clone());

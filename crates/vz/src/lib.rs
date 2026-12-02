@@ -8,6 +8,8 @@ mod display;
 #[cfg(feature = "gpu")]
 mod gpu;
 pub mod pasteboard;
+#[cfg(feature = "gpu")]
+mod qos;
 
 #[cfg(feature = "gpu")]
 pub use display::Screens;

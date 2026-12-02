@@ -8,7 +8,7 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
 
 | Crate | What | Builds on |
 |---|---|---|
-| `core` | Configuration (`Config`, `Hardware`, the derivations), `plan` (live / at restart / refused), the agent `protocol`, `clipboard`'s connection, `input` mapping, `memory::effective` | Linux and Mac |
+| `core` | Configuration (`Config`, `Hardware`, the derivations), `plan` (live / at restart / refused), the agent `protocol`, `clipboard`'s connection, `input` mapping, `display` (the guest's mode on a screen, the frame mailbox, frame figures), `memory::effective` | Linux and Mac |
 | `vz` | Everything that touches macOS: `Machine` over objc2-virtualization, the pasteboard, IOKit power, notifications, display windows and the custom GPU device (feature `gpu`) | Mac |
 | `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick), `plan`, `console`, `connect`; control socket, home mount, forwards | Mac (its modules but `run` test on Linux) |
 | `agent` | The guest side: memory figures, sync, clock, battery, notifications, uinput devices, the session clipboard | Linux |
@@ -59,6 +59,12 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   the GPU's queue: the copy waits 27 to 35 ms for the GPU behind the client's frames, as the
   guest compositor's pass does before it, and the layer's two drawables then bound the rate at
   about 50 frames/s. virgl gives every guest context one ANGLE command queue.
+- `vz::display` is `window` (the window and the guest's display as it shows it), `presenter`
+  (the layer, the frames' mailbox and the thread) and `input` (the view, the key tap, the
+  cursor); what they decide without macOS is `core::display`, tested on Linux. Every 5 s of
+  frames a presenter logs their rate and, as mean/max, flush to drawable, the copy's wait for
+  the GPU, the copy, and flush to screen. The threads between a key and its frame are spawned
+  by `qos::interactive`.
 - The windows open while the app is an accessory (macOS shows a regular app's windows only once
   it has been active, and refuses activation while the user types); then the app becomes
   regular and asks for activation once. Scratch guests stay accessories on the built-in panel.
