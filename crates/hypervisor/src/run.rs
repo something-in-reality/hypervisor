@@ -22,15 +22,13 @@ use crate::control::{self, Request};
 use crate::forward::{self, Forward, Listen};
 use crate::home::{self, Home};
 use crate::reconcile::reconcile;
-use crate::{Error, file, read};
+use crate::{Error, chain, file, read};
 
 /// How often the balloon's target is decided and the agent asked; a changed configuration file
 /// runs the tick at once.
 const TICK: Duration = Duration::from_secs(2);
 /// How often the configuration file's stamp is compared.
 const WATCH: Duration = Duration::from_millis(250);
-/// The waits before mounting the home again after a mount timed out: the first, then every other.
-const BACKOFF: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(300)];
 /// How long a stop may take from SIGTERM: launchd sends SIGKILL `ExitTimeOut` after SIGTERM, at
 /// most 60 s (it lowers larger values to 60), and a SIGKILL cuts the guest's power.
 const STOP: Duration = Duration::from_secs(50);
@@ -532,9 +530,8 @@ impl Guest {
         }
 
         // The home follows the configuration once the guest answers, and a mount the Mac no
-        // longer lists, as after the guest's smbd restarted, is mounted again. After a mount timed
-        // out, as when macOS waits for the owner to allow access to network volumes, the next
-        // waits 60 s, then 5 minutes each.
+        // longer lists, as after the guest's smbd restarted, is mounted again, unless a mount
+        // that timed out is still backing off (`home::backoff`).
         let waiting = self.backoff.is_some_and(|next| Instant::now() < next);
         let held = self.mounted.as_ref().map(Home::mounted);
         match home::step(wanted.is_some(), held, answered && !waiting) {
@@ -560,11 +557,8 @@ impl Guest {
     /// failure once until it changes.
     fn mount(&mut self, home: Home, port: u16) {
         let result = home.mount(port);
-        self.backoff = match (&result, self.backoff) {
-            (Err(home::Error::TimedOut(_)), None) => Some(Instant::now() + BACKOFF[0]),
-            (Err(home::Error::TimedOut(_)), Some(_)) => Some(Instant::now() + BACKOFF[1]),
-            _ => None,
-        };
+        self.backoff =
+            home::backoff(&result, self.backoff.is_some()).map(|wait| Instant::now() + wait);
         match result {
             Ok(()) => {
                 eprintln!("mounted the guest's home at `{}`", home.point.display());
@@ -572,7 +566,7 @@ impl Guest {
                 self.refused = None;
             }
             Err(error) => {
-                let message = error.to_string();
+                let message = chain(&error);
                 if self.refused.as_ref() != Some(&message) {
                     eprintln!("{message}");
                     self.refused = Some(message);

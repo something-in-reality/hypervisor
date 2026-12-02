@@ -3,7 +3,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,14 +12,44 @@ const MOUNT: Duration = Duration::from_secs(10);
 /// How long `mount` and `umount` may take.
 const LIST: Duration = Duration::from_secs(5);
 
+/// The waits before mounting again after a mount timed out: after the first, then after every
+/// other in a row.
+const BACKOFF: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(300)];
+
+/// Why the guest's home was not mounted.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The mount point is a directory with entries, which a mount would hide.
     #[error("`{0}` holds files; the guest's home stays unmounted")]
     Occupied(PathBuf),
-    #[error("mount of `{point}`: {message}")]
-    Mount { point: PathBuf, message: String },
+    /// The mount point could not be created, or `mount_smbfs` could not be run.
+    #[error("mount of `{point}` failed")]
+    Io {
+        point: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    /// `mount_smbfs` ran and failed, with its exit status and what it wrote to standard error.
+    #[error("mount of `{point}` refused: {}", said(.status, .stderr))]
+    Refused {
+        point: PathBuf,
+        status: ExitStatus,
+        stderr: String,
+    },
+    /// `mount_smbfs` was killed at `MOUNT`.
     #[error("mount of `{0}` timed out; macOS may be asking for access to network volumes")]
     TimedOut(PathBuf),
+}
+
+/// How long the next mount waits after a mount ended with `result`: after a timeout, as when
+/// macOS waits for the owner to allow access to network volumes, 60 s, and 5 minutes when the
+/// mount before had `waited` too. `None`, the next mount may start at once.
+pub fn backoff(result: &Result<(), Error>, waited: bool) -> Option<Duration> {
+    match (result, waited) {
+        (Err(Error::TimedOut(_)), false) => Some(BACKOFF[0]),
+        (Err(Error::TimedOut(_)), true) => Some(BACKOFF[1]),
+        _ => None,
+    }
 }
 
 /// What a tick does with the guest's home.
@@ -58,28 +88,33 @@ impl Home {
     }
 
     /// Mounts `//guest:@127.0.0.1:<port>/<share>` at the point with `mount_smbfs -N -o
-    /// nobrowse,soft` (never asking for a password), creating the point. A point that holds files
-    /// is left alone: `Error::Occupied`. A mount that takes longer than 10 s is killed:
-    /// `Error::TimedOut`.
+    /// nobrowse,soft` (never asking for a password), creating the point.
+    ///
+    /// # Errors
+    ///
+    /// A point that holds files is left alone: `Error::Occupied`. A mount that takes longer
+    /// than `MOUNT` is killed: `Error::TimedOut`. After every other error the empty point is
+    /// removed.
     pub fn mount(&self, port: u16) -> Result<(), Error> {
         if occupied(&self.point) {
             return Err(Error::Occupied(self.point.clone()));
         }
-        let failed = |message: String| Error::Mount {
+        let failed = |source| Error::Io {
             point: self.point.clone(),
-            message,
+            source,
         };
-        fs::create_dir_all(&self.point).map_err(|error| failed(error.to_string()))?;
+        fs::create_dir_all(&self.point).map_err(failed)?;
         let error = match run(mount_smbfs(port, &self.share, &self.point), MOUNT) {
             Ok(output) if output.status.success() => return Ok(()),
-            Ok(output) => failed(match one_line(&String::from_utf8_lossy(&output.stderr)) {
-                line if line.is_empty() => output.status.to_string(),
-                line => line,
-            }),
+            Ok(output) => Error::Refused {
+                point: self.point.clone(),
+                status: output.status,
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            },
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                 Error::TimedOut(self.point.clone())
             }
-            Err(error) => failed(error.to_string()),
+            Err(error) => failed(error),
         };
         let _ = fs::remove_dir(&self.point);
         Err(error)
@@ -155,13 +190,19 @@ fn umount(point: &Path, force: bool) -> Command {
     command
 }
 
-/// The non-empty lines of `text`, trimmed and joined with `; `.
-fn one_line(text: &str) -> String {
-    text.lines()
+/// What a failed command said, on one line: the non-empty lines of its standard error, trimmed
+/// and joined with `; `, or its exit status when it wrote none.
+fn said(status: &ExitStatus, stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("; ")
+        .collect();
+    if lines.is_empty() {
+        status.to_string()
+    } else {
+        lines.join("; ")
+    }
 }
 
 #[cfg(test)]
@@ -273,10 +314,33 @@ mod tests {
     }
 
     #[test]
-    fn one_line_joins_stderr() {
+    fn a_refused_mount_says_what_mount_smbfs_said_or_its_status() {
+        use std::os::unix::process::ExitStatusExt;
+        let refused = |stderr: &str| Error::Refused {
+            point: "/Users/dyl/dev".into(),
+            status: ExitStatus::from_raw(68 << 8),
+            stderr: stderr.into(),
+        };
         assert_eq!(
-            one_line("mount_smbfs: server rejected\n  try again \n\n"),
-            "mount_smbfs: server rejected; try again"
+            refused("mount_smbfs: server rejected\n  try again \n\n").to_string(),
+            "mount of `/Users/dyl/dev` refused: mount_smbfs: server rejected; try again"
         );
+        assert_eq!(
+            refused(" \n").to_string(),
+            "mount of `/Users/dyl/dev` refused: exit status: 68"
+        );
+    }
+
+    #[test]
+    fn only_a_timeout_backs_off_and_longer_the_second_time() {
+        let timed_out = || Err(Error::TimedOut("/Users/dyl/dev".into()));
+        let occupied = || Err(Error::Occupied("/Users/dyl/dev".into()));
+        assert_eq!(backoff(&timed_out(), false), Some(BACKOFF[0]));
+        assert_eq!(backoff(&timed_out(), true), Some(BACKOFF[1]));
+        assert!(BACKOFF[0] < BACKOFF[1]);
+        for waited in [false, true] {
+            assert_eq!(backoff(&Ok(()), waited), None);
+            assert_eq!(backoff(&occupied(), waited), None);
+        }
     }
 }

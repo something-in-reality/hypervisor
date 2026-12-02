@@ -61,6 +61,18 @@ enum Error {
     Home,
 }
 
+/// An error and its sources on one line, joined with `: `.
+fn chain(error: &dyn std::error::Error) -> String {
+    let mut line = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        line.push_str(": ");
+        line.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    line
+}
+
 /// Wraps an I/O error with the path it concerns.
 fn file(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
     move |source| Error::File {
