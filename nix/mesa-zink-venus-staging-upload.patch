@@ -1,0 +1,31 @@
+From 9673896666ad4e639daf33a44541a309ff9107f0 Mon Sep 17 00:00:00 2001
+From: Something in Reality <dylanphillips0000@gmail.com>
+Date: Wed, 2 Dec 2026 23:23:38 +1100
+Subject: [PATCH] zink: no host image copies on Venus
+
+A texture upload through VK_EXT_host_image_copy is encoded into Venus's command stream and decoded into vkCopyMemoryToImage on the host, where the driver converts the pixels on the CPU (10 ms for a 3600x2338 upload on an Apple GPU, on the ring's thread). Uploading through a staging buffer writes the pixels once, into memory the host shares, and leaves the copy to the GPU.
+---
+ src/gallium/drivers/zink/zink_screen.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index 89107e78a17..0ff62734845 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -3214,6 +3214,13 @@ init_driver_workarounds(struct zink_screen *screen)
+    if (!screen->resizable_bar)
+       screen->info.have_EXT_host_image_copy = false;
+ 
++   /* A host image copy on Venus sends the pixels through the command stream,
++    * and the host's driver then writes them into the image on its CPU. A
++    * staging buffer is memory shared with the host, whose GPU copies from it.
++    */
++   if (screen->info.driver_props.driverID == VK_DRIVER_ID_MESA_VENUS)
++      screen->info.have_EXT_host_image_copy = false;
++
+    /* required for SSO usage */
+    if (!screen->info.have_KHR_maintenance11)
+       screen->info.have_EXT_shader_object = false;
+-- 
+2.56.1
+
