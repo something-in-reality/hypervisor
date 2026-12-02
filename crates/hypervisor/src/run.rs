@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -172,12 +173,14 @@ fn start(
             move |stopped| drop(events.send(Event::Stopped(stopped))),
         )?)
     };
+    // A record that is missing or does not read as one means there is no state to restore.
     let saved: Option<Saved> = fs::read(&record)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let valid = saved.is_some_and(|saved| saved.restores(hardware, stamp(&hardware.disk)))
         && state.exists();
     let restored = valid.then(|| launch(Start::Restore(&state)));
+    // A state is restored once; missing files are as good as removed.
     let _ = fs::remove_file(&record);
     let _ = fs::remove_file(&state);
     match restored {
@@ -193,20 +196,74 @@ fn start(
     }
 }
 
-/// Runs the guest; with displays, its windows run on this thread and the guest on another.
+/// Runs the guest of the file at `path` until it stops; with displays, its windows run on this
+/// thread and the guest on another.
 pub fn run(path: &Path) -> Result<ExitCode, Error> {
-    let (config, _) = read(path)?;
+    let (config, home) = read(path)?;
     if config.displays == 0 {
-        return guest(path, None);
+        return guest(path, config, home, None);
     }
-    let path = path.to_owned();
-    vz::display(&config.name, config.displays, move |screens| {
-        guest(&path, Some(screens))
+    let (path, name, displays) = (path.to_owned(), config.name.clone(), config.displays);
+    vz::display(&name, displays, move |screens| {
+        guest(&path, config, home, Some(screens))
     })?
 }
 
-fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
-    let (config, home) = read(path)?;
+/// Creates the guest's directory and each share's, and grows the disk to its declared size.
+///
+/// # Errors
+///
+/// A disk that does not exist is an error: the hypervisor installs no system.
+fn prepare(config: &Config) -> Result<(), Error> {
+    fs::create_dir_all(&config.directory).map_err(file(&config.directory))?;
+    for share in &config.shares {
+        fs::create_dir_all(&share.path).map_err(file(&share.path))?;
+    }
+    let disk = config.disk();
+    let image = File::options()
+        .write(true)
+        .open(&disk)
+        .map_err(file(&disk))?;
+    if let Some(Bytes(size)) = config.disk_size
+        && image.metadata().map_err(file(&disk))?.len() < size
+    {
+        image.set_len(size).map_err(file(&disk))?;
+    }
+    Ok(())
+}
+
+/// Answers `Request::Connect`: passes a connection to the guest's vsock `port` over `stream`,
+/// keeps it until the client closes `stream`, and logs how it ended. The client's first line
+/// names the side that ended first; no line means the client's process ended on its own. A guest
+/// that does not answer closes `stream` without a descriptor.
+fn carry(machine: &Machine, port: u32, stream: &UnixStream) {
+    if let Ok(connection) = machine.connect(port)
+        && control::send_descriptor(stream, connection.as_fd()).is_ok()
+    {
+        let opened = Instant::now();
+        let mut reader = BufReader::new(stream);
+        let mut ended = String::new();
+        // An unreadable line is no line.
+        let _ = reader.read_line(&mut ended);
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        eprintln!(
+            "a connection to port {port} ended after {:.1} s: {}",
+            opened.elapsed().as_secs_f64(),
+            match ended.trim_end() {
+                "" => "`hypervisor connect` ended without closing it",
+                side => side,
+            }
+        );
+    }
+}
+
+/// Starts the guest of `config`, read from the file at `path`, and runs its loop until it stops.
+fn guest(
+    path: &Path,
+    config: Config,
+    home: PathBuf,
+    screens: Option<Screens>,
+) -> Result<ExitCode, Error> {
     let seen = stamp(path);
     let host = vz::host();
     if control::state(&config.control_socket()).is_some() {
@@ -223,22 +280,7 @@ fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
         return Err(Error::Refused(plan));
     }
 
-    // The directory, each share's directory, and the disk at its declared size.
-    fs::create_dir_all(&config.directory).map_err(file(&config.directory))?;
-    for share in &config.shares {
-        fs::create_dir_all(&share.path).map_err(file(&share.path))?;
-    }
-    let disk = config.disk();
-    let image = File::options()
-        .write(true)
-        .open(&disk)
-        .map_err(file(&disk))?;
-    if let Some(Bytes(size)) = config.disk_size
-        && image.metadata().map_err(file(&disk))?.len() < size
-    {
-        image.set_len(size).map_err(file(&disk))?;
-    }
-    drop(image);
+    prepare(&config)?;
 
     // A mount the last run left.
     if config.home {
@@ -308,28 +350,7 @@ fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
                     let _ = writeln!(stream, "{state}");
                 }
                 Request::Console => console.attach(stream),
-                Request::Connect { port } => {
-                    // The connection lasts until the client closes the control stream; the
-                    // client's first line names the side that ended first, and no line means
-                    // the client process ended on its own.
-                    if let Ok(connection) = machine.connect(port)
-                        && control::send_descriptor(&stream, connection.as_fd()).is_ok()
-                    {
-                        let opened = Instant::now();
-                        let mut reader = BufReader::new(&stream);
-                        let mut ended = String::new();
-                        let _ = reader.read_line(&mut ended);
-                        let _ = std::io::copy(&mut reader, &mut std::io::sink());
-                        eprintln!(
-                            "a connection to port {port} ended after {:.1} s: {}",
-                            opened.elapsed().as_secs_f64(),
-                            match ended.trim_end() {
-                                "" => "`hypervisor connect` ended without closing it",
-                                side => side,
-                            }
-                        );
-                    }
-                }
+                Request::Connect { port } => carry(&machine, port, &stream),
             },
         )
         .map_err(file(&config.control_socket()))?
@@ -656,6 +677,7 @@ impl Guest {
             began.elapsed().as_secs_f32()
         );
         let running = self.running.lock().unwrap().clone();
+        // A file that no longer reads asks for nothing new: the machine's hardware stands.
         let hardware = read(&self.path).map_or(running.hardware.clone(), |(candidate, _)| {
             candidate.hardware(&self.host)
         });
@@ -668,6 +690,7 @@ impl Guest {
                     if let Err(error) = self.machine.stop() {
                         eprintln!("{}", chain(&error));
                     }
+                    // Without its record the state is not restored, and the log says so.
                     let saved = stamp(&running.hardware.disk).map(|disk| Saved { hardware, disk });
                     let written = saved.is_some_and(|saved| {
                         fs::write(&record, serde_json::to_vec(&saved).unwrap()).is_ok()

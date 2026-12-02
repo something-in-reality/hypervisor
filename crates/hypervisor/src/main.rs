@@ -1,7 +1,6 @@
 //! `hypervisor`: runs one Linux guest from one configuration file.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -11,6 +10,7 @@ use hypervisor_core::plan::Plan;
 
 #[cfg(target_os = "macos")]
 mod clipboard;
+mod connect;
 mod console;
 mod control;
 mod forward;
@@ -122,27 +122,7 @@ fn main() -> ExitCode {
         Command::Connect {
             configuration,
             port,
-        } => read(&configuration).and_then(|(config, _)| {
-            let stream =
-                control::request(&config.control_socket(), control::Request::Connect { port })
-                    .map_err(|_| Error::Stopped(config.name.clone()))?;
-            let guest = control::receive_descriptor(&stream).map_err(|_| Error::Unanswered {
-                name: config.name,
-                port,
-            })?;
-            // ssh's side is standard input and output; the command ends with the guest's stream.
-            // The first line on the control stream names the side that ended first, for the
-            // hypervisor's log.
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    forward::copy(std::io::stdin(), &guest);
-                    let _ = (&stream).write_all(b"ssh closed it\n");
-                });
-                forward::copy(&guest, std::io::stdout());
-                let _ = (&stream).write_all(b"the guest closed it\n");
-                std::process::exit(0)
-            })
-        }),
+        } => read(&configuration).and_then(|(config, _)| connect::connect(config, port)),
     };
     result.unwrap_or_else(|error| {
         eprintln!("{}", chain(&error));

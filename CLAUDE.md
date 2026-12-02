@@ -8,9 +8,9 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
 
 | Crate | What | Builds on |
 |---|---|---|
-| `core` | Configuration (`Config`, `Hardware`, the derivations), `plan` (live / at restart / refused), the agent `protocol`, `clipboard`'s connection, `input` mapping, `display` (the guest's mode on a screen, the frame mailbox, frame figures), `memory::effective` | Linux and Mac |
+| `core` | Configuration (`Config`, `Hardware`, the derivations), `plan` (live / at restart / refused, and whether a stop saves and a start restores), `memory` (the limit among peers), the agent `protocol`, `clipboard`'s connection, `input` mapping, `display` (the guest's mode on a screen, the frame mailbox, frame figures) | Linux and Mac |
 | `vz` | Everything that touches macOS: `Machine` over objc2-virtualization, the pasteboard, IOKit power, notifications, display windows and the custom GPU device (feature `gpu`) | Mac |
-| `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick), `plan`, `console`, `connect`; control socket, home mount, forwards | Mac (its modules but `run` test on Linux) |
+| `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick; also `plan`), `console`, `connect`; `control` (the socket), `home` (the mount), `forward`, `reconcile`, `clipboard` | Mac (its modules but `run` and `clipboard` test on Linux) |
 | `agent` | The guest side: memory figures, sync, clock, battery, notifications, uinput devices, the session clipboard | Linux |
 | `devices` | The virtio-gpu device's state machine over rutabaga | Linux and Mac |
 
@@ -20,6 +20,12 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
 ## Invariants
 
 - Unsafe code only in `vz`, each site with `#[expect(unsafe_code, reason = …)]`.
+- Decisions are pure functions in `core` (or a module of the binary that compiles on Linux), with
+  tests; `run` and `vz` call them.
+- An error carries its cause as data (`#[source]`, fields) and its message does not repeat it;
+  the binary prints an error with its sources on one line (`chain`). A variant states one
+  condition the caller can act on. An error is dropped only where its absence is the meaning,
+  with a comment.
 - Every build is signed with a self-signed identity the owner holds, without hardened runtime, with
   the one entitlement `com.apple.security.virtualization`, so the designated requirement is
   `identifier "local.hypervisor" and certificate root = H"…"` and permissions survive releases.
