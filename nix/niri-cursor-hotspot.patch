@@ -1,0 +1,32 @@
+diff -ru a/src/backend/tty.rs b/src/backend/tty.rs
+--- a/src/backend/tty.rs	2026-12-02 17:34:50.302769891 +1100
++++ b/src/backend/tty.rs	2026-12-02 17:34:50.326534939 +1100
+@@ -1929,6 +1929,8 @@
+ 
+         // Hand them over to the DRM.
+         let drm_compositor = &mut surface.compositor;
++        // The cursor plane's hotspot, which para-virtualized drivers hand to their host.
++        drm_compositor.set_pointer_location(Some(niri.pointer_location(output)));
+         match drm_compositor.render_frame::<_, _>(&mut renderer, &elements, [0.; 4], flags) {
+             Ok(res) => {
+                 let needs_sync = res.needs_sync()
+diff -ru a/src/niri.rs b/src/niri.rs
+--- a/src/niri.rs	2026-12-02 17:34:50.297920864 +1100
++++ b/src/niri.rs	2026-12-02 17:34:50.326321854 +1100
+@@ -3683,6 +3683,16 @@
+         }
+     }
+ 
++    /// The pointer's location on `output`, in its physical pixels.
++    pub fn pointer_location(&self, output: &Output) -> Point<i32, Physical> {
++        let output_pos = self.global_space.output_geometry(output).unwrap().loc;
++        let pointer_pos = self
++            .tablet_cursor_location
++            .unwrap_or_else(|| self.seat.get_pointer().unwrap().current_location());
++        let output_scale = Scale::from(output.current_scale().fractional_scale());
++        (pointer_pos - output_pos.to_f64()).to_physical_precise_round(output_scale)
++    }
++
+     pub fn render_pointer<R: NiriRenderer>(
+         &self,
+         renderer: &mut R,

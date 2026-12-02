@@ -17,8 +17,9 @@ gpu = [
     "objc2-app-kit/objc2-core-foundation",
     "objc2-app-kit/objc2-quartz-core",
     "objc2-app-kit/NSApplication",
+    "objc2-app-kit/objc2-core-graphics",
     "objc2-app-kit/NSCursor",
-    "objc2-app-kit/NSTouch",
+    "objc2-app-kit/NSImage",
     "objc2-app-kit/NSEvent",
     "objc2-app-kit/NSGraphics",
     "objc2-app-kit/NSGraphicsContext",
@@ -158,7 +159,6 @@ objc2-core-graphics = { version = "0.3", optional = true, default-features = fal
     "CGEvent",
     "CGEventTypes",
     "CGImage",
-    "CGRemoteOperation",
     "libc",
 ] }
 objc2-metal = { version = "0.3", optional = true, default-features = false, features = [
@@ -185,5 +185,4 @@ objc2-quartz-core = { version = "0.3", optional = true, default-features = false
     "CABase",
     "CALayer",
     "CAMetalLayer",
-    "CATransaction",
 ] }

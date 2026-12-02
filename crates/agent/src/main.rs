@@ -1,5 +1,5 @@
 //! `hypervisor-agent`: the guest side of `hypervisor_core::protocol`; with `input`, the window's
-//! keyboard and trackpad; with `session`, the guest side of `hypervisor_core::clipboard`; with
+//! keyboard and pointer; with `session`, the guest side of `hypervisor_core::clipboard`; with
 //! `notifications`, the guest's notification server.
 //!
 //! systemd starts one agent per vsock connection with the connection as standard input and
@@ -27,7 +27,7 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Replay the window's keyboard and trackpad events on uinput devices (vsock port 1025).
+    /// Replay the window's keyboard and pointer events on uinput devices (vsock port 1025).
     Input,
     /// Carry the clipboard of the user's Wayland session (vsock port 1026).
     Session,

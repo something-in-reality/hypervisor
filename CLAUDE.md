@@ -42,6 +42,27 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
 - Memory: the balloon target is the limit; nothing returns a guest's touched memory to the Mac on
   macOS 27.
 
+## Display
+
+- One borderless window per guest display covers a Mac screen. The GPU device (`devices::gpu`
+  over rutabaga and virglrenderer) runs on one renderer thread; a presenter thread per display
+  copies the newest flushed frame (the renderer's Metal texture, or a blob's host memory) into a
+  `CAMetalLayer` drawable, and a flush is answered once the GPU has copied its frame.
+- The pointer is the Mac's cursor. Its position over the view goes to the guest as an absolute
+  pointer (`hypervisor pointer`, uinput; axes span the displays left to right) with buttons and
+  high-resolution wheels; macOS's scrolling, momentum included, is the wheel. Its image over
+  the view is the guest's cursor plane image and hot spot (`UPDATE_CURSOR`); `MOVE_CURSOR` is
+  answered on the device's queue and dropped. So the pointer never waits for a guest frame, and
+  pointer motion costs the renderer nothing.
+- Linux shows virtio-gpu's cursor plane only to atomic clients that set
+  `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT` and the plane's hot spot. `nix/niri.nix` is niri with
+  Smithay patched to do so, and the guest module's default `programs.niri.package`; a compositor
+  without it draws its pointer into the frame, under the Mac's arrow.
+- A CPU-rendered client's buffer reaches the GPU through virgl's texture upload:
+  `nix/virglrenderer-upload.patch` gathers the guest's pages into a pixel unpack buffer, which
+  ANGLE copies to the texture on the GPU from Metal buffers it reuses: one copy on the renderer
+  thread, into memory that is already mapped.
+
 ## Build and test
 
 - dev (aarch64-linux): `nix develop`, `nice cargo test --workspace`, and

@@ -254,22 +254,18 @@ type Present<P> = Box<dyn FnMut(usize, Frame<'_, P>) -> u64>;
 /// The cursor's side: 64 by 64 pixels, as virtio-gpu defines it.
 pub const CURSOR: u32 = 64;
 
-/// The guest's pointer on a scanout, from the cursor queue. Positions are the pointer's in the
-/// scanout's pixels; the image's hot spot is at the position.
+/// The guest's pointer image on a scanout, from the cursor queue. The host's own pointer shows
+/// it, so the guest's reports of where its pointer is (`MOVE_CURSOR`) are answered and dropped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cursor {
-    /// A new image, `CURSOR` pixels square in B8G8R8A8 rows, with its hot spot, at `x`, `y`.
+    /// A new image, `CURSOR` pixels square in B8G8R8A8 rows, with its hot spot.
     Image {
         scanout: usize,
-        x: u32,
-        y: u32,
         hot: (u32, u32),
         pixels: Vec<u8>,
     },
-    /// No pointer on the scanout.
+    /// No pointer image on the scanout.
     Hidden { scanout: usize },
-    /// The pointer moved to `x`, `y`.
-    Move { scanout: usize, x: u32, y: u32 },
 }
 
 pub struct Gpu<P: Pixels = Vec<u8>> {
@@ -811,21 +807,18 @@ impl<P: Pixels> Gpu<P> {
                 if scanout >= self.scanouts.len() {
                     return Err(RESP_ERR_INVALID_SCANOUT_ID);
                 }
-                let (x, y) = (c.pos.x, c.pos.y);
-                let cursor = if hdr.type_ == CMD_MOVE_CURSOR {
-                    Cursor::Move { scanout, x, y }
-                } else if c.resource_id == 0 {
-                    Cursor::Hidden { scanout }
-                } else {
-                    Cursor::Image {
-                        scanout,
-                        x,
-                        y,
-                        hot: (c.hot_x, c.hot_y),
-                        pixels: self.cursor_pixels(c.resource_id)?,
-                    }
-                };
-                (self.cursor)(cursor);
+                if hdr.type_ == CMD_UPDATE_CURSOR {
+                    let cursor = if c.resource_id == 0 {
+                        Cursor::Hidden { scanout }
+                    } else {
+                        Cursor::Image {
+                            scanout,
+                            hot: (c.hot_x, c.hot_y),
+                            pixels: self.cursor_pixels(c.resource_id)?,
+                        }
+                    };
+                    (self.cursor)(cursor);
+                }
                 nodata()
             }
             _ => Err(RESP_ERR_UNSPEC),
@@ -943,20 +936,16 @@ fn frame<'a, P: Pixels>(
     }
 }
 
-/// A cursor move in `request` and its answer: moves need none of the device's state, so they
-/// are shown without waiting behind the renderer's work.
-pub fn cursor_move(request: &[u8]) -> Option<(Cursor, Vec<u8>)> {
+/// The scanout of a cursor move in `request`, and its answer: moves need none of the device's
+/// state, so they are answered without waiting behind the renderer's work.
+pub fn cursor_move(request: &[u8]) -> Option<(usize, Vec<u8>)> {
     let (hdr, body) = split::<ctrl_hdr>(request)?;
     if hdr.type_ != CMD_MOVE_CURSOR {
         return None;
     }
     let (c, _) = split::<update_cursor>(body)?;
-    let cursor = Cursor::Move {
-        scanout: c.pos.scanout_id as usize,
-        x: c.pos.x,
-        y: c.pos.y,
-    };
-    Some((cursor, reply(RESP_OK_NODATA, &hdr).as_bytes().to_vec()))
+    let scanout = c.pos.scanout_id as usize;
+    Some((scanout, reply(RESP_OK_NODATA, &hdr).as_bytes().to_vec()))
 }
 
 fn now(bytes: Vec<u8>) -> Reply {

@@ -74,7 +74,13 @@ let
     # The address of a resource's mapping, which the device maps into the guest; and virgl on
     # an EGL display of its own where there is no GBM (ANGLE's Metal backend, here), as the
     # device gives the renderer no GL callbacks.
-    patches = [ ./virglrenderer.patch ];
+    patches = [
+      ./virglrenderer.patch
+      # Texture uploads gather the guest's data into a pixel unpack buffer, which ANGLE copies
+      # to the texture on the GPU from a buffer it reuses; without one each upload wrote the
+      # data twice into newly allocated memory. The BGRA swizzle is vectorized.
+      ./virglrenderer-upload.patch
+    ];
 
     postPatch = ''
       substituteInPlace src/venus/vkr_library.c \

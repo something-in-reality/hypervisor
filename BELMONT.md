@@ -4,6 +4,11 @@
 > interface changed: `github:something-in-reality/hypervisor?rev=<commit>`.
 >
 > Interface changes since the first draft, newest first:
+> - 2026-12-02 18:00 (branch `display`): for a guest with `displays`, hypervisor and guest
+>   module move together: the input agent now offers a keyboard and an absolute pointer (the
+>   Mac's cursor), and an older agent ignores the pointer. The guest module sets
+>   `programs.niri.package` (as a default) to niri with the cursor-plane hot spot patch, built
+>   from source once. Nothing changes for a headless guest.
 > - 2026-12-02 14:15: one change for belmont's Mac module, and guest module changes. launchd
 >   lowers `ExitTimeOut` above 60 to 60 (an agent loaded with 120 prints `exit timeout = 60`, and
 >   on 13:18:39 sent SIGKILL 60 s after SIGTERM): drop `ExitTimeOut = 120` from the agent's plist,

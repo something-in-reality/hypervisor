@@ -20,7 +20,8 @@ What each item means for the code is in its rustdoc.
   share the Mac by rule, and macOS keeps two cores and a memory reserve.
 - **Display**: a full-screen niri session at the panel's resolution, scale and refresh rate, with GPU
   acceleration and more than one display.
-- **Keyboard and trackpad**: every key, including Command, and trackpad gestures as gestures.
+- **Keyboard and pointer**: every key, including Command; the Mac's own cursor is the guest's
+  pointer, with the guest's cursor shapes, and scrolls as it does on the Mac.
 - **Sound**: the Mac's speakers and microphone, with latency low enough for voice input.
 - **Clipboard**: text, images and files in both directions.
 - **Continuity**: configuration changes apply live where the platform allows it; stopping saves the

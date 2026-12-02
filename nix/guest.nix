@@ -74,7 +74,7 @@ in
       ];
 
       # `test_power`'s battery and AC adapter, which the agent sets to the Mac's (`test_battery`,
-      # `test_ac`); `uinput`, for the window's keyboard and trackpad (below).
+      # `test_ac`); `uinput`, for the window's keyboard and pointer (below).
       boot.kernelModules = [
         "test_power"
         "uinput"
@@ -181,8 +181,12 @@ in
         '';
       };
 
-      # The window's keyboard and trackpad on vsock port 1025: one `hypervisor-agent input` per
-      # connection, whose uinput keyboard and touchpad last as long as the connection.
+      # A guest's niri puts its pointer on virtio-gpu's cursor plane, whose image the Mac's own
+      # cursor shows over the window.
+      programs.niri.package = lib.mkDefault (pkgs.callPackage ./niri.nix { });
+
+      # The window's keyboard and pointer on vsock port 1025: one `hypervisor-agent input` per
+      # connection, whose uinput keyboard and pointer last as long as the connection.
       systemd.sockets.hypervisor-input = {
         description = "Hypervisor input on vsock";
         wantedBy = [ "sockets.target" ];
