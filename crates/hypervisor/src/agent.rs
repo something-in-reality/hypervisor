@@ -42,13 +42,13 @@ impl<S: Read + Write> Agent<S> {
     /// since the last exchange.
     ///
     /// The guest's clock is stepped on a new connection and when the Mac `slept`. The Mac's
-    /// `power` is sent on a new connection and when it changes. The guest's memory figures are
-    /// asked for, and its answer is what shows the agent alive.
+    /// `power` is sent on a new connection and when it changes. The notifications are asked for
+    /// every time, so an exchange that returns shows the agent alive; an agent that answers
+    /// with anything else, as one without the request does, has none.
     ///
     /// # Errors
     ///
-    /// A request that is not sent or not answered, or an answer to the memory request that
-    /// holds no figures; the connection is then of no further use.
+    /// A request that is not sent or not answered; the connection is then of no further use.
     pub fn exchange(
         &mut self,
         now: SystemTime,
@@ -69,9 +69,6 @@ impl<S: Read + Write> Agent<S> {
             }
             self.power = Some(power);
         }
-        let ToHost::Memory(_) = self.ask(&ToGuest::Memory)? else {
-            return Err(io::ErrorKind::InvalidData.into());
-        };
         match self.ask(&ToGuest::Notifications)? {
             ToHost::Notifications(notifications) => Ok(notifications),
             _ => Ok(Vec::new()),
@@ -92,18 +89,11 @@ mod tests {
     use std::sync::mpsc::{self, Receiver};
     use std::thread;
 
-    use hypervisor_core::memory::GuestMemory;
     use hypervisor_core::protocol::{Battery, BatteryStatus};
 
     use super::*;
 
     const TICK: Duration = Duration::from_secs(2);
-    const MEMORY: ToHost = ToHost::Memory(GuestMemory {
-        total: 4,
-        free: 1,
-        available: 2,
-        balloon: 0,
-    });
 
     fn power(capacity: u8) -> Power {
         Power {
@@ -149,7 +139,6 @@ mod tests {
     fn healthy() -> (Agent<UnixStream>, Receiver<ToGuest>) {
         guest(|request| {
             Some(match request {
-                ToGuest::Memory => MEMORY,
                 ToGuest::Notifications => ToHost::Notifications(vec![notification("1 new")]),
                 _ => ToHost::Done,
             })
@@ -169,7 +158,6 @@ mod tests {
                     realtime_ns: 1_764_720_000_123_456_789
                 },
                 ToGuest::Power(power(80)),
-                ToGuest::Memory,
                 ToGuest::Notifications,
             ]
         );
@@ -185,27 +173,19 @@ mod tests {
         agent.exchange(now, false, power(80)).unwrap();
         assert_eq!(
             requests.try_iter().collect::<Vec<_>>(),
-            [ToGuest::Memory, ToGuest::Notifications]
+            [ToGuest::Notifications]
         );
 
         agent.exchange(now, false, power(79)).unwrap();
         assert_eq!(
             requests.try_iter().collect::<Vec<_>>(),
-            [
-                ToGuest::Power(power(79)),
-                ToGuest::Memory,
-                ToGuest::Notifications
-            ]
+            [ToGuest::Power(power(79)), ToGuest::Notifications]
         );
 
         agent.exchange(now, true, power(79)).unwrap();
         assert!(matches!(
             requests.try_iter().collect::<Vec<_>>()[..],
-            [
-                ToGuest::Clock { .. },
-                ToGuest::Memory,
-                ToGuest::Notifications
-            ]
+            [ToGuest::Clock { .. }, ToGuest::Notifications]
         ));
     }
 
@@ -213,7 +193,6 @@ mod tests {
     fn a_guest_that_refuses_the_power_or_has_no_notifications_still_answers() {
         let (mut agent, requests) = guest(|request| {
             Some(match request {
-                ToGuest::Memory => MEMORY,
                 ToGuest::Clock { .. } => ToHost::Done,
                 _ => ToHost::Error {
                     message: "no `test_power`".into(),
@@ -224,28 +203,16 @@ mod tests {
         assert_eq!(agent.exchange(now, false, power(80)).unwrap(), []);
         // The power is not sent again until it changes.
         assert_eq!(agent.exchange(now, false, power(80)).unwrap(), []);
-        assert_eq!(requests.try_iter().count(), 4 + 2);
+        assert_eq!(requests.try_iter().count(), 3 + 1);
     }
 
     #[test]
-    fn an_agent_that_hangs_up_or_answers_without_figures_fails_the_exchange() {
+    fn an_agent_that_hangs_up_fails_the_exchange() {
         let (mut agent, _requests) = guest(|request| match request {
             ToGuest::Clock { .. } => Some(ToHost::Done),
             _ => None,
         });
-        let now = SystemTime::now();
-        assert!(agent.exchange(now, false, power(80)).is_err());
-
-        let (mut agent, _requests) = guest(|request| {
-            Some(match request {
-                ToGuest::Memory => ToHost::Error {
-                    message: "no `MemTotal` in `/proc/meminfo`".into(),
-                },
-                _ => ToHost::Done,
-            })
-        });
-        let error = agent.exchange(now, false, power(80)).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(agent.exchange(SystemTime::now(), false, power(80)).is_err());
     }
 
     #[test]

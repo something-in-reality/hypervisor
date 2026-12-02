@@ -11,7 +11,6 @@ use std::path::Path;
 
 use clap::Parser;
 use hypervisor_core::chain;
-use hypervisor_core::memory::GuestMemory;
 use hypervisor_core::protocol::{BatteryStatus, NOTIFICATIONS, Power, ToGuest, ToHost};
 use rustix::time::{ClockId, Timespec, clock_settime};
 
@@ -58,8 +57,6 @@ enum Error {
     },
     #[error("`CLOCK_REALTIME` was not set")]
     Clock(#[source] rustix::io::Errno),
-    #[error("no `{0}` in `/proc/meminfo`")]
-    Meminfo(&'static str),
 }
 
 /// Wraps an I/O error with the path it concerns.
@@ -92,11 +89,6 @@ fn system() -> io::Result<()> {
 /// Carries out one request.
 fn handle(request: ToGuest) -> Result<ToHost, Error> {
     match request {
-        ToGuest::Memory => {
-            let path = "/proc/meminfo";
-            let text = std::fs::read_to_string(path).map_err(file(path))?;
-            meminfo(&text).map(ToHost::Memory)
-        }
         ToGuest::Clock { realtime_ns } => {
             let time = Timespec {
                 tv_sec: (realtime_ns / 1_000_000_000) as _,
@@ -145,24 +137,6 @@ fn test_power(power: &Power) -> Vec<(&'static str, String)> {
     parameters
 }
 
-/// `MemTotal`, `MemFree`, `MemAvailable` and `Balloon` of `/proc/meminfo`'s text, in bytes. A
-/// kernel without the `Balloon` line reports none.
-fn meminfo(text: &str) -> Result<GuestMemory, Error> {
-    let field = |name: &'static str| -> Result<u64, Error> {
-        text.lines()
-            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
-            .and_then(|value| value.trim().strip_suffix("kB")?.trim().parse::<u64>().ok())
-            .map(|kib| kib * 1024)
-            .ok_or(Error::Meminfo(name))
-    };
-    Ok(GuestMemory {
-        total: field("MemTotal")?,
-        free: field("MemFree")?,
-        available: field("MemAvailable")?,
-        balloon: field("Balloon").unwrap_or(0),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use hypervisor_core::protocol::Battery;
@@ -198,43 +172,6 @@ mod tests {
                 ("battery_present", "false".to_owned())
             ]
         );
-    }
-
-    #[test]
-    fn parses_meminfo() {
-        let text = "MemTotal:        2014340 kB\n\
-                    MemFree:          123456 kB\n\
-                    MemAvailable:    1500000 kB\n\
-                    Buffers:            4096 kB\n\
-                    Balloon:            8192 kB\n";
-        assert_eq!(
-            meminfo(text).unwrap(),
-            GuestMemory {
-                total: 2014340 * 1024,
-                free: 123456 * 1024,
-                available: 1500000 * 1024,
-                balloon: 8192 * 1024,
-            }
-        );
-        // A kernel without the balloon's line reports none held.
-        let without = text.replace("Balloon:            8192 kB\n", "");
-        assert_eq!(meminfo(&without).unwrap().balloon, 0);
-        for (text, missing) in [
-            ("MemTotal: 1 kB\n", "MemFree"),
-            (
-                "MemTotal: 1 kB\nMemFree: 1 kB\nMemAvailable: lots kB\n",
-                "MemAvailable",
-            ),
-            (
-                "MemTotal: 1\nMemFree: 1 kB\nMemAvailable: 1 kB\n",
-                "MemTotal",
-            ),
-        ] {
-            assert_eq!(
-                meminfo(text).unwrap_err().to_string(),
-                format!("no `{missing}` in `/proc/meminfo`")
-            );
-        }
     }
 
     #[test]

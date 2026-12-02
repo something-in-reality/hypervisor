@@ -31,20 +31,6 @@ pub fn running(limit: Option<u64>, ceiling: u64, host_memory: u64, peers: &[Peer
     effective(limit, ceiling, host_memory, peers).max(MINIMUM)
 }
 
-/// The guest's `/proc/meminfo`, in bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GuestMemory {
-    /// `MemTotal`: the ceiling less the kernel's own reservation. The balloon does not lower it.
-    pub total: u64,
-    /// `MemFree`
-    pub free: u64,
-    /// `MemAvailable`
-    pub available: u64,
-    /// `Balloon`: what the balloon holds, which is neither free nor the guest's use.
-    #[serde(default)]
-    pub balloon: u64,
-}
-
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;

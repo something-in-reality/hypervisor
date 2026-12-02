@@ -6,16 +6,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::memory::GuestMemory;
-
 /// The agent's vsock port in the guest.
 pub const PORT: u32 = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToGuest {
-    /// Asks for the guest's memory figures.
-    Memory,
     /// Steps the guest's wall clock to the Mac's: nanoseconds since the Unix epoch.
     Clock { realtime_ns: u64 },
     /// Sets the guest's `test_power` supplies to the Mac's power.
@@ -85,7 +81,6 @@ impl Battery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToHost {
-    Memory(GuestMemory),
     Notifications(Vec<Notification>),
     /// The request was carried out.
     Done,
@@ -181,7 +176,6 @@ mod tests {
             }),
         };
         for (message, line) in [
-            (ToGuest::Memory, r#""memory""#),
             (ToGuest::Sync, r#""sync""#),
             (ToGuest::Notifications, r#""notifications""#),
             (
@@ -198,12 +192,6 @@ mod tests {
             assert_eq!(serde_json::to_string(&message).unwrap(), line);
             assert_eq!(serde_json::from_str::<ToGuest>(line).unwrap(), message);
         }
-        let memory = GuestMemory {
-            total: 4,
-            free: 1,
-            available: 2,
-            balloon: 3,
-        };
         let notification = Notification {
             app: "mail".into(),
             summary: "1 new".into(),
@@ -218,10 +206,6 @@ mod tests {
                 r#"{"error":{"message":"no"}}"#.to_owned(),
             ),
             (
-                ToHost::Memory(memory),
-                r#"{"memory":{"total":4,"free":1,"available":2,"balloon":3}}"#.to_owned(),
-            ),
-            (
                 ToHost::Notifications(vec![notification]),
                 r#"{"notifications":[{"app":"mail","summary":"1 new","body":""}]}"#.to_owned(),
             ),
@@ -229,12 +213,9 @@ mod tests {
             assert_eq!(serde_json::to_string(&message).unwrap(), line);
             assert_eq!(serde_json::from_str::<ToHost>(&line).unwrap(), message);
         }
-        // An agent older than the balloon figure, and a request it does not know.
-        let old = r#"{"memory":{"total":4,"free":1,"available":2}}"#;
-        let ToHost::Memory(memory) = serde_json::from_str(old).unwrap() else {
-            panic!("not memory");
-        };
-        assert_eq!(memory.balloon, 0);
+        // A request of another release is refused, not misread: `memory`, which hypervisors
+        // asked each tick until the figures went.
+        assert!(serde_json::from_str::<ToGuest>(r#""memory""#).is_err());
         assert!(serde_json::from_str::<ToGuest>(r#""reboot""#).is_err());
     }
 
