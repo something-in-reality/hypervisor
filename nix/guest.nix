@@ -100,7 +100,6 @@ in
         collect-frequency = lib.mkDefault "*:*:00";
         collect-args = lib.mkDefault "-S DISK 1 1";
       };
-      environment.systemPackages = lib.mkIf config.services.sysstat.enable [ pkgs.sysstat ];
 
       # The system's sshd, its configuration and its host keys serve the vsock sessions.
       services.openssh.enable = lib.mkDefault true;
@@ -204,7 +203,10 @@ in
       # taken as an image of the output's scale rounded up, a third of the size it draws a
       # theme's at scale 2.25, and shows it for every shape.
       xdg.icons.fallbackCursorThemes = lib.mkDefault [ "Adwaita" ];
-      environment.systemPackages = [ pkgs.adwaita-icon-theme ];
+      environment.systemPackages = [
+        pkgs.adwaita-icon-theme
+      ]
+      ++ lib.optional config.services.sysstat.enable pkgs.sysstat;
 
       # OpenGL through virgl when the device offers it, through zink on Venus when it offers
       # Venus alone (`renderer = "venus"`).
