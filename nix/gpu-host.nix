@@ -96,6 +96,9 @@ let
       vulkan-loader
     ];
 
+    # Optimised, without assertions: every guest GL command is decoded on the CPU.
+    mesonBuildType = "release";
+
     mesonFlags = [
       (lib.mesonOption "platforms" "egl")
       (lib.mesonBool "venus" true)
