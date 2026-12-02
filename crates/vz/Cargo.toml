@@ -11,6 +11,7 @@ workspace = true
 # The virtio-gpu device under `HYPERVISOR_GPU`; needs virglrenderer and libepoxy through
 # pkg-config.
 gpu = [
+    "dep:log",
     "dep:hypervisor-devices",
     "hypervisor-devices/gpu",
     "objc2-app-kit/objc2-core-foundation",
@@ -36,6 +37,7 @@ gpu = [
 [target.'cfg(target_os = "macos")'.dependencies]
 hypervisor-core.workspace = true
 hypervisor-devices = { path = "../devices", optional = true }
+log = { version = "0.4", optional = true }
 libc.workspace = true
 thiserror.workspace = true
 block2 = "0.6"

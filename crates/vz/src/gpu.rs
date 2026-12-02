@@ -147,6 +147,23 @@ define_class!(
     }
 );
 
+/// Writes the renderer's log (rutabaga_gfx's, and virglrenderer's through it) to standard error.
+struct RendererLog;
+
+impl log::Log for RendererLog {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target().starts_with("rutabaga_gfx")
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("gpu: renderer: {}", record.args().to_string().trim_end());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 impl GpuDevice {
     /// The device with one scanout per display of `screens`, or one offscreen at the size
     /// `HYPERVISOR_GPU` gives; `None` with neither.
@@ -174,6 +191,9 @@ impl GpuDevice {
                 }]
             }
         };
+        if log::set_logger(&RendererLog).is_ok() {
+            log::set_max_level(log::LevelFilter::Debug);
+        }
         let capture = std::env::var_os("HYPERVISOR_GPU_CAPTURE").map(PathBuf::from);
         let queue = DispatchQueue::new("hypervisor.gpu", DispatchQueueAttr::SERIAL);
         let pending: Pending = Arc::new(OnQueue(RefCell::new(Fences::default())));

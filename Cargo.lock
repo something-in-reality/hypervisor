@@ -1639,6 +1639,7 @@ dependencies = [
  "hypervisor-core",
  "hypervisor-devices",
  "libc",
+ "log",
  "objc2",
  "objc2-app-kit",
  "objc2-av-foundation",
