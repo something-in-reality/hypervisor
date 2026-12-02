@@ -107,10 +107,12 @@ only as the first guest, used for parity in C1.
   keeps the guest from touching more. Raising `memory` above the size the machine started with
   applies at restart.
 
-  Returning freed memory and giving way under pressure need a balloon whose pages the hypervisor
-  releases itself: a custom virtio balloon over `VZGuestMemoryMapping` (E-mem, "Deferred"). Its
-  policy is written and tested (`memory::Controller`: reclaim once 1 GiB of freed memory has built
-  up; under pressure, what the guest cannot free plus 1 GiB) and is not wired until then.
+  Returning freed memory to the Mac is not possible on macOS 27: the guest's memory belongs to the
+  framework's process, and a custom balloon that releases pages through `VZGuestMemoryMapping`
+  (`MADV_FREE_REUSABLE`, `MADV_ZERO`, `MADV_FREE`, `msync(MS_KILLPAGES)`) lowered that process's
+  footprint by 0 MiB of 1 GiB (E§H). Free page reporting cannot be built either: the framework
+  gives a device no address for the guest's reported pages. R3.2 and R3.4 are therefore not met,
+  and a guest keeps what it has touched until it restarts.
 - **Stopping saves the machine state when it can be restored, and otherwise shuts down cleanly.** VZ
   refuses to restore into different hardware (verified, E§C). So hardware changes apply at restart,
   and everything else survives hypervisor upgrades and Mac reboots.
@@ -222,7 +224,7 @@ and the procedure. Baselines are today's guest under vfkit (E§D).
 | R3.3 | Guests share the Mac. Each running guest's effective limit is min(its `memory`, the Mac's memory − 2 GiB − the other running guests' effective limits). A guest whose full limit does not fit runs at the remainder, and grows back live when another stops. Start is refused below 2 GiB. Guests find each other through links `~/Library/Application Support/hypervisor/running/<name>` to their control sockets; unreachable links are ignored | A: two scratch guests with limits 12 and 8 GiB; the second runs at 4 GiB, `plan` shows `memory 8GiB -> 4GiB reduced: <first> holds 12GiB`, and it is at 8 GiB within 5 s of the first stopping |
 | R3.4 | Under pressure on the Mac, a guest gives way to what it cannot free, never further | A: with 8 GiB anonymous in the guest, push the Mac to pressure level 2; the target falls within 30 s, with no guest OOM, and recovers after |
 | R3.5 | Five parallel Rust builds finish | O: five concurrent `cargo build --release` finish with no OOM; the Mac never reaches pressure level 4 |
-| E-mem | To verify in C3: does `madvise(MADV_FREE_REUSABLE)` on a `VZGuestMemoryMapping` page lower the footprint? If yes, a custom balloon with free page reporting replaces the traditional one | A: footprint before and after on 1 GiB of guest-freed pages |
+| E-mem | Measured: releasing a `VZGuestMemoryMapping` page through any `madvise` or `msync` call lowers the framework process's footprint by nothing (0 MiB of 1 GiB, E§H) | Done |
 
 ### R4. Display and GPU
 
@@ -465,9 +467,7 @@ its checks.
 
 - **Live shares (R8.3's share, R10)**: C1 keeps belmont's one device per share so `dev` boots
   unchanged; C8 replaces them with one device and makes shares live.
-- **Returning memory to the Mac (R3.2, R3.4, E-mem)**: measured not met by the stock balloon. The
-  custom balloon is the first custom virtio device, so it comes with the `devices` crate and the
-  macOS 27 bindings, before the display work. Until then a guest keeps what it has touched.
+- **Returning memory to the Mac (R3.2, R3.4, E-mem)**: not possible on macOS 27 (see "Memory").
 - **Raising `memory` live**: no hot-add, and a balloon held under a higher ceiling is not a limit
   (see "Memory"); it applies at restart, which saved state makes cheap for everything but the size.
 - **`hypervisor.log`**: standard error is the log; launchd names the file.

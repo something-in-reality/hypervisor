@@ -329,6 +329,24 @@ certificate.
   new process restores it with the disk still attached (`lsblk` shows it as `usb`); attaching shows
   the disk in the guest in 3 to 5 s, detaching removes it in under 1 s.
 
+### H.1 A custom balloon releasing through `VZGuestMemoryMapping`, 2026-12-02
+
+A custom virtio balloon (branch `balloon`) inflated to the target in a 2 GiB scratch guest and
+released each page it took. Footprint of the framework's process (`footprint -p`), pressure level 1,
+target forced so the controller did not move it:
+
+| Release call | Booted | After `stress-ng --vm-bytes 1G`, freed | Balloon holding that 1 GiB |
+|---|---|---|---|
+| `MADV_FREE_REUSABLE` | 734 MB | 1748 MB | 1749 MB |
+| `MADV_ZERO` | 739 MB | 1742 MB | 1749 MB |
+
+`MADV_FREE` and `msync(MS_KILLPAGES)` also lowered nothing; no call returned an error. Under
+`MADV_ZERO` the region's compressed pages grew from 660 MiB to 1.2 GiB while the footprint stayed
+put. The mapping is a view of memory the framework's process owns, which no call from this process
+discards. Free page reporting and free page hinting hand the device buffers to write into, which
+`VZVirtioQueueElement` exposes only as a copy, never an address. Raw output:
+`~/notes/transcripts/000-belmont/claude/agents/220-hypervisor-balloon-probe3.txt`.
+
 ## I. Hill-climbing, 2026-12-02
 
 Each round is one change, measured with the harness's checkpoint `M` (`70-boot`, `71-ssh`,
