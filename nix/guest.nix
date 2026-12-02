@@ -49,9 +49,29 @@ in
         "virtio_balloon"
         "virtio_snd"
       ];
+
+      # A stop from the Mac is the ACPI power button (PNP0C0C, signalled through the PL061 GPIO
+      # ARMH0061): logind powers off on it even when a session holds an inhibitor. The hypervisor
+      # waits up to 45 s for the power-off, within launchd's 60 s before SIGKILL, so no unit may
+      # hold the shutdown longer than 15 s, nor a user's manager longer than 20 s.
+      services.logind.settings.Login = {
+        HandlePowerKey = lib.mkDefault "poweroff";
+        PowerKeyIgnoreInhibited = lib.mkDefault true;
+      };
+      systemd.settings.Manager.DefaultTimeoutStopSec = lib.mkDefault "15s";
+      systemd.user.settings.Manager.DefaultTimeoutStopSec = lib.mkDefault "15s";
+      systemd.services."user@".serviceConfig.TimeoutStopSec = lib.mkDefault "20s";
+
+      # A root file system the initrd's fsck finds damaged is repaired (`e2fsck -y`): under the
+      # default, preen (`-p`), fsck stops at the first problem it may not fix alone, the initrd
+      # falls to its emergency shell, and with `boot.panic_on_fail` the guest reboots into the
+      # same check without end. Nobody answers a guest's console.
       # virtio-snd waits up to 10 s for the Mac to answer a request (1 s by default): the first
       # start of the Mac's output device in the login session takes up to 4.3 s.
-      boot.kernelParams = [ "virtio_snd.msg_timeout_ms=10000" ];
+      boot.kernelParams = [
+        "fsck.repair=yes"
+        "virtio_snd.msg_timeout_ms=10000"
+      ];
 
       # `test_power`'s battery and AC adapter, which the agent sets to the Mac's (`test_battery`,
       # `test_ac`); `uinput`, for the window's keyboard and trackpad (below).
