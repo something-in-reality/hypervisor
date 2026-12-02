@@ -52,16 +52,6 @@ fn host() -> Host {
     host
 }
 
-/// The hardware `config` asks for; with `HYPERVISOR_TEST_NO_NETWORK` set, without its network
-/// device, for booting a copy of a guest that must not reach its network.
-fn hardware(config: &Config, host: &Host) -> Hardware {
-    let mut hardware = config.hardware(host);
-    if std::env::var_os("HYPERVISOR_TEST_NO_NETWORK").is_some() {
-        hardware.mac = None;
-    }
-    hardware
-}
-
 /// Prints the plan of the candidate file against the running guest; fails when it is refused.
 pub fn plan(path: &Path) -> Result<ExitCode, Error> {
     let (candidate, home) = read(path)?;
@@ -142,8 +132,6 @@ struct Guest {
     /// The configuration file as last read.
     seen: Option<Stamp>,
     agent: Option<Agent>,
-    /// The balloon's target as last set.
-    target: u64,
     /// The loopback listener carried to the guest's SMB server.
     smb: Forward,
     /// The configuration's forwards, each with its listener or why it is not listening.
@@ -312,7 +300,7 @@ fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
     let (console, reads, writes) =
         Console::open(&config.console_log()).map_err(file(&config.console_log()))?;
     let (sender, events) = mpsc::channel();
-    let hardware = hardware(&config, &host);
+    let hardware = config.hardware(&host);
     let started = Instant::now();
     let machine = Arc::new(start(
         &config,
@@ -407,7 +395,6 @@ fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
         running,
         seen,
         agent: None,
-        target: plan.memory,
         smb,
         forwards: Vec::new(),
         usb: Vec::new(),
@@ -479,11 +466,11 @@ impl Guest {
         }
     }
 
-    /// One exchange with the agent, connecting first when there is no connection; it answers the
-    /// guest's memory figures. A new connection, and a wall clock that ran ahead of the ticks as
+    /// One exchange with the agent, connecting first when there is no connection; true when the
+    /// agent answered. A new connection, and a wall clock that ran ahead of the ticks as
     /// after the Mac slept, step the guest's clock; a new connection, and a change of the Mac's
     /// power, set the guest's. The guest's notifications are shown on the Mac.
-    fn exchange(&mut self) -> Option<memory::GuestMemory> {
+    fn exchange(&mut self) -> bool {
         let now = SystemTime::now();
         let slept = now
             .duration_since(self.ticked)
@@ -492,7 +479,9 @@ impl Guest {
         if self.agent.is_none() {
             self.agent = Agent::connect(&self.machine).ok();
         }
-        let agent = self.agent.as_mut()?;
+        let Some(agent) = self.agent.as_mut() else {
+            return false;
+        };
         let answer = (|| {
             if slept || !agent.stepped {
                 let realtime_ns = now
@@ -520,13 +509,11 @@ impl Guest {
             }
             agent.ask(&ToGuest::Memory)
         })();
-        match answer {
-            Ok(ToHost::Memory(memory)) => Some(memory),
-            Ok(_) | Err(_) => {
-                self.agent = None;
-                None
-            }
+        let answered = matches!(answer, Ok(ToHost::Memory(_)));
+        if !answered {
+            self.agent = None;
         }
+        answered
     }
 
     fn tick(&mut self) {
@@ -557,28 +544,17 @@ impl Guest {
         self.attach(&usb);
 
         let connected = self.agent.is_some();
-        let guest = self.exchange();
-        if guest.is_some() && !connected {
+        let answered = self.exchange();
+        if answered && !connected {
             eprintln!(
                 "the agent answered {:.1} s after the start",
                 self.started.elapsed().as_secs_f32()
             );
         }
-        // The target is the limit: the stock balloon keeps what it takes in the machine's
-        // footprint, so taking more than the limit asks for returns nothing to the Mac.
-        let target = limit;
-        // Set on every tick: a target set before the guest's balloon driver is up is not kept.
-        self.machine.set_memory(target);
-        if target != self.target {
-            eprintln!("balloon target {} -> {}", Bytes(self.target), Bytes(target));
-            self.target = target;
-        }
-        if std::env::var_os("HYPERVISOR_TRACE").is_some() {
-            eprintln!(
-                "trace {:.0}s guest {guest:?} target {target}",
-                self.started.elapsed().as_secs_f32()
-            );
-        }
+        // The balloon's target is the limit, set on every tick: a target set before the guest's
+        // balloon driver is up is not kept, and the stock balloon keeps what it takes in the
+        // machine's footprint, so a lower target returns nothing to the Mac.
+        self.machine.set_memory(limit);
 
         if let Some(link) = &self.input
             && link.lock().unwrap().is_none()
@@ -599,13 +575,9 @@ impl Guest {
         // After a mount timed out, as when macOS waits for the owner to allow access to network
         // volumes, the next waits 60 s, then 5 minutes each.
         let waiting = self.backoff.is_some_and(|next| Instant::now() < next);
-        if let (None, Some(share), true, Some(address), false) = (
-            &self.mounted,
-            wanted,
-            guest.is_some(),
-            self.smb.address(),
-            waiting,
-        ) {
+        if let (None, Some(share), true, Some(address), false) =
+            (&self.mounted, wanted, answered, self.smb.address(), waiting)
+        {
             let home = Home { point, share };
             let result = home.mount(address.port());
             self.backoff = match (&result, self.backoff) {
@@ -710,7 +682,7 @@ impl Guest {
         );
         let running = self.running.lock().unwrap().clone();
         let hardware = read(&self.path).map_or(running.hardware.clone(), |(candidate, _)| {
-            hardware(&candidate, &self.host)
+            candidate.hardware(&self.host)
         });
         let (state, record) = (running.config.saved_state(), running.config.saved_record());
         let why = if hardware != running.hardware {

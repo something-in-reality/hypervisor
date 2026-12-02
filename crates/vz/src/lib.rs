@@ -110,12 +110,6 @@ fn request_microphone() {
     }
 }
 
-/// The kernel's memory pressure level, `kern.memorystatus_vm_pressure_level`: 1 normal,
-/// 2 warning, 4 critical; 1 when the sysctl fails.
-pub fn pressure() -> u32 {
-    sysctl::<libc::c_int>(c"kern.memorystatus_vm_pressure_level").map_or(1, |level| level as u32)
-}
-
 /// The Mac's power source and internal battery, from IOKit's power sources.
 #[expect(
     unsafe_code,
