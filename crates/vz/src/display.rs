@@ -237,6 +237,12 @@ struct Presented {
     slowest: f64,
     /// Frames whose drawable was never shown.
     unshown: u64,
+    /// When the last key went down that no frame has shown since, on the media clock.
+    pressed: Option<f64>,
+    /// Keys whose next frame was shown in this window, and the sum and the maximum of the time.
+    keys: u32,
+    typed: f64,
+    slowest_key: f64,
 }
 
 /// A cursor image, which the main thread sets as its layer's contents.
@@ -321,10 +327,25 @@ impl Presented {
         }
         self.last = time;
         self.frames += 1;
+        if let Some(pressed) = self.pressed.filter(|&pressed| pressed < time) {
+            self.pressed = None;
+            self.keys += 1;
+            self.typed += time - pressed;
+            self.slowest_key = self.slowest_key.max(time - pressed);
+        }
         self.waited += time - flushed;
         self.slowest = self.slowest.max(time - flushed);
         let elapsed = time - self.since;
         if elapsed >= 5.0 {
+            if self.keys > 0 {
+                eprintln!(
+                    "display {index}: key to screen {:.1} ms mean, {:.1} ms max over {} keys",
+                    self.typed / f64::from(self.keys) * 1e3,
+                    self.slowest_key * 1e3,
+                    self.keys
+                );
+                (self.keys, self.typed, self.slowest_key) = (0, 0.0, 0.0);
+            }
             eprintln!(
                 "display {index}: {} frames presented in {elapsed:.1} s ({:.1}/s), longest interval {:.1} ms, flush to screen {:.1} ms mean, {:.1} ms max",
                 self.frames - 1,
@@ -367,6 +388,14 @@ impl Screens {
             })
             .expect("an input thread");
         *self.0.input.lock().unwrap() = Some(events);
+    }
+
+    /// A key went down: the next frame each display shows is its answer.
+    fn pressed(&self) {
+        let now = CACurrentMediaTime();
+        for screen in &self.0.screens {
+            screen.presented.lock().unwrap().pressed = Some(now);
+        }
     }
 
     fn input(&self, events: &[InputEvent]) {
@@ -1253,6 +1282,9 @@ impl InputView {
         let Some(code) = input::key(mac) else {
             return;
         };
+        if down && self.ivars().captured.get() {
+            self.ivars().screens.pressed();
+        }
         let mut held = self.ivars().held.borrow_mut();
         if down {
             held.insert(mac);
