@@ -33,8 +33,8 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   hardware matches the running machine and there is no nested virtualization (`plan::unsaved`),
   the guest is synced and its state saved; the state is restored once, only if the hardware
   record and the disk's inode, size and mtime match (`Saved::restores`). Otherwise the power
-  button is pressed, and a guest that has not powered off by 45 s is stopped by force, logged
-  `FORCED STOP`.
+  button is pressed. A guest that has not powered off by 45 s, or whose save has not finished by
+  49 s, is stopped by force, logged `FORCED STOP` with why.
 - Replacing the app (copy to `.new`, `rm -rf`, rename) and renaming in a new file never stop a
   running guest; hardware changes apply at the next start, live properties within 2 s.
 - Disk: virtio-blk, caching `cached`, synchronization `full` (a guest flush is an `F_FULLFSYNC`).

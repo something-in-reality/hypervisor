@@ -31,8 +31,8 @@ use std::mem::ManuallyDrop;
 use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 use block2::{DynBlock, RcBlock};
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
@@ -64,6 +64,10 @@ pub enum Error {
         operation: &'static str,
         message: String,
     },
+    /// Virtualization.framework had not answered the operation by its deadline; the operation
+    /// may still be running.
+    #[error("{operation}: not finished in time")]
+    TimedOut { operation: &'static str },
     /// An operation on the file at `path` failed.
     #[error("`{path}`")]
     File {
@@ -344,11 +348,17 @@ impl Machine {
         Ok(machine)
     }
 
-    /// Pauses the machine and saves its state to `state`. The machine stays paused. A
-    /// configuration that cannot be saved (a custom device without save support) is refused;
-    /// when saving fails, the machine is resumed and the error returned.
+    /// Pauses the machine and saves its state to `state`, waiting at most `limit` for both. The
+    /// machine stays paused.
+    ///
+    /// # Errors
+    ///
+    /// A configuration that cannot be saved (a custom device without save support) is refused
+    /// before the machine is paused. When saving fails, the machine is resumed. When `limit`
+    /// passes first, `Error::TimedOut`: the framework is still pausing or saving, the machine is
+    /// left to it, and the file at `state` is incomplete.
     #[expect(unsafe_code, reason = "VZVirtualMachine calls on its own queue")]
-    pub fn save(&self, state: &Path) -> Result<(), Error> {
+    pub fn save(&self, state: &Path, limit: Duration) -> Result<(), Error> {
         if let Some(message) = &self.unsaveable {
             return Err(Error::Framework {
                 operation: "save",
@@ -356,16 +366,20 @@ impl Machine {
             });
         }
         let url = url(state)?;
-        self.complete("pause", |vm, handler| unsafe {
+        let deadline = Some(Instant::now() + limit);
+        self.complete_by("pause", deadline, |vm, handler| unsafe {
             vm.pauseWithCompletionHandler(handler)
         })?;
-        self.complete("save", move |vm, handler| unsafe {
+        self.complete_by("save", deadline, move |vm, handler| unsafe {
             vm.saveMachineStateToURL_completionHandler(&url, handler)
         })
-        .inspect_err(|_| {
-            let _ = self.complete("resume", |vm, handler| unsafe {
-                vm.resumeWithCompletionHandler(handler)
-            });
+        .inspect_err(|error| {
+            // A save that failed leaves a paused machine to resume; one still running does not.
+            if !matches!(error, Error::TimedOut { .. }) {
+                let _ = self.complete("resume", |vm, handler| unsafe {
+                    vm.resumeWithCompletionHandler(handler)
+                });
+            }
         })
     }
 
@@ -509,16 +523,27 @@ impl Machine {
     }
 
     /// Calls `method` with a completion handler and waits for the handler.
-    #[expect(
-        unsafe_code,
-        reason = "the completion handler's error is null or valid"
-    )]
     fn complete(
         &self,
         operation: &'static str,
         method: impl FnOnce(&VZVirtualMachine, &DynBlock<dyn Fn(*mut NSError)>) + Send + 'static,
     ) -> Result<(), Error> {
-        self.call(move |vm, sender| {
+        self.complete_by(operation, None, method)
+    }
+
+    /// Calls `method` with a completion handler and waits for the handler, until `deadline` when
+    /// there is one: then `Error::TimedOut`, and the handler's answer is dropped when it comes.
+    #[expect(
+        unsafe_code,
+        reason = "the completion handler's error is null or valid"
+    )]
+    fn complete_by(
+        &self,
+        operation: &'static str,
+        deadline: Option<Instant>,
+        method: impl FnOnce(&VZVirtualMachine, &DynBlock<dyn Fn(*mut NSError)>) + Send + 'static,
+    ) -> Result<(), Error> {
+        let answer = self.call(move |vm, sender| {
             let handler = RcBlock::new(move |error: *mut NSError| {
                 let result = match unsafe { error.as_ref() } {
                     Some(error) => Err(framework(operation, error)),
@@ -527,9 +552,17 @@ impl Machine {
                 let _ = sender.send(result);
             });
             method(vm, &handler);
-        })
-        .recv()
-        .unwrap_or_else(|_| Err(unanswered(operation)))
+        });
+        let Some(deadline) = deadline else {
+            return answer
+                .recv()
+                .unwrap_or_else(|_| Err(unanswered(operation)));
+        };
+        match answer.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => Err(Error::TimedOut { operation }),
+            Err(RecvTimeoutError::Disconnected) => Err(unanswered(operation)),
+        }
     }
 }
 

@@ -32,8 +32,10 @@ const WATCH: Duration = Duration::from_millis(250);
 /// How long a stop may take from SIGTERM: launchd sends SIGKILL `ExitTimeOut` after SIGTERM, at
 /// most 60 s (it lowers larger values to 60), and a SIGKILL cuts the guest's power.
 const STOP: Duration = Duration::from_secs(50);
-/// Of `STOP`, what a save is given after the sync.
+/// Of `STOP`, what is kept for the save after the sync.
 const SAVE: Duration = Duration::from_secs(15);
+/// Of `STOP`, what is kept after a save that did not finish, to log it and exit.
+const EXIT: Duration = Duration::from_secs(1);
 /// Of `STOP`, what is kept after a guest that did not power off, for its sync and the forced stop.
 const FORCE: Duration = Duration::from_secs(5);
 /// How long the agent has to write the guest's dirty data.
@@ -639,9 +641,10 @@ impl Guest {
     }
 
     /// Stops the guest within `STOP`: its home is unmounted, then its machine state is saved when
-    /// the file still asks for the hardware it runs on and that hardware can be restored, and
-    /// otherwise the guest is asked to power off. Only a guest that has not powered off near the
-    /// end of `STOP`, or that cannot be asked, is stopped by force, and that is logged with why.
+    /// the file still asks for the hardware it runs on and that hardware can be restored
+    /// (`plan::unsaved`), and otherwise the guest is asked to power off. A guest that has not
+    /// powered off near the end of `STOP`, that cannot be asked, or whose save has not finished
+    /// by then, is stopped by force, and that is logged with why.
     fn stop(mut self, events: &Receiver<Event>) -> ExitCode {
         let began = Instant::now();
         let deadline = began + STOP;
@@ -660,7 +663,7 @@ impl Guest {
         let why = plan::unsaved(&running.hardware, &hardware);
         if why.is_none() {
             self.sync(left(SAVE).min(SYNC));
-            match self.machine.save(&state) {
+            match self.machine.save(&state, left(EXIT)) {
                 Ok(()) => {
                     if let Err(error) = self.machine.stop() {
                         eprintln!("{}", chain(&error));
@@ -676,8 +679,25 @@ impl Guest {
                     );
                     return ExitCode::SUCCESS;
                 }
+                // The framework is still saving a paused machine, which can neither be asked to
+                // power off nor synced again; the process's exit ends it. The guest was synced
+                // before the save.
+                Err(error @ vz::Error::TimedOut { .. }) => {
+                    eprintln!(
+                        "FORCED STOP of guest `{}`: its machine state was not saved within \
+                         {:.0} s of the stop ({}). Its power is cut: what it wrote after the sync \
+                         is lost",
+                        running.config.name,
+                        began.elapsed().as_secs_f32(),
+                        chain(&error)
+                    );
+                    // The file is incomplete; without its record the next start boots.
+                    let _ = fs::remove_file(&state);
+                    return ExitCode::FAILURE;
+                }
                 Err(error) => {
                     eprintln!("machine state not saved: {}", chain(&error));
+                    // Missing is as good as removed.
                     let _ = fs::remove_file(&state);
                 }
             }
