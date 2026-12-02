@@ -3,6 +3,7 @@
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -104,7 +105,15 @@ impl Mount {
     /// Once it carries none, as after the guest's smbd restarted, the Mac's listing is asked
     /// (`Home::mounted`); a mount it no longer lists is unmounted, and the next tick mounts it
     /// again.
-    pub fn tick(&mut self, wanted: Option<Home>, answered: bool, smb: &Forward) {
+    ///
+    /// Once `ended` is set no command is started, and one that runs is killed.
+    pub fn tick(
+        &mut self,
+        wanted: Option<Home>,
+        answered: bool,
+        smb: &Forward,
+        ended: &AtomicBool,
+    ) {
         if wanted.is_none() {
             self.retry = None;
         }
@@ -112,7 +121,7 @@ impl Mount {
         let listed = self
             .held
             .as_ref()
-            .map(|home| smb.carried() > 0 || home.mounted());
+            .map(|home| smb.carried() > 0 || home.mounted(ended));
         match step(wanted.is_some(), listed, answered && !waiting) {
             Step::Keep => {}
             Step::Unmount => {
@@ -122,18 +131,20 @@ impl Mount {
                         home.point.display()
                     );
                 }
-                self.unmount();
+                if let Some(home) = self.held.take() {
+                    home.unmount(ended);
+                }
             }
             Step::Mount => {
                 if let (Some(home), Some(address)) = (wanted, smb.address()) {
-                    self.mount(home, address.port());
+                    self.mount(home, address.port(), ended);
                 }
             }
         }
     }
 
-    fn mount(&mut self, home: Home, port: u16) {
-        let result = home.mount(port);
+    fn mount(&mut self, home: Home, port: u16, ended: &AtomicBool) {
+        let result = home.mount(port, ended);
         self.retry = backoff(&result, self.retry.is_some()).map(|wait| Instant::now() + wait);
         match result {
             Ok(()) => {
@@ -150,20 +161,14 @@ impl Mount {
             }
         }
     }
-
-    /// Unmounts the mount this run made.
-    fn unmount(&mut self) {
-        if let Some(home) = self.held.take() {
-            home.unmount();
-        }
-    }
 }
 
 /// The mount of the guest's home at a mount point on the Mac.
 ///
 /// Every question about the point and every change to it is a command with a limit (`run`): a
 /// file-system call on a point whose server is gone blocks its thread for as long as the kernel
-/// likes, and a thread cannot be killed.
+/// likes, and a thread cannot be killed. Each takes `ended`: once it is set no command is
+/// started, and one that runs is killed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Home {
     /// `~/<name>`
@@ -175,8 +180,8 @@ pub struct Home {
 impl Home {
     /// Whether a file system is mounted at the point, by `/sbin/mount`'s listing, which is read
     /// from the kernel's table without asking any file system.
-    pub fn mounted(&self) -> bool {
-        run(Command::new("/sbin/mount"), LIST)
+    pub fn mounted(&self, ended: &AtomicBool) -> bool {
+        run(Command::new("/sbin/mount"), LIST, ended)
             .is_ok_and(|output| listed(&String::from_utf8_lossy(&output.stdout), &self.point))
     }
 
@@ -190,23 +195,23 @@ impl Home {
     /// within `LIST` is unmounted by force and not mounted: `Error::Dead`. A mount that takes
     /// longer than `MOUNT` is killed: `Error::TimedOut`. After every other error the empty point
     /// is removed.
-    pub fn mount(&self, port: u16) -> Result<(), Error> {
+    pub fn mount(&self, port: u16, ended: &AtomicBool) -> Result<(), Error> {
         let failed = |source| Error::Io {
             point: self.point.clone(),
             source,
         };
-        self.clear();
-        match run(command("ls", &["-A"], &self.point), LIST) {
+        self.clear(ended);
+        match run(command("ls", &["-A"], &self.point), LIST, ended) {
             Ok(entries) if entries.stdout.is_empty() => {}
             Ok(_) => return Err(Error::Occupied(self.point.clone())),
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                let _ = run(umount(&self.point, true), LIST);
+                let _ = run(umount(&self.point, true), LIST, ended);
                 return Err(Error::Dead(self.point.clone()));
             }
             Err(error) => return Err(failed(error)),
         }
-        let error = match run(command("mkdir", &["-p"], &self.point), LIST)
-            .and_then(|_| run(mount_smbfs(port, &self.share, &self.point), MOUNT))
+        let error = match run(command("mkdir", &["-p"], &self.point), LIST, ended)
+            .and_then(|_| run(mount_smbfs(port, &self.share, &self.point), MOUNT, ended))
         {
             Ok(output) if output.status.success() => return Ok(()),
             Ok(output) => Error::Refused {
@@ -219,33 +224,34 @@ impl Home {
             }
             Err(error) => failed(error),
         };
-        let _ = run(command("rmdir", &[], &self.point), LIST);
+        let _ = run(command("rmdir", &[], &self.point), LIST, ended);
         Err(error)
     }
 
     /// Unmounts the file system the Mac lists at the point, by force when a file is open or its
     /// server is gone. The listing and each `umount` may take `LIST`.
-    fn clear(&self) {
-        if self.mounted() {
-            let unmounted =
-                run(umount(&self.point, false), LIST).is_ok_and(|output| output.status.success());
+    fn clear(&self, ended: &AtomicBool) {
+        if self.mounted(ended) {
+            let unmounted = run(umount(&self.point, false), LIST, ended)
+                .is_ok_and(|output| output.status.success());
             if !unmounted {
-                let _ = run(umount(&self.point, true), LIST);
+                let _ = run(umount(&self.point, true), LIST, ended);
             }
         }
     }
 
     /// Unmounts the point (`clear`) and removes the empty mount point, within `UNMOUNT`.
-    pub fn unmount(&self) {
-        self.clear();
-        let _ = run(command("rmdir", &[], &self.point), LIST);
+    pub fn unmount(&self, ended: &AtomicBool) {
+        self.clear(ended);
+        let _ = run(command("rmdir", &[], &self.point), LIST, ended);
     }
 }
 
 /// Runs `command` with its output captured; after `limit` it is killed and the run fails with
-/// `TimedOut`. Neither a killed command that does not die nor a pipe a child of the command
-/// keeps open is waited for.
-fn run(mut command: Command, limit: Duration) -> io::Result<Output> {
+/// `TimedOut`. Once `ended` is set the command is not started, or is killed, and the run fails
+/// with `Interrupted`. Neither a killed command that does not die nor a pipe a child of the
+/// command keeps open is waited for.
+fn run(mut command: Command, limit: Duration, ended: &AtomicBool) -> io::Result<Output> {
     fn read(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
         let (sender, bytes) = mpsc::channel();
         thread::spawn(move || {
@@ -256,6 +262,18 @@ fn run(mut command: Command, limit: Duration) -> io::Result<Output> {
             let _ = sender.send(read);
         });
         bytes
+    }
+    let stopped = |command: &Command| {
+        ended.load(Ordering::Relaxed).then(|| {
+            let program = command.get_program().display();
+            io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("`{program}` was stopped"),
+            )
+        })
+    };
+    if let Some(error) = stopped(&command) {
+        return Err(error);
     }
     let mut child = command
         .stdin(Stdio::null())
@@ -273,17 +291,22 @@ fn run(mut command: Command, limit: Duration) -> io::Result<Output> {
                 stderr: stderr.recv_timeout(left()).unwrap_or_default(),
             });
         }
-        if left().is_zero() {
+        let error = stopped(&command).or_else(|| {
+            left().is_zero().then(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "`{}` timed out after {} s",
+                        command.get_program().display(),
+                        limit.as_secs_f32()
+                    ),
+                )
+            })
+        });
+        if let Some(error) = error {
             let _ = child.kill();
             thread::spawn(move || child.wait());
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "`{}` timed out after {} s",
-                    command.get_program().display(),
-                    limit.as_secs_f32()
-                ),
-            ));
+            return Err(error);
         }
         thread::sleep(POLL.min(left()));
     }
@@ -341,9 +364,13 @@ mod tests {
     use std::fs;
     use std::net::TcpStream;
     use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
 
     use super::*;
     use crate::forward::{self, Listen};
+
+    /// Never set.
+    static RUNS: AtomicBool = AtomicBool::new(false);
 
     fn arguments(command: &Command) -> Vec<&OsStr> {
         command.get_args().collect()
@@ -413,10 +440,10 @@ mod tests {
                 point,
                 share: "dev".into(),
             };
-            assert!(matches!(home.mount(40445), Err(Error::Io { .. })));
+            assert!(matches!(home.mount(40445, &RUNS), Err(Error::Io { .. })));
             assert!(!home.point.exists());
             fs::create_dir(&home.point).unwrap();
-            assert!(matches!(home.mount(40445), Err(Error::Io { .. })));
+            assert!(matches!(home.mount(40445, &RUNS), Err(Error::Io { .. })));
             assert!(!home.point.exists());
         }
     }
@@ -428,15 +455,15 @@ mod tests {
             point: dir.path().join("-dev"),
             share: "dev".into(),
         };
-        home.unmount();
+        home.unmount(&RUNS);
         fs::create_dir(&home.point).unwrap();
-        home.unmount();
+        home.unmount(&RUNS);
         assert!(!home.point.exists());
         fs::create_dir(&home.point).unwrap();
         fs::write(home.point.join(".hidden"), "kept").unwrap();
-        home.unmount();
+        home.unmount(&RUNS);
         assert!(home.point.join(".hidden").exists());
-        assert!(matches!(home.mount(40445), Err(Error::Occupied(_))));
+        assert!(matches!(home.mount(40445, &RUNS), Err(Error::Occupied(_))));
     }
 
     #[test]
@@ -447,7 +474,7 @@ mod tests {
             point: dir.path().to_owned(),
             share: "dev".into(),
         };
-        assert!(matches!(home.mount(40445), Err(Error::Occupied(_))));
+        assert!(matches!(home.mount(40445, &RUNS), Err(Error::Occupied(_))));
         assert_eq!(fs::read_to_string(dir.path().join("file")).unwrap(), "kept");
     }
 
@@ -471,19 +498,18 @@ mod tests {
         };
         let smb = smb();
         let mut mount = Mount::default();
-        mount.tick(None, true, &smb);
-        mount.tick(Some(home.clone()), false, &smb);
+        mount.tick(None, true, &smb, &RUNS);
+        mount.tick(Some(home.clone()), false, &smb, &RUNS);
         assert_eq!(mount.refused, None);
-        mount.tick(Some(home.clone()), true, &smb);
+        mount.tick(Some(home.clone()), true, &smb, &RUNS);
         let refused = mount.refused.clone().unwrap();
         assert!(refused.contains("holds files"), "{refused}");
         assert_eq!((&mount.held, mount.retry), (&None, None));
         // The same refusal next tick is the one already logged; a point that holds files is
         // tried again at once.
-        mount.tick(Some(home), true, &smb);
+        mount.tick(Some(home), true, &smb, &RUNS);
         assert_eq!(mount.refused, Some(refused));
         assert_eq!(mount.retry, None);
-        mount.unmount();
         assert_eq!(fs::read_to_string(dir.path().join("file")).unwrap(), "kept");
     }
 
@@ -497,7 +523,7 @@ mod tests {
             point: dir.path().join("dev"),
             share: "dev".into(),
         };
-        assert!(!home.mounted());
+        assert!(!home.mounted(&RUNS));
         let smb = smb();
         let mut mount = Mount {
             held: Some(home.clone()),
@@ -510,7 +536,7 @@ mod tests {
             thread::yield_now();
         }
         for _ in 0..3 {
-            mount.tick(Some(home.clone()), true, &smb);
+            mount.tick(Some(home.clone()), true, &smb, &RUNS);
             assert_eq!(mount.held, Some(home.clone()));
         }
         drop(connection);
@@ -518,7 +544,7 @@ mod tests {
             assert!(asked.elapsed() < Duration::from_secs(5));
             thread::yield_now();
         }
-        mount.tick(Some(home.clone()), true, &smb);
+        mount.tick(Some(home.clone()), true, &smb, &RUNS);
         assert_eq!(mount.held, None);
     }
 
@@ -532,6 +558,7 @@ mod tests {
                 sleep
             },
             Duration::from_millis(60),
+            &RUNS,
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
@@ -540,9 +567,46 @@ mod tests {
 
         let mut echo = Command::new("echo");
         echo.arg("listed");
-        let output = run(echo, Duration::from_secs(5)).unwrap();
+        let output = run(echo, Duration::from_secs(5), &RUNS).unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"listed\n");
+    }
+
+    #[test]
+    fn run_kills_a_command_once_ended_and_starts_none_after() {
+        let ended = Arc::new(AtomicBool::new(false));
+        let sleep = || {
+            let mut sleep = Command::new("sleep");
+            sleep.arg("10");
+            sleep
+        };
+        let ends = thread::spawn({
+            let ended = ended.clone();
+            move || {
+                thread::sleep(Duration::from_millis(30));
+                ended.store(true, Ordering::Relaxed);
+            }
+        });
+        let started = Instant::now();
+        let error = run(sleep(), Duration::from_secs(10), &ended).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(error.to_string(), "`sleep` was stopped");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        ends.join().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut touch = Command::new("touch");
+        touch.arg(dir.path().join("file"));
+        let error = run(touch, Duration::from_secs(5), &ended).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(!dir.path().join("file").exists());
+        // Nor does a mount make its point.
+        let home = Home {
+            point: dir.path().join("dev"),
+            share: "dev".into(),
+        };
+        assert!(matches!(home.mount(40445, &ended), Err(Error::Io { .. })));
+        assert!(!home.point.exists());
     }
 
     /// Output larger than a pipe holds is read while the command runs.
@@ -553,7 +617,7 @@ mod tests {
             "-c",
             "head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2",
         ]);
-        let output = run(yes, Duration::from_secs(5)).unwrap();
+        let output = run(yes, Duration::from_secs(5), &RUNS).unwrap();
         assert_eq!(
             (output.stdout.len(), output.stderr.len()),
             (300_000, 300_000)
@@ -567,7 +631,7 @@ mod tests {
         let mut shell = Command::new("sh");
         shell.args(["-c", "sleep 10 & echo started"]);
         let started = Instant::now();
-        let output = run(shell, Duration::from_millis(300)).unwrap();
+        let output = run(shell, Duration::from_millis(300), &RUNS).unwrap();
         assert!(output.status.success());
         assert!(started.elapsed() < Duration::from_secs(2));
     }

@@ -7,7 +7,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -27,7 +27,7 @@ use crate::forward::{self, Forward, Listen};
 use crate::home::{self, Home};
 use crate::reconcile::reconcile;
 use crate::stop::{self, End, Save};
-use crate::ticker::Ticker;
+use crate::ticker::{Handle, Ticker};
 use crate::{Error, chain, file, read, saved};
 
 /// How often the balloon's target is decided and the agent asked; a changed configuration file
@@ -35,11 +35,15 @@ use crate::{Error, chain, file, read, saved};
 const TICK: Duration = Duration::from_secs(2);
 /// How often the configuration file's stamp is compared.
 const WATCH: Duration = Duration::from_millis(250);
-/// How long a stop, or the end after the machine stopped, waits for a tick that is running.
-const ENDS: Duration = Duration::from_secs(2);
+/// How long a stop, or the end after the machine stopped, waits for what a tick is doing to the
+/// machine or the guest: longer than a connection waits for the guest (5 s), and than the
+/// agent's three answers at `TICK` each.
+const ENDS: Duration = Duration::from_secs(6);
 
-/// What a stop spends before `stop::stop`, on the tick and the home, leaves half of its limit.
-const _: () = assert!((ENDS.as_secs() + home::UNMOUNT.as_secs()) * 2 <= stop::LIMIT.as_secs());
+/// What a stop spends before `stop::stop`, on the tick and the home, leaves the save its time.
+const _: () = assert!(
+    ENDS.as_secs() + home::UNMOUNT.as_secs() + stop::SAVE.as_secs() < stop::LIMIT.as_secs()
+);
 
 /// Prints the plan of the candidate file against the running guest; fails when it is refused.
 pub fn plan(path: &Path) -> Result<ExitCode, Error> {
@@ -71,7 +75,7 @@ fn connect(machine: &Machine) -> io::Result<Agent<Connection>> {
     Ok(Agent::new(connection))
 }
 
-/// A running guest, as its ticks, its control socket and its stop hold it.
+/// A running guest's configuration, as its ticks, its control socket and its stop hold it.
 struct Guest {
     name: String,
     /// The configuration file.
@@ -79,25 +83,33 @@ struct Guest {
     /// The Mac user's home directory.
     home: PathBuf,
     host: Host,
-    machine: Machine,
     /// Locked for as long as a decision takes, never across a request, a command or a file, so
     /// no holder keeps another waiting.
     running: Mutex<Running>,
-    /// Set when the stop begins: a tick still running then leaves the home alone.
-    stopping: AtomicBool,
 }
 
-/// What the ticks hold for a running guest, on their own thread (`Ticker`).
+/// The ticks' step, on their own thread (`Ticker`): it watches the file and decides.
 ///
-/// A tick asks the guest, the other guests and macOS, and each may keep it waiting. The loop
-/// that waits for SIGTERM and for the machine's stop therefore makes no tick: it ends the ticks,
-/// waiting `ENDS` for one that is running, and goes on with or without what they hold.
-struct Ticks {
+/// A tick asks the other guests and reads files, and each may keep it waiting. The loop that
+/// waits for SIGTERM and for the machine's stop therefore makes no tick: it ends the ticker.
+struct Watch {
     guest: Arc<Guest>,
     /// The configuration file as last read.
     seen: Option<Stamp>,
     /// When the last tick was made.
     ticked: Option<Instant>,
+    started: Instant,
+}
+
+/// What the ticks act on: the machine, the guest's agent and what the hypervisor holds on the
+/// Mac for the guest. It is the ticker's state, so a tick reaches it one act at a time through
+/// the ticker's `Handle`, and not at all once the stop has ended the ticker.
+///
+/// Each act is bounded below `ENDS`, which is how long the end waits for one: a connection
+/// waits 5 s for the guest, each request to the agent `TICK` to be sent and to be answered, and
+/// the home's commands are killed at the end.
+struct Ticks {
+    machine: Arc<Machine>,
     agent: Option<Agent<Connection>>,
     /// The loopback listener carried to the guest's SMB server.
     smb: Forward,
@@ -110,7 +122,6 @@ struct Ticks {
     clipboard: Option<Clipboard>,
     /// The wall clock at the last exchange with the agent.
     exchanged: SystemTime,
-    started: Instant,
     /// The guest's input devices, which the windows write into; connected once they answer.
     input: Option<Arc<Mutex<Option<Connection>>>>,
 }
@@ -249,14 +260,14 @@ fn guest(
     let (sender, events) = mpsc::channel();
     let hardware = config.hardware(&host);
     let started = Instant::now();
-    let machine = start(
+    let machine = Arc::new(start(
         &config,
         &hardware,
         &reads,
         &writes,
         &sender,
         screens.clone(),
-    )?;
+    )?);
     drop((reads, writes));
     machine.set_memory(plan.memory);
     eprintln!(
@@ -285,24 +296,22 @@ fn guest(
         path: path.to_owned(),
         home,
         host,
-        machine,
         running: Mutex::new(Running {
             config: config.clone(),
             hardware,
             memory: plan.memory,
         }),
-        stopping: AtomicBool::new(false),
     });
     let smb = {
-        let guest = guest.clone();
+        let machine = machine.clone();
         forward::serve(
             Listen::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-            move || guest.machine.connect(445),
+            move || machine.connect(445),
         )
         .map_err(Error::Listen)?
     };
     let _control = {
-        let guest = guest.clone();
+        let (guest, machine) = (guest.clone(), machine.clone());
         control::serve(
             &config.control_socket(),
             &registry,
@@ -313,7 +322,7 @@ fn guest(
                     let _ = writeln!(stream, "{state}");
                 }
                 Request::Console => console.attach(stream),
-                Request::Connect { port } => carry(&guest.machine, port, &stream),
+                Request::Connect { port } => carry(&machine, port, &stream),
             },
         )
         .map_err(file(&config.control_socket()))?
@@ -338,32 +347,34 @@ fn guest(
             eprintln!("no pasteboard outside the login session: the clipboard is off");
             None
         }),
-        guest: guest.clone(),
-        seen,
-        ticked: None,
+        machine: machine.clone(),
         agent: None,
         smb,
         forwards: Vec::new(),
         usb: Vec::new(),
         mount: home::Mount::default(),
         exchanged: SystemTime::now(),
-        started,
         input,
     };
-    let ticker = Ticker::spawn(ticks, WATCH, Ticks::watch);
+    let mut watch = Watch {
+        guest: guest.clone(),
+        seen,
+        ticked: None,
+        started,
+    };
+    let ticker = Ticker::spawn(ticks, WATCH, move |ticks| watch.step(ticks));
     let event = events.recv();
-    guest.stopping.store(true, Ordering::Relaxed);
     let began = Instant::now();
     let ticks = ticker.end(ENDS);
     if ticks.is_none() {
         eprintln!(
-            "stopping: a tick has not ended after {:.0} s and is left behind",
+            "stopping: what a tick is doing has not ended after {:.0} s and is left behind",
             ENDS.as_secs_f32()
         );
     }
     let running = guest.running.lock().unwrap().clone();
     if let Some(home) = guest.mount(&running.config) {
-        home.unmount();
+        home.unmount(&AtomicBool::new(false));
         eprintln!(
             "stopping: home unmounted after {:.1} s",
             began.elapsed().as_secs_f32()
@@ -372,6 +383,7 @@ fn guest(
     Ok(match event {
         Ok(Event::Terminate) | Err(_) => Stopping {
             guest,
+            machine,
             ticks,
             events: &events,
             began,
@@ -404,13 +416,14 @@ impl Guest {
     }
 }
 
-impl Ticks {
+impl Watch {
     /// Makes a tick when one is due: `TICK` after the last, or when the configuration file
     /// changed.
-    fn watch(&mut self) {
+    fn step(&mut self, ticks: &Handle<Ticks>) {
         let due = self.ticked.is_none_or(|ticked| ticked.elapsed() >= TICK);
         if due || Stamp::of(&self.guest.path) != self.seen {
-            self.tick();
+            // `None`: the ticker is ended.
+            let _ = self.tick(ticks);
             self.ticked = Some(Instant::now());
         }
     }
@@ -438,38 +451,10 @@ impl Ticks {
         }
     }
 
-    /// Brings the guest's agent up to date (`Agent::exchange`) and returns whether it answered,
-    /// connecting first when there is no connection. The guest's notifications are shown on the
-    /// Mac. An agent that fails a request is disconnected, and the next tick connects again.
-    fn exchange(&mut self) -> bool {
-        let now = SystemTime::now();
-        let slept = agent::slept(self.exchanged, now, TICK);
-        self.exchanged = now;
-        if self.agent.is_none() {
-            self.agent = connect(&self.guest.machine).ok();
-        }
-        let Some(agent) = self.agent.as_mut() else {
-            return false;
-        };
-        match agent.exchange(now, slept, vz::power()) {
-            Ok(notifications) => {
-                for notification in &notifications {
-                    eprintln!("notification from `{}`", notification.app);
-                    vz::notify(notification);
-                }
-                true
-            }
-            // Whatever failed, the connection is of no further use.
-            Err(_) => {
-                self.agent = None;
-                false
-            }
-        }
-    }
-
     /// Applies the file and the peers to the running guest: the memory limit, the forwards, the
     /// USB disks, the agent's exchange, the input and clipboard connections, and the home.
-    fn tick(&mut self) {
+    /// `None` once the ticker is ended, with the acts that were left not made.
+    fn tick(&mut self, ticks: &Handle<Ticks>) -> Option<()> {
         let guest = self.guest.clone();
         let peers = guest.peers();
         self.reload(&peers);
@@ -492,12 +477,11 @@ impl Ticks {
                 running.config.usb.clone(),
             )
         };
-        self.forward(&forwards);
-        self.attach(&usb);
-
-        let connected = self.agent.is_some();
-        let answered = self.exchange();
-        if answered && !connected {
+        ticks.with(|ticks| ticks.forward(&forwards))?;
+        ticks.with(|ticks| ticks.attach(&usb))?;
+        let connected = ticks.with(Ticks::connect)?;
+        let answered = ticks.with(Ticks::exchange)?;
+        if answered && connected {
             eprintln!(
                 "the agent answered {:.1} s after the start",
                 self.started.elapsed().as_secs_f32()
@@ -506,37 +490,77 @@ impl Ticks {
         // The balloon's target is the limit, set on every tick: a target set before the guest's
         // balloon driver is up is not kept, and the stock balloon keeps what it takes in the
         // machine's footprint, so a lower target returns nothing to the Mac.
-        guest.machine.set_memory(limit);
+        ticks.with(|ticks| ticks.machine.set_memory(limit))?;
+        ticks.with(Ticks::input)?;
+        ticks.with(|ticks| {
+            if let Some(clipboard) = &mut ticks.clipboard {
+                clipboard.connect(&ticks.machine);
+            }
+        })?;
+        ticks.with(|held| {
+            held.mount.tick(wanted, answered, &held.smb, ticks.ended());
+        })
+    }
+}
 
+impl Ticks {
+    /// Connects to the guest's agent when there is no connection, and returns whether it did.
+    fn connect(&mut self) -> bool {
+        if self.agent.is_none() {
+            self.agent = connect(&self.machine).ok();
+            return self.agent.is_some();
+        }
+        false
+    }
+
+    /// Brings the guest's agent up to date (`Agent::exchange`) and returns whether it answered.
+    /// The guest's notifications are shown on the Mac. An agent that fails a request is
+    /// disconnected, and the next tick connects again.
+    fn exchange(&mut self) -> bool {
+        let now = SystemTime::now();
+        let slept = agent::slept(self.exchanged, now, TICK);
+        self.exchanged = now;
+        let Some(agent) = self.agent.as_mut() else {
+            return false;
+        };
+        match agent.exchange(now, slept, vz::power()) {
+            Ok(notifications) => {
+                for notification in &notifications {
+                    eprintln!("notification from `{}`", notification.app);
+                    vz::notify(notification);
+                }
+                true
+            }
+            // Whatever failed, the connection is of no further use.
+            Err(_) => {
+                self.agent = None;
+                false
+            }
+        }
+    }
+
+    /// Connects the guest's input devices to the windows when they are not.
+    fn input(&mut self) {
         if let Some(link) = &self.input
             && link.lock().unwrap().is_none()
-            && let Ok(connection) = guest.machine.connect(protocol::INPUT_PORT)
+            && let Ok(connection) = self.machine.connect(protocol::INPUT_PORT)
         {
             eprintln!("connected the guest's input devices");
             *link.lock().unwrap() = Some(connection);
-        }
-
-        if let Some(clipboard) = &mut self.clipboard {
-            clipboard.connect(&guest.machine);
-        }
-
-        if !guest.stopping.load(Ordering::Relaxed) {
-            self.mount.tick(wanted, answered, &self.smb);
         }
     }
 
     /// Listens for each forward in `wanted` and closes the others.
     fn forward(&mut self, wanted: &[config::Forward]) {
-        let guest = &self.guest;
+        let machine = &self.machine;
         reconcile(
             &mut self.forwards,
             wanted,
             |forward| {
-                let (guest, port) = (guest.clone(), forward.guest);
-                let listener = forward::serve(Listen::Tcp(forward.listen), move || {
-                    guest.machine.connect(port)
-                })
-                .map_err(|error| format!("forward `{forward}`: {error}"))?;
+                let (machine, port) = (machine.clone(), forward.guest);
+                let listener =
+                    forward::serve(Listen::Tcp(forward.listen), move || machine.connect(port))
+                        .map_err(|error| format!("forward `{forward}`: {error}"))?;
                 eprintln!("forward `{forward}` listens");
                 Ok(listener)
             },
@@ -546,7 +570,7 @@ impl Ticks {
 
     /// Attaches each USB disk in `wanted` and detaches the others.
     fn attach(&mut self, wanted: &[config::Usb]) {
-        let machine = &self.guest.machine;
+        let machine = &self.machine;
         reconcile(
             &mut self.usb,
             wanted,
@@ -570,7 +594,8 @@ impl Ticks {
 /// A guest during its stop.
 struct Stopping<'a> {
     guest: Arc<Guest>,
-    /// What the ticks held, when they ended in time.
+    machine: Arc<Machine>,
+    /// What the ticks acted on, when the ticker gave it back.
     ticks: Option<Ticks>,
     events: &'a Receiver<Event>,
     began: Instant,
@@ -608,7 +633,7 @@ impl stop::Guest for Stopping<'_> {
     fn sync(&mut self, wait: Duration) {
         let asked = Instant::now();
         let held = self.ticks.as_mut().and_then(|ticks| ticks.agent.take());
-        let agent = held.or_else(|| connect(&self.guest.machine).ok());
+        let agent = held.or_else(|| connect(&self.machine).ok());
         let answer = agent.map(|mut agent| {
             let wait = wait.max(Duration::from_millis(100));
             set_socket_timeout(agent.stream(), Timeout::Recv, Some(wait))?;
@@ -630,7 +655,7 @@ impl stop::Guest for Stopping<'_> {
         let Running {
             config, hardware, ..
         } = &self.running;
-        let machine = &self.guest.machine;
+        let machine = &self.machine;
         match machine.save(&config.saved_state(), limit) {
             Ok(()) => {
                 if let Err(error) = machine.stop() {
@@ -653,10 +678,7 @@ impl stop::Guest for Stopping<'_> {
     }
 
     fn power_off(&mut self) -> Result<(), String> {
-        self.guest
-            .machine
-            .request_stop()
-            .map_err(|error| chain(&error))
+        self.machine.request_stop().map_err(|error| chain(&error))
     }
 
     fn powered_off(&mut self, wait: Duration) -> bool {
@@ -667,7 +689,7 @@ impl stop::Guest for Stopping<'_> {
     }
 
     fn cut(&mut self) {
-        if let Err(error) = self.guest.machine.stop() {
+        if let Err(error) = self.machine.stop() {
             eprintln!("{}", chain(&error));
         }
     }

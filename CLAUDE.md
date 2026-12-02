@@ -36,11 +36,14 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
   1026 session clipboard, 445 the home over SMB; `[[forward]]` reaches any other port.
 - Stop (SIGTERM) ends within 50 s, because launchd caps `ExitTimeOut` at 60 s (the agent sets 60;
   without the key launchd allows 5 s) and then sends SIGKILL. The thread that waits for SIGTERM
-  and for the machine's stop does nothing else: the ticks, which ask the guest, the other guests
-  and macOS and may be kept waiting by any of them, run on a thread of their own (`Ticker`). A
-  stop ends them, waiting 2 s for a tick that is running, and goes on without one that has not
-  returned (with a new connection to the agent). `Running` is locked only for a decision, never
-  across a request, a command or a file. The home is unmounted, within 20 s. If the file's
+  and for the machine's stop does nothing else. The ticks run on a thread of their own
+  (`ticker::Ticker`), and what they act on (the machine, the agent's connection, the forwards,
+  the home's mount) is the ticker's state: a tick reaches it one act at a time through the
+  ticker's `Handle`. The stop ends the ticker, which takes the state away: no act begins after
+  that, the home's command that is running is killed, and the end waits up to 6 s for any other
+  act (a connection waits 5 s for the guest, the agent 2 s per answer). A tick kept waiting
+  outside an act, by a peer or a file, is not waited for and has nothing left to act on.
+  `Running` is locked only for a decision, never across a request, a command or a file. The home is unmounted, within 20 s. If the file's
   hardware matches the running machine, and the machine has neither nested virtualization nor a
   display (`plan::unsaved`), the guest is synced and its state saved; the state is restored once, only if the hardware
   record and the disk's inode, size and mtime match (`Saved::restores`). Otherwise the power

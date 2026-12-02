@@ -8,7 +8,7 @@ use hypervisor_core::plan::Unsaved;
 /// lowers larger values to 60), and a SIGKILL cuts the guest's power.
 pub const LIMIT: Duration = Duration::from_secs(50);
 /// Of `LIMIT`, what is kept for the save after the sync.
-const SAVE: Duration = Duration::from_secs(15);
+pub const SAVE: Duration = Duration::from_secs(15);
 /// Of `LIMIT`, what is kept after a save that did not finish, to log it and exit.
 const EXIT: Duration = Duration::from_secs(1);
 /// Of `LIMIT`, what is kept after a guest that did not power off, for its sync and the forced
