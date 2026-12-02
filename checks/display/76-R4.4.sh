@@ -1,7 +1,7 @@
 #!/bin/bash
 # requirement: R4.4
 # needs: A
-# threshold: Firefox under niri composites with hardware WebRender: its window's layer manager is `WebRender`, not `WebRender (Software)`, and its adapter names zink on Venus
+# threshold: Firefox under niri composites with hardware WebRender: its window's layer manager is `WebRender`, not `WebRender (Software)`, and its adapter names virgl
 # checkpoint: C5
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -24,4 +24,4 @@ SCRIPT
 echo "$answer"
 value=$(echo "$answer" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p' | tail -1)
 measured "${value:-no answer from Firefox}"
-case "$value" in "WebRender; "*zink*Venus*) ;; *) exit 1 ;; esac
+case "$value" in "WebRender; "*virgl*) ;; *) exit 1 ;; esac
