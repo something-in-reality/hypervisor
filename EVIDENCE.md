@@ -597,7 +597,7 @@ owner's guest and other agents' builds (load average about 20).
 ## N. KVM inside a guest (nested virtualization), measured 2026-12-02
 
 Check 68 on a scratch guest (9 vCPUs, 2 GiB) with `nested_virtualization = true` and the image
-variant `nix/scratch-nested.nix`, holding the Mac lock (no other scratch guest; `dev` running
+variant (since removed), holding the Mac lock (no other scratch guest; `dev` running
 belmont's release gate, Mac load average 15 to 18). The inner VM: `-machine virt -accel
 kvm -cpu host -smp 2 -m 512` (QEMU 11.1), the scratch guest's own kernel booted directly with a busybox
 initrd, virtio-blk (`cache=none`) and a virtio console. Times in seconds, by the inner clock for the
@@ -799,7 +799,7 @@ Mac's unified log, read only.
   request, and has no setting in the 27.0 SDK. The block layer takes at most 4 GiB less a sector
   from `discard_max_bytes`; 0 refuses every discard.
 - **Reproduced, and the disk was intact** (scratch guest, the hypervisor of 23:50 Dec 1 with
-  caching `automatic`, synchronization `full`, `checks/63-trim.sh`). After two online resizes and
+  caching `automatic`, synchronization `full`; the check, since removed, filled a 64 GiB root with known files and trimmed it under load). After two online resizes and
   before any discard, the guest logged `iget: checksum invalid` (inode #53553) and `Bad message`,
   and 8 store files it never writes read differently after a cache drop. The disk, attached to
   another guest with its journal replayed, passed `e2fsck -fn`, and the 8 files matched the image
