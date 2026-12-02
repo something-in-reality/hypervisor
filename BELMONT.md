@@ -1,11 +1,7 @@
 # What belmont keeps and deletes
 
-> **Pin: `41832b0` on `main`** (2026-12-02 00:20 AEDT), or any later commit of `main` unless a
-> dated line here says the interface changed. The repository has no remote: pin it as
-> `git+file:///home/dyl/code/hypervisor?rev=<commit>` (on the Mac the same tree is
-> `/Users/dyl/code/hypervisor`). The harness's checks for reach, home, shares, saved state, live
-> changes and `/dev/kvm` pass on the Mac (the log has the output), and the installed app booted a
-> clone of `dev`'s disk to its login prompt.
+> **Pin: `a0eff34` on `main`**, or any later commit of `main` unless a dated line here says the
+> interface changed: `github:something-in-reality/hypervisor?rev=<commit>`.
 >
 > Interface changes since the first draft, newest first:
 > - 2026-12-02 14:15: one change for belmont's Mac module, and guest module changes. launchd

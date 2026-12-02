@@ -1,6 +1,6 @@
-# The scratch guest the harness boots: root with an empty password on the serial console and on
-# vsock sshd, the user `scratch` whose home the Mac mounts and whose headless Wayland session holds
-# the clipboard, and the tools the checks run.
+# A scratch guest for short runs on the Mac: root with an empty password on the serial console and
+# on vsock sshd, the user `scratch` whose home the Mac mounts and whose headless Wayland session
+# holds the clipboard.
 #
 # `system.build.image` is `disk.raw`, a GPT disk systemd-repart writes in the build sandbox: an ESP
 # with systemd-boot at the fallback path, one entry, the kernel and the initrd, and an ext4 root

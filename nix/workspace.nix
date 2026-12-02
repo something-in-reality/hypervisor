@@ -1,5 +1,5 @@
-# The Cargo workspace through crane: the Mac's `hypervisor` and `hypervisor-test`, the guest's
-# `hypervisor-agent`, the scratch image, and the dev shell.
+# The Cargo workspace through crane: the Mac's `hypervisor`, the guest's `hypervisor-agent`, the
+# scratch guest's image, and the dev shell.
 {
   self,
   lib,
@@ -46,7 +46,6 @@ in
       default = app.package;
       hypervisor = app.package;
       hypervisor-install = app.install;
-      hypervisor-test = binary "hypervisor-test";
     }
     // lib.optionalAttrs hostPlatform.isLinux {
       hypervisor-agent = binary "hypervisor-agent";

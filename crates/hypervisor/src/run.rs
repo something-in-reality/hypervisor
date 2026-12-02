@@ -40,24 +40,12 @@ const FORCE: Duration = Duration::from_secs(5);
 /// How long the agent has to write the guest's dirty data.
 const SYNC: Duration = Duration::from_secs(30);
 
-/// The Mac's limits; `HYPERVISOR_TEST_HOST_MEMORY` replaces its memory, for the harness.
-fn host() -> Host {
-    let mut host = vz::host();
-    if let Some(memory) = std::env::var("HYPERVISOR_TEST_HOST_MEMORY")
-        .ok()
-        .and_then(|text| text.parse().ok())
-    {
-        host.memory = memory;
-    }
-    host
-}
-
 /// Prints the plan of the candidate file against the running guest; fails when it is refused.
 pub fn plan(path: &Path) -> Result<ExitCode, Error> {
     let (candidate, home) = read(path)?;
     let running = control::state(&candidate.control_socket());
     let peers = control::peers(&config::running(&home), &candidate.name);
-    let plan = plan::plan(running.as_ref(), &candidate, &host(), &peers);
+    let plan = plan::plan(running.as_ref(), &candidate, &vz::host(), &peers);
     print!("{plan}");
     Ok(if plan.refused() {
         ExitCode::FAILURE
@@ -256,7 +244,7 @@ pub fn run(path: &Path) -> Result<ExitCode, Error> {
 fn guest(path: &Path, screens: Option<Screens>) -> Result<ExitCode, Error> {
     let (config, home) = read(path)?;
     let seen = stamp(path);
-    let host = host();
+    let host = vz::host();
     if control::state(&config.control_socket()).is_some() {
         return Err(Error::Runs(config.name));
     }
@@ -501,10 +489,7 @@ impl Guest {
             if let ToHost::Notifications(notifications) = agent.ask(&ToGuest::Notifications)? {
                 for notification in &notifications {
                     eprintln!("notification from `{}`", notification.app);
-                    // Scratch guests' notifications are logged only: the permission is the owner's.
-                    if std::env::var_os("HYPERVISOR_TEST_NO_NOTIFICATIONS").is_none() {
-                        vz::notify(notification);
-                    }
+                    vz::notify(notification);
                 }
             }
             agent.ask(&ToGuest::Memory)

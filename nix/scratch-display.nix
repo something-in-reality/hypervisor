@@ -5,7 +5,7 @@
   imports = [ ./scratch-gpu.nix ];
 
   # niri renders with llvmpipe: the guest has Vulkan (Venus) but no GL on the GPU, as the Mac's
-  # renderer exports no dma-buf (EVIDENCE §J), and niri otherwise refuses software EGL.
+  # renderer exports no dma-buf, and niri otherwise refuses software EGL.
   programs.niri = {
     enable = true;
     package = pkgs.niri.overrideAttrs (old: {

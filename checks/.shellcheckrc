@@ -1,3 +1,0 @@
-# lib.sh is sourced from the directory of each check.
-source-path=SCRIPTDIR
-external-sources=true

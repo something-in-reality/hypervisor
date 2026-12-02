@@ -48,18 +48,14 @@ pub struct Pasteboard {
 }
 
 impl Pasteboard {
-    /// The general pasteboard, or the one named `name`; `None` outside the login session, where
-    /// there is no pasteboard. `changed` is called on the pasteboard's thread with the kinds it
+    /// The general pasteboard; `None` outside the login session, where there is no pasteboard. `changed` is called on the pasteboard's thread with the kinds it
     /// holds each time another process changes it; a change written through `write` is not
     /// reported.
-    pub fn open(
-        name: Option<String>,
-        changed: impl Fn(Vec<Kind>) + Send + 'static,
-    ) -> Option<Pasteboard> {
+    pub fn open(changed: impl Fn(Vec<Kind>) + Send + 'static) -> Option<Pasteboard> {
         let (requests, queue) = mpsc::channel();
         let (opened, open) = mpsc::channel();
         thread::spawn(move || {
-            let Some(pasteboard) = pasteboard(name.as_deref()) else {
+            let Some(pasteboard) = pasteboard() else {
                 let _ = opened.send(false);
                 return;
             };
@@ -117,21 +113,14 @@ impl Pasteboard {
     }
 }
 
-/// The general pasteboard, or the named one; AppKit gives none outside the login session.
+/// The general pasteboard; AppKit gives none outside the login session.
 #[expect(
     unsafe_code,
-    reason = "NSPasteboard's class methods, whose nil result outside the login session the \
+    reason = "NSPasteboard's class method, whose nil result outside the login session the \
               bindings' non-optional return type does not allow for"
 )]
-fn pasteboard(name: Option<&str>) -> Option<Retained<NSPasteboard>> {
-    unsafe {
-        match name {
-            Some(name) => {
-                msg_send![NSPasteboard::class(), pasteboardWithName: &*NSString::from_str(name)]
-            }
-            None => msg_send![NSPasteboard::class(), generalPasteboard],
-        }
-    }
+fn pasteboard() -> Option<Retained<NSPasteboard>> {
+    unsafe { msg_send![NSPasteboard::class(), generalPasteboard] }
 }
 
 /// AppKit's type for a kind.

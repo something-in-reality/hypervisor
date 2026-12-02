@@ -131,7 +131,7 @@ fn path(path: &Path, read_only: bool) -> String {
 
 /// Plans `candidate` against the running guest, or against none.
 ///
-/// Rules (EVIDENCE.md §A): `name` refused; `memory` live, reduced when the peers leave less, at
+/// Rules: `name` refused; `memory` live, reduced when the peers leave less, at
 /// restart above the running machine's memory, refused at a start that leaves less than
 /// `memory::MINIMUM`; `home` live; `directory`, `disk_size`, `sound` and `share` at restart.
 /// Lines are ordered refused, then live, then at restart, each in configuration order.
@@ -578,7 +578,7 @@ mod tests {
         );
     }
 
-    /// SPEC R8.2, with `home` for the share.
+    /// The example of every effect, with `home` for the share.
     #[test]
     fn memory_home_and_sound() {
         let plan = change(

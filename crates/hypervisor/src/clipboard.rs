@@ -43,12 +43,11 @@ fn mime(kind: Kind) -> &'static str {
 }
 
 impl Clipboard {
-    /// Watches the general pasteboard, or the one `HYPERVISOR_TEST_PASTEBOARD` names, for the
-    /// harness; `None` outside the login session, which has the pasteboard.
+    /// Watches the general pasteboard; `None` outside the login session, which has the
+    /// pasteboard.
     pub fn new(home: &Path) -> Option<Clipboard> {
-        let name = std::env::var("HYPERVISOR_TEST_PASTEBOARD").ok();
         let owner = Arc::new(OnceLock::<Weak<Mac>>::new());
-        let pasteboard = Pasteboard::open(name, {
+        let pasteboard = Pasteboard::open({
             let owner = Arc::clone(&owner);
             move |kinds| {
                 if let Some(mac) = owner.get().and_then(Weak::upgrade) {

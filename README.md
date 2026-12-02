@@ -10,7 +10,7 @@ side. The owner logs in to macOS and is in the guest seconds later, where he lef
 
 ## What living in the guest means
 
-Each item below is a numbered requirement with an acceptance check in [SPEC.md](SPEC.md).
+What each item means for the code is in its rustdoc.
 
 - **Reach**: ssh in milliseconds over a direct host↔guest socket (virtio-vsock), independent of
   anything else running in the guest and of the network; a serial console when the session is down.
@@ -31,7 +31,7 @@ Each item below is a numbered requirement with an acceptance check in [SPEC.md](
 
 ## How it is used
 
-One TOML file per guest (schema in SPEC.md):
+One TOML file per guest (the keys are `Config`'s rustdoc; BELMONT.md lists them):
 
 ```toml
 name = "work"
@@ -79,10 +79,7 @@ the agent, the home export and, in a Wayland session, the clipboard, each on vir
 
 ## Development
 
-`nix develop` gives the toolchain. `cargo test` runs the portable crates' tests on Linux, and
-`cargo check -p vz -p hypervisor --target aarch64-apple-darwin` type-checks the Mac-only code
-there. On the Mac, `hypervisor-test run [CHECK…]` boots a scratch guest and runs the acceptance
-checks in `checks/`.
+CLAUDE.md has the layout, the invariants, and how to build, test and run a scratch guest.
 
 ## Boundaries
 
@@ -102,13 +99,7 @@ checks in `checks/`.
 - It uses only public Virtualization.framework and AppKit APIs.
 - Reaching a guest uses no network, so it never triggers the Local Network prompt.
 
-## Files
-
-- [SPEC.md](SPEC.md): the requirements, decisions, architecture and checkpoints.
-- [EVIDENCE.md](EVIDENCE.md): the SDK facts and probe results they rest on.
-- [BELMONT.md](BELMONT.md): what belmont does per guest, and what it can delete.
-
-Status: everything but the display, live shares and the camera is implemented; SPEC.md's
-checkpoints say what is open.
+BELMONT.md is what belmont does per guest. Everything but the display, live shares and the camera
+is implemented.
 
 Licensed under the [MIT license](LICENSE-MIT).
