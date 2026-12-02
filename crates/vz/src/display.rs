@@ -374,7 +374,10 @@ impl Screens {
         let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
         unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&shown)) };
         let screens = self.clone();
-        let copied = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+        let copied = RcBlock::new(move |commands: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            if let Some(error) = unsafe { commands.as_ref() }.error() {
+                eprintln!("display {index}: Metal: {}", crate::message(&error));
+            }
             screens.0.screens[index].done();
         });
         unsafe { commands.addCompletedHandler(RcBlock::as_ptr(&copied)) };

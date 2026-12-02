@@ -8,7 +8,7 @@
 
 wait_for 60 guest "ls /run/user/1000/niri.*.sock" >/dev/null 2>&1 || true
 guest "runuser -u scratch -- mkdir -p /tmp/firefox"
-guest "NIRI_SOCKET=\$(ls /run/user/1000/niri.*.sock | head -1) runuser -u scratch -- niri msg action spawn -- firefox --marionette --profile /tmp/firefox about:support"
+guest "NIRI_SOCKET=\$(ls /run/user/1000/niri.*.sock | head -1) runuser -u scratch -- niri msg action spawn -- firefox --marionette --remote-allow-system-access --profile /tmp/firefox about:support"
 wait_for 60 guest "bash -c 'exec 3<>/dev/tcp/127.0.0.1/2828'" 2>/dev/null || true
 sleep 10
 # Marionette: length-prefixed JSON; the script runs in the browser's chrome context.
