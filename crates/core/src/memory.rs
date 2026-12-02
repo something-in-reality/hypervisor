@@ -25,6 +25,12 @@ pub fn effective(limit: Option<u64>, ceiling: u64, host_memory: u64, peers: &[Pe
     limit.unwrap_or(ceiling).min(ceiling).min(free)
 }
 
+/// A running guest's limit: its effective limit, and never less than `MINIMUM`, which a guest
+/// keeps whatever its peers hold.
+pub fn running(limit: Option<u64>, ceiling: u64, host_memory: u64, peers: &[Peer]) -> u64 {
+    effective(limit, ceiling, host_memory, peers).max(MINIMUM)
+}
+
 /// The guest's `/proc/meminfo`, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestMemory {
@@ -64,5 +70,15 @@ mod tests {
         );
         let peers = [peer("a", 12 * GIB), peer("b", 12 * GIB)];
         assert_eq!(effective(Some(8 * GIB), ceiling, host, &peers), 0);
+    }
+
+    #[test]
+    fn a_running_guest_keeps_the_minimum() {
+        let (ceiling, host) = (18 * GIB, 24 * GIB);
+        assert_eq!(running(Some(8 * GIB), ceiling, host, &[]), 8 * GIB);
+        let peers = [peer("a", 12 * GIB), peer("b", 9 * GIB)];
+        assert_eq!(effective(Some(8 * GIB), ceiling, host, &peers), GIB);
+        assert_eq!(running(Some(8 * GIB), ceiling, host, &peers), MINIMUM);
+        assert_eq!(running(Some(GIB), ceiling, host, &[]), MINIMUM);
     }
 }

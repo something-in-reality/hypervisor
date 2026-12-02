@@ -131,10 +131,17 @@ fn path(path: &Path, read_only: bool) -> String {
 
 /// Plans `candidate` against the running guest, or against none.
 ///
-/// Rules: `name` refused; `memory` live, reduced when the peers leave less, at
-/// restart above the running machine's memory, refused at a start that leaves less than
-/// `memory::MINIMUM`; `home` live; `directory`, `disk_size`, `sound` and `share` at restart.
-/// Lines are ordered refused, then live, then at restart, each in configuration order.
+/// With no guest running the plan is the start, refused when the peers leave the guest less than
+/// `memory::MINIMUM`. Against a running guest each property that differs is one change: what the
+/// machine is built from (`Hardware`, the directory, the disk's size) takes effect at restart,
+/// what the hypervisor holds beside the machine (the home's mount, forwards, USB disks) live, and
+/// the name, which identifies the guest, never.
+///
+/// Memory is live up to the running machine's size and at restart above it. A limit the peers
+/// leave less than is `Reduced` to what they leave, and never below `memory::MINIMUM`, which is
+/// what the hypervisor's tick applies (`memory::running`).
+///
+/// Changes are ordered refused, then live, then at restart, each in configuration order.
 pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &[Peer]) -> Plan {
     let limit = candidate.memory.map(|Bytes(bytes)| bytes);
     let ceiling = candidate.hardware(host).memory;
@@ -177,6 +184,12 @@ pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &
     };
     let (was, is) = (&running.config, candidate);
     let machine = running.hardware.memory;
+    // A running guest keeps at least the minimum, as the tick applies it.
+    let limit_among = |peers: &[Peer]| memory::running(limit, ceiling, host.memory, peers);
+    let memory = limit_among(peers);
+    let reduced = (limit.is_some() && memory < limit_among(&[]))
+        .then_some(holder)
+        .flatten();
     // Old value, new value and effect. A guest the peers reduce shows what it asks for against
     // what it gets, for as long as it is reduced.
     let memory_row = match reduced {
@@ -530,6 +543,26 @@ mod tests {
         assert_eq!(
             plan.to_string(),
             "memory 8GiB -> 4GiB reduced: first holds 12GiB\n"
+        );
+    }
+
+    #[test]
+    fn a_running_guest_is_reduced_to_the_minimum_at_least() {
+        let was = running("memory = \"8GiB\"", 8);
+        let peers = [peer("first", 15)];
+        let plan = plan(Some(&was), &config("memory = \"8GiB\""), &HOST, &peers);
+        assert_eq!(
+            plan.to_string(),
+            "memory 8GiB -> 2GiB reduced: first holds 15GiB\n"
+        );
+        assert_eq!(plan.memory, 2 * GIB);
+        assert!(!plan.refused());
+        // Running at the minimum already: the reduction still shows, and nothing is refused.
+        let was = running("memory = \"8GiB\"", 2);
+        let plan = super::plan(Some(&was), &config("memory = \"8GiB\""), &HOST, &peers);
+        assert_eq!(
+            plan.to_string(),
+            "memory 8GiB -> 2GiB reduced: first holds 15GiB\n"
         );
     }
 

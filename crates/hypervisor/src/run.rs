@@ -482,13 +482,12 @@ impl Guest {
         let (limit, wanted, point, forwards, usb) = {
             let mut running = self.running.lock().unwrap();
             let peers = control::peers(&config::running(&self.home), &running.config.name);
-            let limit = memory::effective(
+            let limit = memory::running(
                 running.config.memory.map(|Bytes(bytes)| bytes),
                 running.hardware.memory,
                 self.host.memory,
                 &peers,
-            )
-            .max(memory::MINIMUM);
+            );
             if limit != running.memory {
                 eprintln!("memory {} -> {}", Bytes(running.memory), Bytes(limit));
                 running.memory = limit;
