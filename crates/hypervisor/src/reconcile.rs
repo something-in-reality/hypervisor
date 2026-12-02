@@ -3,8 +3,9 @@
 /// Brings `held` to `wanted`: closes each value whose key is no longer wanted and opens each
 /// wanted key that is not open, keeping `held` in the order keys were first wanted.
 ///
-/// A key that failed to open stays in `held` with its error and is opened again on every call;
-/// the error is logged to standard error when it differs from the one the key already holds.
+/// A key that failed to open stays in `held` with its error and is opened again on every call,
+/// once however often `wanted` lists it; the error is logged to standard error when it differs
+/// from the one the key already holds.
 pub fn reconcile<K: PartialEq + Clone, V>(
     held: &mut Vec<(K, Result<V, String>)>,
     wanted: &[K],
@@ -18,11 +19,10 @@ pub fn reconcile<K: PartialEq + Clone, V>(
     gone.into_iter()
         .filter_map(|(_, value)| value.ok())
         .for_each(&mut close);
-    for key in wanted {
+    for (at, key) in wanted.iter().enumerate() {
         let index = held.iter().position(|(held, _)| held == key);
-        if let Some(index) = index
-            && held[index].1.is_ok()
-        {
+        let is_open = index.is_some_and(|index| held[index].1.is_ok());
+        if is_open || wanted[..at].contains(key) {
             continue;
         }
         let opened = open(key);
@@ -41,6 +41,8 @@ pub fn reconcile<K: PartialEq + Clone, V>(
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     type Held = Vec<(u32, Result<String, String>)>;
@@ -106,5 +108,48 @@ mod tests {
         step(&mut held, &[1], |_| Some("busy".to_owned()));
         assert_eq!(step(&mut held, &[], |_| None), (vec![], vec![]));
         assert_eq!(held, []);
+    }
+
+    proptest! {
+        /// Over any sequence of wanted lists in which the keys of `failing` do not open: `held`
+        /// is the wanted keys, each once, the old ones first; exactly the missing and the failed
+        /// are opened; exactly the open ones no longer wanted are closed.
+        #[test]
+        fn held_follows_wanted(
+            steps in proptest::collection::vec(proptest::collection::vec(0u32..6, 0..6), 1..6),
+            failing in proptest::collection::vec(0u32..6, 0..3),
+        ) {
+            let mut held = Held::new();
+            for wanted in steps {
+                let before = held.clone();
+                let open_before =
+                    |key: &u32| before.iter().any(|(held, value)| held == key && value.is_ok());
+                let fail = |key: u32| failing.contains(&key).then(|| "busy".to_owned());
+                let (opened, closed) = step(&mut held, &wanted, fail);
+
+                let mut distinct = Vec::new();
+                for key in &wanted {
+                    if !distinct.contains(key) {
+                        distinct.push(*key);
+                    }
+                }
+                let kept = before.iter().map(|(key, _)| *key).filter(|key| wanted.contains(key));
+                let new = distinct.iter().copied().filter(|key| !before.iter().any(|(held, _)| held == key));
+                let keys: Vec<u32> = held.iter().map(|(key, _)| *key).collect();
+                prop_assert_eq!(keys, kept.chain(new).collect::<Vec<_>>());
+                for (key, value) in &held {
+                    prop_assert_eq!(value.is_err(), failing.contains(key));
+                }
+                let missing: Vec<u32> =
+                    distinct.iter().copied().filter(|key| !open_before(key)).collect();
+                prop_assert_eq!(opened, missing);
+                let gone: Vec<String> = before
+                    .iter()
+                    .filter(|(key, value)| value.is_ok() && !wanted.contains(key))
+                    .map(|(key, _)| key.to_string())
+                    .collect();
+                prop_assert_eq!(closed, gone);
+            }
+        }
     }
 }
