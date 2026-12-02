@@ -15,6 +15,11 @@ job_stopped() {
   ! launchctl print "$target" 2>/dev/null | grep -q '^[[:space:]]*pid = '
 }
 
+# Whether no process has the guest's disk open.
+disk_free() {
+  ! lsof -t "$DIR/disk.raw" >/dev/null 2>&1
+}
+
 # Whether the launchd job is gone.
 job_unloaded() {
   ! launchctl print "$target" >/dev/null 2>&1
@@ -54,6 +59,9 @@ EOF
   fi
   launchctl bootout "$target" 2>/dev/null || true
   wait_for 30 job_unloaded || true
+  # The next run starts only once no process holds the disk: a label can be gone while the
+  # framework's VM process of a stopped run still tears down.
+  wait_for 60 disk_free || true
   results="$results run $i: home $home, stopped after ${answered} ms;"
   if [ "$home" = none ] || [ "$answered" = none ]; then passed=no; fi
 done
