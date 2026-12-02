@@ -482,6 +482,10 @@ impl Screens {
         let Some(image) = cursor_image(&pixels) else {
             return;
         };
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| {
+            eprintln!("display {scanout}: the guest's pointer image arrived, hot spot {hot:?}")
+        });
         let shown = Shown::Image(CursorImage(image), hot);
         DispatchQueue::main().exec_async(move || {
             VIEWS.with_borrow(|views| {

@@ -1,7 +1,8 @@
 # niri on virtio-gpu's cursor plane. Linux shows a para-virtualized driver's cursor plane only to
-# clients that set `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT` and the plane's hotspot, which Smithay
-# does with this patch; the driver hands the image and hotspot to the Mac, whose own cursor then
-# is the guest's pointer.
+# clients that set `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT` and the plane's hot spot. With these
+# patches a cursor element's kind carries its hot spot (Smithay's `Kind::CursorWithHotspot`), niri
+# gives it, and the driver hands image and hot spot to the Mac, whose own cursor then is the
+# guest's pointer.
 {
   niri,
   runCommand,
