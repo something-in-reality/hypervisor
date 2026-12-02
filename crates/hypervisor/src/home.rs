@@ -44,7 +44,7 @@ pub enum Error {
 /// How long the next mount waits after a mount ended with `result`: after a timeout, as when
 /// macOS waits for the owner to allow access to network volumes, 60 s, and 5 minutes when the
 /// mount before had `waited` too. `None`, the next mount may start at once.
-pub fn backoff(result: &Result<(), Error>, waited: bool) -> Option<Duration> {
+fn backoff(result: &Result<(), Error>, waited: bool) -> Option<Duration> {
     match (result, waited) {
         (Err(Error::TimedOut(_)), false) => Some(BACKOFF[0]),
         (Err(Error::TimedOut(_)), true) => Some(BACKOFF[1]),
@@ -54,7 +54,7 @@ pub fn backoff(result: &Result<(), Error>, waited: bool) -> Option<Duration> {
 
 /// What a tick does with the guest's home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Step {
+enum Step {
     Keep,
     Mount,
     /// Unmount the mount this run made: the configuration no longer wants it, or the Mac no
@@ -64,7 +64,7 @@ pub enum Step {
 
 /// The tick's step, from whether the configuration wants the home, whether this run holds a
 /// mount (`Some`) and whether the Mac lists it, and whether a mount may start now.
-pub fn step(wanted: bool, held: Option<bool>, ready: bool) -> Step {
+fn step(wanted: bool, held: Option<bool>, ready: bool) -> Step {
     match (wanted, held) {
         (false, Some(_)) | (true, Some(false)) => Step::Unmount,
         (true, None) if ready => Step::Mount,
@@ -72,7 +72,78 @@ pub fn step(wanted: bool, held: Option<bool>, ready: bool) -> Step {
     }
 }
 
+/// The guest's home as one run holds it, from tick to tick.
+#[derive(Default)]
+pub struct Mount {
+    /// The mount this run made.
+    held: Option<Home>,
+    /// The last failure to mount, logged once until it changes.
+    refused: Option<String>,
+    /// After a mount timed out, when the next may start.
+    retry: Option<Instant>,
+}
+
+impl Mount {
+    /// Brings the mount to `wanted`, the home the configuration asks for, logging what changes.
+    ///
+    /// The home is mounted through the SMB forward at `port` once the guest's agent has
+    /// `answered`, and not while a mount that timed out backs off (`backoff`). A mount the Mac
+    /// no longer lists, as after the guest's smbd restarted, is unmounted, and the next tick
+    /// mounts it again.
+    pub fn tick(&mut self, wanted: Option<Home>, answered: bool, port: Option<u16>) {
+        if wanted.is_none() {
+            self.retry = None;
+        }
+        let waiting = self.retry.is_some_and(|next| Instant::now() < next);
+        let listed = self.held.as_ref().map(Home::mounted);
+        match step(wanted.is_some(), listed, answered && !waiting) {
+            Step::Keep => {}
+            Step::Unmount => {
+                if let Some(home) = &wanted {
+                    eprintln!(
+                        "the guest's home at `{}` is no longer mounted",
+                        home.point.display()
+                    );
+                }
+                self.unmount();
+            }
+            Step::Mount => {
+                if let (Some(home), Some(port)) = (wanted, port) {
+                    self.mount(home, port);
+                }
+            }
+        }
+    }
+
+    fn mount(&mut self, home: Home, port: u16) {
+        let result = home.mount(port);
+        self.retry = backoff(&result, self.retry.is_some()).map(|wait| Instant::now() + wait);
+        match result {
+            Ok(()) => {
+                eprintln!("mounted the guest's home at `{}`", home.point.display());
+                self.held = Some(home);
+                self.refused = None;
+            }
+            Err(error) => {
+                let message = crate::chain(&error);
+                if self.refused.as_ref() != Some(&message) {
+                    eprintln!("{message}");
+                    self.refused = Some(message);
+                }
+            }
+        }
+    }
+
+    /// Unmounts the mount this run made.
+    pub fn unmount(&mut self) {
+        if let Some(home) = self.held.take() {
+            home.unmount();
+        }
+    }
+}
+
 /// The mount of the guest's home at a mount point on the Mac.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Home {
     /// `~/<name>`
     pub point: PathBuf,
@@ -287,6 +358,32 @@ mod tests {
             share: "dev".into(),
         };
         assert!(matches!(home.mount(40445), Err(Error::Occupied(_))));
+        assert_eq!(fs::read_to_string(dir.path().join("file")).unwrap(), "kept");
+    }
+
+    #[test]
+    fn a_tick_mounts_once_the_guest_answers_and_holds_a_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file"), "kept").unwrap();
+        let home = Home {
+            point: dir.path().to_owned(),
+            share: "dev".into(),
+        };
+        let mut mount = Mount::default();
+        mount.tick(None, true, Some(40445));
+        mount.tick(Some(home.clone()), false, Some(40445));
+        mount.tick(Some(home.clone()), true, None);
+        assert_eq!(mount.refused, None);
+        mount.tick(Some(home.clone()), true, Some(40445));
+        let refused = mount.refused.clone().unwrap();
+        assert!(refused.contains("holds files"), "{refused}");
+        assert_eq!((&mount.held, mount.retry), (&None, None));
+        // The same refusal next tick is the one already logged; a point that holds files is
+        // tried again at once.
+        mount.tick(Some(home), true, Some(40445));
+        assert_eq!(mount.refused, Some(refused));
+        assert_eq!(mount.retry, None);
+        mount.unmount();
         assert_eq!(fs::read_to_string(dir.path().join("file")).unwrap(), "kept");
     }
 

@@ -1,7 +1,7 @@
 //! `hypervisor run`: one guest from start to stop, and `hypervisor plan`.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -9,38 +9,30 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use hypervisor_core::config::{self, Bytes, Config, Hardware, Host};
 use hypervisor_core::memory;
-use hypervisor_core::plan::{self, Running, Saved, Stamp};
-use hypervisor_core::protocol::{self, Power, ToGuest, ToHost};
+use hypervisor_core::plan::{self, Running, Stamp};
+use hypervisor_core::protocol::{self, ToGuest, ToHost};
+use rustix::net::sockopt::{Timeout, set_socket_timeout};
 use vz::{Connection, Machine, Screens, Serial, Start, Stopped};
 
+use crate::agent::{self, Agent};
 use crate::clipboard::Clipboard;
 use crate::console::Console;
 use crate::control::{self, Request};
 use crate::forward::{self, Forward, Listen};
 use crate::home::{self, Home};
 use crate::reconcile::reconcile;
-use crate::{Error, chain, file, read};
+use crate::stop::{self, End, Save};
+use crate::{Error, chain, file, read, saved};
 
 /// How often the balloon's target is decided and the agent asked; a changed configuration file
 /// runs the tick at once.
 const TICK: Duration = Duration::from_secs(2);
 /// How often the configuration file's stamp is compared.
 const WATCH: Duration = Duration::from_millis(250);
-/// How long a stop may take from SIGTERM: launchd sends SIGKILL `ExitTimeOut` after SIGTERM, at
-/// most 60 s (it lowers larger values to 60), and a SIGKILL cuts the guest's power.
-const STOP: Duration = Duration::from_secs(50);
-/// Of `STOP`, what is kept for the save after the sync.
-const SAVE: Duration = Duration::from_secs(15);
-/// Of `STOP`, what is kept after a save that did not finish, to log it and exit.
-const EXIT: Duration = Duration::from_secs(1);
-/// Of `STOP`, what is kept after a guest that did not power off, for its sync and the forced stop.
-const FORCE: Duration = Duration::from_secs(5);
-/// How long the agent has to write the guest's dirty data.
-const SYNC: Duration = Duration::from_secs(30);
 
 /// Prints the plan of the candidate file against the running guest; fails when it is refused.
 pub fn plan(path: &Path) -> Result<ExitCode, Error> {
@@ -62,54 +54,14 @@ enum Event {
     Stopped(Stopped),
 }
 
-/// A connection to the guest's agent (`protocol`), with what was sent over it.
-struct Agent {
-    reader: BufReader<File>,
-    writer: File,
-    /// Whether the guest's clock was stepped over this connection.
-    stepped: bool,
-    /// The power last sent over this connection.
-    power: Option<Power>,
-    _connection: vz::Connection,
-}
-
-impl Agent {
-    fn connect(machine: &Machine) -> std::io::Result<Agent> {
-        let connection = machine.connect(protocol::PORT)?;
-        for timeout in [
-            rustix::net::sockopt::Timeout::Recv,
-            rustix::net::sockopt::Timeout::Send,
-        ] {
-            rustix::net::sockopt::set_socket_timeout(&connection, timeout, Some(TICK))?;
-        }
-        let writer = File::from(connection.as_fd().try_clone_to_owned()?);
-        Ok(Agent {
-            reader: BufReader::new(writer.try_clone()?),
-            writer,
-            stepped: false,
-            power: None,
-            _connection: connection,
-        })
+/// Connects to the guest's agent; each request then waits at most `TICK` to be sent and for its
+/// answer.
+fn connect(machine: &Machine) -> io::Result<Agent<Connection>> {
+    let connection = machine.connect(protocol::PORT)?;
+    for timeout in [Timeout::Recv, Timeout::Send] {
+        set_socket_timeout(&connection, timeout, Some(TICK))?;
     }
-
-    /// Sends one message and reads its answer.
-    fn ask(&mut self, message: &ToGuest) -> std::io::Result<ToHost> {
-        serde_json::to_writer(&self.writer, message)?;
-        self.writer.write_all(b"\n")?;
-        let mut line = String::new();
-        self.reader.read_line(&mut line)?;
-        Ok(serde_json::from_str(&line)?)
-    }
-
-    /// Asks the guest to write its dirty data to its disks, waiting up to `wait`.
-    fn sync(&mut self, wait: Duration) -> std::io::Result<ToHost> {
-        rustix::net::sockopt::set_socket_timeout(
-            &self.writer,
-            rustix::net::sockopt::Timeout::Recv,
-            Some(wait.max(Duration::from_millis(100))),
-        )?;
-        self.ask(&ToGuest::Sync)
-    }
+    Ok(Agent::new(connection))
 }
 
 /// A running guest and what the hypervisor holds for it.
@@ -123,18 +75,14 @@ struct Guest {
     running: Arc<Mutex<Running>>,
     /// The configuration file as last read.
     seen: Option<Stamp>,
-    agent: Option<Agent>,
+    agent: Option<Agent<Connection>>,
     /// The loopback listener carried to the guest's SMB server.
     smb: Forward,
     /// The configuration's forwards, each with its listener or why it is not listening.
     forwards: Vec<(config::Forward, Result<Forward, String>)>,
     /// The configuration's USB disks, each attached or with why it is not.
     usb: Vec<(config::Usb, Result<vz::UsbDisk, String>)>,
-    mounted: Option<Home>,
-    /// The last failure to mount the home, logged once.
-    refused: Option<String>,
-    /// After a mount timed out, when the next may start.
-    backoff: Option<Instant>,
+    mount: home::Mount,
     /// The guest session's clipboard; none outside the login session.
     clipboard: Option<Clipboard>,
     /// The wall clock at the last exchange with the agent.
@@ -155,7 +103,7 @@ fn start(
     events: &mpsc::Sender<Event>,
     screens: Option<Screens>,
 ) -> Result<Machine, Error> {
-    let (state, record) = (config.saved_state(), config.saved_record());
+    let state = config.saved_state();
     let launch = |start: Start<'_>| -> Result<Machine, Error> {
         let serial = Serial {
             input: reads.try_clone().map_err(file(&config.console_log()))?,
@@ -172,16 +120,9 @@ fn start(
             move |stopped| drop(events.send(Event::Stopped(stopped))),
         )?)
     };
-    // A record that is missing or does not read as one means there is no state to restore.
-    let saved: Option<Saved> = fs::read(&record)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    let valid = saved.is_some_and(|saved| saved.restores(hardware, Stamp::of(&hardware.disk)))
-        && state.exists();
-    let restored = valid.then(|| launch(Start::Restore(&state)));
-    // A state is restored once; missing files are as good as removed.
-    let _ = fs::remove_file(&record);
-    let _ = fs::remove_file(&state);
+    let restored = saved::restorable(config, hardware).then(|| launch(Start::Restore(&state)));
+    // A state is restored once.
+    saved::discard(config);
     match restored {
         Some(Ok(machine)) => {
             eprintln!("restored the saved machine state");
@@ -361,8 +302,8 @@ fn guest(
         screens.on_input(move |events| {
             let bytes: Vec<u8> = events.iter().flat_map(|event| event.encode()).collect();
             let mut connection = writer.lock().unwrap();
-            if let Some(open) = &*connection
-                && write_all(open, &bytes).is_err()
+            if let Some(open) = connection.as_mut()
+                && open.write_all(&bytes).is_err()
             {
                 *connection = None;
             }
@@ -384,9 +325,7 @@ fn guest(
         smb,
         forwards: Vec::new(),
         usb: Vec::new(),
-        mounted: None,
-        refused: None,
-        backoff: None,
+        mount: home::Mount::default(),
         exchanged: SystemTime::now(),
         started,
         input,
@@ -406,7 +345,7 @@ fn guest(
                 return Ok(guest.stop(&events));
             }
             Ok(Event::Stopped(stopped)) => {
-                guest.unmount();
+                guest.mount.unmount();
                 return Ok(match stopped {
                     Stopped::Guest => {
                         eprintln!("the guest powered off");
@@ -441,68 +380,44 @@ impl Guest {
         if plan.refused() {
             eprintln!("configuration not applied");
         } else {
-            if running.config.home != candidate.home {
-                self.backoff = None;
-            }
             running.apply(&candidate);
         }
     }
 
-    /// Brings the guest's agent up to date and returns whether it answered, connecting first
-    /// when there is no connection.
-    ///
-    /// The guest's clock is stepped on a new connection and when the wall clock ran ahead of the
-    /// ticks, as it does while the Mac sleeps. The Mac's power is sent on a new connection and
-    /// when it changes. The guest's notifications are shown on the Mac. An agent that fails any
-    /// request is disconnected, and the next tick connects again.
+    /// Brings the guest's agent up to date (`Agent::exchange`) and returns whether it answered,
+    /// connecting first when there is no connection. The guest's notifications are shown on the
+    /// Mac. An agent that fails a request is disconnected, and the next tick connects again.
     fn exchange(&mut self) -> bool {
         let now = SystemTime::now();
-        let slept = now
-            .duration_since(self.exchanged)
-            .is_ok_and(|elapsed| elapsed > 5 * TICK);
+        let slept = agent::slept(self.exchanged, now, TICK);
         self.exchanged = now;
         if self.agent.is_none() {
-            self.agent = Agent::connect(&self.machine).ok();
+            self.agent = connect(&self.machine).ok();
         }
         let Some(agent) = self.agent.as_mut() else {
             return false;
         };
-        let answer = (|| {
-            if slept || !agent.stepped {
-                let realtime_ns = now
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos() as u64;
-                agent.ask(&ToGuest::Clock { realtime_ns })?;
-                agent.stepped = true;
-            }
-            let power = vz::power();
-            if agent.power != Some(power) {
-                if let ToHost::Error { message } = agent.ask(&ToGuest::Power(power))? {
-                    eprintln!("power not set in the guest: {message}");
-                }
-                agent.power = Some(power);
-            }
-            if let ToHost::Notifications(notifications) = agent.ask(&ToGuest::Notifications)? {
+        match agent.exchange(now, slept, vz::power()) {
+            Ok(notifications) => {
                 for notification in &notifications {
                     eprintln!("notification from `{}`", notification.app);
                     vz::notify(notification);
                 }
+                true
             }
-            agent.ask(&ToGuest::Memory)
-        })();
-        let answered = matches!(answer, Ok(ToHost::Memory(_)));
-        if !answered {
-            self.agent = None;
+            // Whatever failed, the connection is of no further use.
+            Err(_) => {
+                self.agent = None;
+                false
+            }
         }
-        answered
     }
 
     /// Applies the file and the peers to the running guest: the memory limit, the forwards, the
     /// USB disks, the agent's exchange, the input and clipboard connections, and the home.
     fn tick(&mut self) {
         self.reload();
-        let (limit, wanted, point, forwards, usb) = {
+        let (limit, wanted, forwards, usb) = {
             let mut running = self.running.lock().unwrap();
             let peers = control::peers(&config::running(&self.home), &running.config.name);
             let limit = memory::running(
@@ -517,8 +432,10 @@ impl Guest {
             }
             (
                 limit,
-                running.config.home.then(|| running.config.name.clone()),
-                running.config.home_mount(&self.home),
+                running.config.home.then(|| Home {
+                    point: running.config.home_mount(&self.home),
+                    share: running.config.name.clone(),
+                }),
                 running.config.forwards.clone(),
                 running.config.usb.clone(),
             )
@@ -551,50 +468,8 @@ impl Guest {
             clipboard.connect(&self.machine);
         }
 
-        // The home follows the configuration once the guest answers, and a mount the Mac no
-        // longer lists, as after the guest's smbd restarted, is mounted again, unless a mount
-        // that timed out is still backing off (`home::backoff`).
-        let waiting = self.backoff.is_some_and(|next| Instant::now() < next);
-        let held = self.mounted.as_ref().map(Home::mounted);
-        match home::step(wanted.is_some(), held, answered && !waiting) {
-            home::Step::Keep => {}
-            home::Step::Unmount => {
-                if wanted.is_some() {
-                    eprintln!(
-                        "the guest's home at `{}` is no longer mounted",
-                        point.display()
-                    );
-                }
-                self.unmount();
-            }
-            home::Step::Mount => {
-                if let (Some(share), Some(address)) = (wanted, self.smb.address()) {
-                    self.mount(Home { point, share }, address.port());
-                }
-            }
-        }
-    }
-
-    /// Mounts the guest's home through the SMB forward's `port`, logging the result, and a
-    /// failure once until it changes.
-    fn mount(&mut self, home: Home, port: u16) {
-        let result = home.mount(port);
-        self.backoff =
-            home::backoff(&result, self.backoff.is_some()).map(|wait| Instant::now() + wait);
-        match result {
-            Ok(()) => {
-                eprintln!("mounted the guest's home at `{}`", home.point.display());
-                self.mounted = Some(home);
-                self.refused = None;
-            }
-            Err(error) => {
-                let message = chain(&error);
-                if self.refused.as_ref() != Some(&message) {
-                    eprintln!("{message}");
-                    self.refused = Some(message);
-                }
-            }
-        }
+        let port = self.smb.address().map(|address| address.port());
+        self.mount.tick(wanted, answered, port);
     }
 
     /// Listens for each forward in `wanted` and closes the others.
@@ -637,21 +512,17 @@ impl Guest {
         );
     }
 
-    fn unmount(&mut self) {
-        if let Some(home) = self.mounted.take() {
-            home.unmount();
-        }
-    }
-
     /// Writes the guest's dirty data to its disk through the agent, waiting up to `wait`, so a
     /// save that is never restored, or a forced stop, loses nothing the guest wrote before.
     fn sync(&mut self, wait: Duration) {
         let asked = Instant::now();
-        let agent = self
-            .agent
-            .take()
-            .or_else(|| Agent::connect(&self.machine).ok());
-        match agent.map(|mut agent| agent.sync(wait)) {
+        let agent = self.agent.take().or_else(|| connect(&self.machine).ok());
+        let answer = agent.map(|mut agent| {
+            let wait = wait.max(Duration::from_millis(100));
+            set_socket_timeout(agent.stream(), Timeout::Recv, Some(wait))?;
+            agent.ask(&ToGuest::Sync)
+        });
+        match answer {
             Some(Ok(ToHost::Done)) => {
                 eprintln!("synced the guest in {:.1} s", asked.elapsed().as_secs_f64());
             }
@@ -661,124 +532,100 @@ impl Guest {
         }
     }
 
-    /// Stops the guest within `STOP`: its home is unmounted, then its machine state is saved when
-    /// the file still asks for the hardware it runs on and that hardware can be restored
-    /// (`plan::unsaved`), and otherwise the guest is asked to power off. A guest that has not
-    /// powered off near the end of `STOP`, that cannot be asked, or whose save has not finished
-    /// by then, is stopped by force, and that is logged with why.
+    /// Stops the guest (`stop::stop`): its home is unmounted, then its machine state is saved
+    /// when the file still asks for the hardware it runs on and that hardware can be restored
+    /// (`plan::unsaved`), and otherwise the guest is asked to power off.
     fn stop(mut self, events: &Receiver<Event>) -> ExitCode {
         let began = Instant::now();
-        let deadline = began + STOP;
-        let left = |reserve: Duration| deadline.saturating_duration_since(Instant::now() + reserve);
         let answering = self.agent.is_some();
-        self.unmount();
+        self.mount.unmount();
         eprintln!(
             "stopping: home unmounted after {:.1} s",
             began.elapsed().as_secs_f32()
         );
         let running = self.running.lock().unwrap().clone();
         // A file that no longer reads asks for nothing new: the machine's hardware stands.
-        let hardware = read(&self.path).map_or(running.hardware.clone(), |(candidate, _)| {
+        let asked = read(&self.path).map_or(running.hardware.clone(), |(candidate, _)| {
             candidate.hardware(&self.host)
         });
-        let (state, record) = (running.config.saved_state(), running.config.saved_record());
-        let why = plan::unsaved(&running.hardware, &hardware);
-        if why.is_none() {
-            self.sync(left(SAVE).min(SYNC));
-            match self.machine.save(&state, left(EXIT)) {
-                Ok(()) => {
-                    if let Err(error) = self.machine.stop() {
-                        eprintln!("{}", chain(&error));
-                    }
-                    // Without its record the state is not restored, and the log says so.
-                    let saved =
-                        Stamp::of(&running.hardware.disk).map(|disk| Saved { hardware, disk });
-                    let written = saved.is_some_and(|saved| {
-                        fs::write(&record, serde_json::to_vec(&saved).unwrap()).is_ok()
-                    });
-                    eprintln!(
-                        "saved the machine state{} after {:.1} s",
-                        if written { "" } else { ", without its record" },
-                        began.elapsed().as_secs_f32()
-                    );
-                    return ExitCode::SUCCESS;
-                }
-                // The framework is still saving a paused machine, which can neither be asked to
-                // power off nor synced again; the process's exit ends it. The guest was synced
-                // before the save.
-                Err(error @ vz::Error::TimedOut { .. }) => {
-                    eprintln!(
-                        "FORCED STOP of guest `{}`: its machine state was not saved within \
-                         {:.0} s of the stop ({}). Its power is cut: what it wrote after the sync \
-                         is lost",
-                        running.config.name,
-                        began.elapsed().as_secs_f32(),
-                        chain(&error)
-                    );
-                    // The file is incomplete; without its record the next start boots.
-                    let _ = fs::remove_file(&state);
-                    return ExitCode::FAILURE;
-                }
-                Err(error) => {
-                    eprintln!("machine state not saved: {}", chain(&error));
-                    // Missing is as good as removed.
-                    let _ = fs::remove_file(&state);
-                }
-            }
-        }
-        eprintln!(
-            "stopping: asking the guest to power off ({})",
-            why.map_or_else(
-                || "its state was not saved".to_owned(),
-                |why| why.to_string()
-            )
-        );
-        let reason = match self.machine.request_stop() {
-            Ok(()) => {
-                while !left(FORCE).is_zero() {
-                    if let Ok(Event::Stopped(_)) | Err(RecvTimeoutError::Disconnected) =
-                        events.recv_timeout(left(FORCE))
-                    {
-                        eprintln!(
-                            "the guest powered off {:.1} s after the stop began",
-                            began.elapsed().as_secs_f32()
-                        );
-                        return ExitCode::SUCCESS;
-                    }
-                }
-                format!(
-                    "the guest did not power off within {:.0} s of the request{}",
-                    began.elapsed().as_secs_f32(),
-                    if answering {
-                        ""
-                    } else {
-                        "; its agent was not answering, so it was booting, in its initrd or \
-                         hung, where nothing handles the power button"
-                    }
-                )
-            }
-            Err(error) => format!(
-                "the guest could not be asked to power off: {}",
-                chain(&error)
-            ),
+        let unsaved = plan::unsaved(&running.hardware, &asked);
+        let name = running.config.name.clone();
+        let mut stopping = Stopping {
+            guest: self,
+            events,
+            began,
+            running,
         };
-        self.sync(left(Duration::from_secs(1)));
-        eprintln!(
-            "FORCED STOP of guest `{}`: {reason}. Its power is cut: what it had not written is lost",
-            running.config.name
-        );
-        if let Err(error) = self.machine.stop() {
-            eprintln!("{}", chain(&error));
+        match stop::stop(&mut stopping, &name, unsaved, answering) {
+            End::Saved | End::PoweredOff => ExitCode::SUCCESS,
+            End::Forced => ExitCode::FAILURE,
         }
-        ExitCode::FAILURE
     }
 }
 
-/// Writes all of `bytes` to `to`.
-fn write_all(to: &impl AsFd, mut bytes: &[u8]) -> rustix::io::Result<()> {
-    while !bytes.is_empty() {
-        let written = rustix::io::write(to, bytes)?;
-        bytes = &bytes[written..];
+/// A guest during its stop.
+struct Stopping<'a> {
+    guest: Guest,
+    events: &'a Receiver<Event>,
+    began: Instant,
+    /// The configuration and the hardware the machine runs.
+    running: Running,
+}
+
+impl stop::Guest for Stopping<'_> {
+    fn elapsed(&self) -> Duration {
+        self.began.elapsed()
     }
-    Ok(())
+
+    fn sync(&mut self, wait: Duration) {
+        self.guest.sync(wait);
+    }
+
+    /// The state is written beside the disk and then its record (`saved`); a state that was not
+    /// saved whole is removed.
+    fn save(&mut self, limit: Duration) -> Result<(), Save> {
+        let Running {
+            config, hardware, ..
+        } = &self.running;
+        let machine = &self.guest.machine;
+        match machine.save(&config.saved_state(), limit) {
+            Ok(()) => {
+                if let Err(error) = machine.stop() {
+                    eprintln!("{}", chain(&error));
+                }
+                if let Err(error) = saved::record(config, hardware) {
+                    eprintln!("the saved state has no record, so the next start boots: {error}");
+                }
+                Ok(())
+            }
+            Err(error) => {
+                saved::discard(config);
+                let cause = chain(&error);
+                Err(match error {
+                    vz::Error::TimedOut { .. } => Save::Unfinished(cause),
+                    _ => Save::Failed(cause),
+                })
+            }
+        }
+    }
+
+    fn power_off(&mut self) -> Result<(), String> {
+        self.guest
+            .machine
+            .request_stop()
+            .map_err(|error| chain(&error))
+    }
+
+    fn powered_off(&mut self, wait: Duration) -> bool {
+        matches!(
+            self.events.recv_timeout(wait),
+            Ok(Event::Stopped(_)) | Err(RecvTimeoutError::Disconnected)
+        )
+    }
+
+    fn cut(&mut self) {
+        if let Err(error) = self.guest.machine.stop() {
+            eprintln!("{}", chain(&error));
+        }
+    }
 }

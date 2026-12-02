@@ -8,6 +8,7 @@ use clap::Parser;
 use hypervisor_core::config::Config;
 use hypervisor_core::plan::Plan;
 
+mod agent;
 #[cfg(target_os = "macos")]
 mod clipboard;
 mod connect;
@@ -18,6 +19,8 @@ mod home;
 mod reconcile;
 #[cfg(target_os = "macos")]
 mod run;
+mod saved;
+mod stop;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -110,15 +113,9 @@ fn main() -> ExitCode {
         Command::Plan { configuration } => run::plan(&configuration),
         #[cfg(not(target_os = "macos"))]
         Command::Run { .. } | Command::Plan { .. } => Err(Error::Unsupported),
-        Command::Console { configuration } => read(&configuration).and_then(|(config, _)| {
-            let socket = config.control_socket();
-            // No hypervisor answering at the socket is what "does not run" means, whatever the
-            // error.
-            let stream = control::request(&socket, control::Request::Console)
-                .map_err(|_| Error::Stopped(config.name.clone()))?;
-            console::join(stream).map_err(file(&socket))?;
-            Ok(ExitCode::SUCCESS)
-        }),
+        Command::Console { configuration } => {
+            read(&configuration).and_then(|(config, _)| console::console(&config))
+        }
         Command::Connect {
             configuration,
             port,
@@ -128,4 +125,53 @@ fn main() -> ExitCode {
         eprintln!("{}", chain(&error));
         ExitCode::FAILURE
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_prints_with_its_sources_on_one_line() {
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let error = file(Path::new("/guests/dev.toml"))(missing);
+        assert_eq!(chain(&error), "`/guests/dev.toml`: entity not found");
+
+        let error = Config::parse("name = \"dev\"\nmemory = \"16GB\"", Path::new("/Users/dyl"))
+            .map_err(Error::from)
+            .unwrap_err();
+        let line = chain(&error);
+        assert!(line.starts_with("invalid configuration: "), "{line}");
+        assert!(line.contains("invalid size `16GB`"), "{line}");
+
+        assert_eq!(
+            chain(&Error::Stopped("dev".into())),
+            "guest `dev` does not run"
+        );
+    }
+
+    /// A refused start prints the plan's lines without a trailing newline.
+    #[test]
+    fn a_refused_start_prints_its_plan() {
+        use hypervisor_core::config::{GIB, Host};
+        use hypervisor_core::memory::Peer;
+        let host = Host {
+            cpus: 8,
+            memory: 18 * GIB,
+            maximum_guest_memory: 16 * GIB,
+            nested_virtualization: false,
+            rosetta: false,
+        };
+        let config = Config::parse("name = \"dev\"", Path::new("/Users/dyl")).unwrap();
+        let peers = [Peer {
+            name: "work".into(),
+            memory: 15 * GIB,
+        }];
+        let plan = hypervisor_core::plan::plan(None, &config, &host, &peers);
+        assert!(plan.refused());
+        assert_eq!(
+            chain(&Error::Refused(plan)),
+            "memory none -> 1GiB refused: below the minimum 2GiB, work holds 15GiB"
+        );
+    }
 }

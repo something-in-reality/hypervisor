@@ -1,4 +1,5 @@
-//! The guest's serial console: written to `console.log`, and attached to by `hypervisor console`.
+//! The guest's serial console: written to `console.log`, and attached to by `hypervisor console`,
+//! whose command this is.
 
 use std::fs::OpenOptions;
 use std::io::{self, PipeWriter, Read, Write};
@@ -6,11 +7,15 @@ use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use hypervisor_core::config::Config;
 use rustix::termios::{self, OptionalActions, Termios};
+
+use crate::{Error, control, file};
 
 /// The Mac's side of the guest's serial console.
 pub struct Console {
@@ -74,12 +79,26 @@ impl Console {
     }
 }
 
+/// `hypervisor console`: joins the terminal to the serial console of the guest `config` runs.
+///
+/// # Errors
+///
+/// `Error::Stopped` when no hypervisor answers for the guest.
+pub fn console(config: &Config) -> Result<ExitCode, Error> {
+    let socket = config.control_socket();
+    // No hypervisor answering at the socket is what "does not run" means, whatever the error.
+    let stream = control::request(&socket, control::Request::Console)
+        .map_err(|_| Error::Stopped(config.name.clone()))?;
+    join(stream).map_err(file(&socket))?;
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Joins the terminal to a console stream: the terminal in raw mode, every byte both ways,
 /// until Control-] or the stream's end; the terminal's mode is restored.
 ///
 /// Without a terminal on standard input, copies standard input until its end, then shows the
 /// stream's output for one more second.
-pub fn join(stream: UnixStream) -> io::Result<()> {
+fn join(stream: UnixStream) -> io::Result<()> {
     let raw = Raw::enter()?;
     let (ended, end) = mpsc::channel();
     let output = stream.try_clone()?;

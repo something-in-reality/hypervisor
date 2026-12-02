@@ -28,7 +28,7 @@ impl Screens {
 use std::fs;
 use std::io;
 use std::mem::ManuallyDrop;
-use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -588,6 +588,34 @@ impl AsFd for Connection {
     )]
     fn as_fd(&self) -> BorrowedFd<'_> {
         unsafe { BorrowedFd::borrow_raw(self.descriptor) }
+    }
+}
+
+impl Connection {
+    /// The descriptor as a file that is never closed: the framework's object owns it.
+    #[expect(
+        unsafe_code,
+        reason = "the descriptor is open while `self` lives, and `ManuallyDrop` keeps the file \
+                  from closing it"
+    )]
+    fn file(&self) -> ManuallyDrop<fs::File> {
+        ManuallyDrop::new(unsafe { fs::File::from_raw_fd(self.descriptor) })
+    }
+}
+
+impl io::Read for Connection {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.file().read(buffer)
+    }
+}
+
+impl io::Write for Connection {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.file().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
