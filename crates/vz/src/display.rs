@@ -696,7 +696,13 @@ pub fn run<T: Send + 'static>(
             delegate
         })
         .collect();
-    app.activate();
+    // A process launchd starts, not LaunchServices, is never activated cooperatively, and Stage
+    // Manager then keeps its windows off the screen: the guest's display takes the screen.
+    #[expect(
+        deprecated,
+        reason = "the one activation that does not wait for another app to yield"
+    )]
+    app.activateIgnoringOtherApps(true);
 
     let screens = shared.clone();
     let worker = thread::spawn(move || {
