@@ -8,6 +8,16 @@
 > clone of `dev`'s disk to its login prompt.
 >
 > Interface changes since the first draft, newest first:
+> - 2026-12-02 14:15: one change for belmont's Mac module, and guest module changes. launchd
+>   lowers `ExitTimeOut` above 60 to 60 (an agent loaded with 120 prints `exit timeout = 60`, and
+>   on 13:18:39 sent SIGKILL 60 s after SIGTERM): drop `ExitTimeOut = 120` from the agent's plist,
+>   or set it to 60. The hypervisor ends every stop within 50 s; a guest that cannot power off by
+>   then is stopped by force and `hypervisor.log` says `FORCED STOP` and why. How the activation
+>   installs the app (copy, `rm -rf`, rename) and writes the file (one rename) leaves the running
+>   guest alone; keep both. The guest module now sets `fsck.repair=yes` (a damaged root is repaired
+>   in the initrd instead of looping through preen, the emergency shell and `boot.panic_on_fail`),
+>   logind's `HandlePowerKey = poweroff` with `PowerKeyIgnoreInhibited`, and stop timeouts of 15 s
+>   per unit (20 s for `user@`), all `lib.mkDefault`.
 > - 2026-12-02 13:45: **pin the commit that adds this line (`fix(nix): send the disk no discards`), or later, before `dev`'s next system switch.** The guest
 >   module no longer enables `fstrim.timer` and sets the disk's discard limit to 0, so the guest
 >   sends no discards at all. `dev`'s root reported inode checksum errors 2.5 minutes after its
@@ -135,12 +145,15 @@ The binary every command below names is
    and `control.sock` there.
 2. **One launchd agent** in the owner's login session (`gui/<uid>`, not a daemon):
    `ProgramArguments` = [`~/Applications/Hypervisor.app/Contents/MacOS/hypervisor`, `run`, `<file>`],
-   `RunAtLoad`, `KeepAlive.PathState.<directory>/disk.raw`, `ExitTimeOut` 120,
+   `RunAtLoad`, `KeepAlive.PathState.<directory>/disk.raw`, no `ExitTimeOut` (launchd lowers any
+   value above 60 to 60, and a stop ends within 50 s),
    `StandardErrorPath` `<directory>/hypervisor.log` (all of its logging is standard error).
    - SIGTERM (launchd's stop): the home is unmounted, the machine state is saved, exit 0; the
      next start restores it, so replacing the app and `launchctl kickstart -k` keeps the guest's
      session. If the file's hardware (memory raised, shares, sound, directory) differs from the
-     running machine's, SIGTERM shuts the guest down instead (up to 90 s) and the next start boots.
+     running machine's, SIGTERM shuts the guest down instead (up to 45 s; a guest that cannot
+     power off by then is stopped by force and the log says `FORCED STOP` and why) and the next
+     start boots.
    - The guest powering itself off ends the process with exit 0; with `KeepAlive` launchd starts
      it again.
    - A saved state is used only if `disk.raw` is untouched since (inode, size, modification time):

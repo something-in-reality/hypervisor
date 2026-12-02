@@ -273,7 +273,7 @@ and the procedure. Baselines are today's guest under vfkit (E§D).
 | R8.1 | One reconciliation, `plan(Option<&Running>, &Config) -> Plan`, used at start (`None`), on file change and by `plan`; rules per E§A | A: unit tests cover every row of E§A, on Linux |
 | R8.2 | `plan` prints one line per changed property, `<property> <old> -> <new> live\|at restart\|refused: <reason>`, and exits 0 when nothing would be refused | A: a candidate changing memory, a share and `sound` prints exactly `live`, `live`, `at restart` |
 | R8.3 | A live change keeps every session | A: writing the file with memory 14 → 16 GiB and a new share; `free` and `ls <share>` show the change within 5 s, the boot ID is unchanged, a `tmux` session survives |
-| R8.4 | On SIGTERM: unmount the home, then save `machine.vzsave` with the hardware record. If the file's hardware differs from the running one, request a guest stop instead (up to 90 s) | A: both branches |
+| R8.4 | On SIGTERM, within 50 s (launchd sends SIGKILL 60 s after SIGTERM whatever `ExitTimeOut` asks, E§Q): unmount the home, then save `machine.vzsave` with the hardware record. If the file's hardware differs from the running one, or the machine has nested virtualization, press the guest's power button instead and wait up to 45 s for it to power off. Only a guest that has not powered off by then, or that cannot be asked, is stopped by force: synced through the agent if it answers, then cut off, with a `FORCED STOP` line naming why. Replacing the app or the file never stops a running guest: a new build or hardware applies at the next start | A: both branches (40); a hardware change powers the guest off cleanly and the next boot's fsck finds the root clean, and a stop 1 s after start is forced and logged, each within 55 s (46); the app replaced as belmont installs it while the guest runs (47) |
 | R8.5 | Saved state is used only when valid, and once: the hardware record and the disk's inode, size and modification time must match. The save is deleted after a restore, because it holds the guest's memory. The clock is stepped after a restore | A: a restore succeeds; touching the disk while stopped makes the next start boot; a second start after one save boots |
 | R8.6 | Upgrading the hypervisor keeps the guest | A: after installing a new build and `launchctl kickstart -k`, within 15 s the boot ID is the same, a `sleep infinity` is alive, and the agent reports the new version |
 | R8.7 | The session survives a Mac restart | O: restart with Firefox open in the guest; after login, the same windows |
@@ -418,7 +418,7 @@ so `rg 'expect\(unsafe_code'` is the review list.
 - **belmont's Mac module shrinks to, per guest:**
   - writing one configuration file;
   - one launchd agent (`Program` = `hypervisor run <file>`, `RunAtLoad`, `KeepAlive` with `PathState`
-    on `disk.raw`, `ExitTimeOut` 120);
+    on `disk.raw`; launchd caps `ExitTimeOut` at 60 s, which R8.4's 50 s stop fits);
   - creating the directory, if it is outside the owner's home;
   - installing and signing the app, and calling `hypervisor plan` from its plan.
 - **belmont hands over:** name, directory, disk size, memory, shares, home user, forwards.

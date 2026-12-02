@@ -757,3 +757,44 @@ fsync from 180 to 331/s over the three rounds); the guest's cells moved with it.
   optimal images as Metal heaps (`VK_EXT_external_memory_metal`) between contexts, and the device
   presents scanouts by blitting from the texture: a new export path through virglrenderer,
   rutabaga and the device, several days.
+
+## Q. dev's crash of 2026-12-02 13:01, and stopping under launchd
+
+From `dev`'s journal (boot -1), the Mac's `console.log` and `hypervisor.log` of `dev`, and the
+Mac's unified log, read only.
+
+- **The guest panicked; nothing stopped it.** 12:58:41 `dev` switched to its 1.0 system, and
+  fstrim (first run, the guest module's new timer) discarded 58.9 GiB of `/pool` by 12:58:49. At
+  13:01:17.059 the kernel logged `EXT4-fs error (device vda2): ext4_lookup:1789: inode #1333840:
+  comm rustc: iget: checksum invalid` and the same for #1333838 (one inode-table block); 0.47 s
+  later a NULL dereference in `__bpf_prog_put` from PID 1 (`Attempted to kill init`), a panic, and
+  `Rebooting in 10 seconds` (`panic=10`). The journal ends there because a panic writes no
+  shutdown. The hypervisor running it was da5cb77 (disk caching `automatic`, synchronization
+  `full`, stock devices only).
+- **The boot loop.** 43 boots, each: the initrd's `systemd-fsck` runs e2fsck in preen mode, which
+  exits 4 at the first problem it may not fix alone, near 85 to 92% (pass 2, directories: pass 1
+  is 0 to 70%, pass 2 to 90%); the unit fails, the initrd enters emergency mode,
+  `boot.panic_on_fail` crashes the kernel, and the same check runs again on the unchanged disk.
+  Each panic also stored a dump in the EFI variables through `efi_pstore` until the store was full
+  (`pstore: backend (efi_pstore) writing error (-28)`; the framework logged `SetVariable` failing
+  with `EFI_OUT_OF_RESOURCES`).
+- **How it ended.** The old process kept the machine through every reboot. The Mac's activation
+  at 13:04:17 replaced the app (copy to `Hypervisor.app.new`, `rm -rf`, rename) and the file (one
+  rename); the running process logged both hardware changes `at restart` and kept running. At
+  13:17:39 `launchctl bootout` of the job came from a shell of a Claude Code session in Ghostty;
+  launchd logged `Service did not exit 60 seconds after SIGTERM. Sending SIGKILL.` at 13:18:39 (the
+  plist asks `ExitTimeOut` 120). e2fsck from the Nix store ran on the Mac from 13:15 on attached images (unified log), the root's `Last checked` is 13:19:10,
+  and the job was loaded again at 13:19:46; systemd-boot, the new entry's tries spent, booted the
+  previous generation, with the same initrd.
+- **launchd caps `ExitTimeOut` at 60 s** for an agent in `gui/<uid>`: agents loaded with 30, 59,
+  120 and 300 print `exit timeout = 30, 59, 60, 60` (`launchctl print`). A stop must end within 60
+  s of SIGTERM; da5cb77 waited up to 90 s for a power-off after an unmount without a deadline.
+- **The stop request reaches a running guest.** The generic platform's ACPI tables give the guest
+  a power button (`PNP0C0C`, `ACPI: button: Power Button [PWRB]`) signalled through a PL061 GPIO
+  (`ARMH0061`); `requestStopWithError:` presses it, and systemd-logind's `HandlePowerKey` powers
+  off. In the initrd, in emergency mode, or before userspace, nothing handles it. The agent has no
+  shutdown request; its `unknown variant power` was the 1.0 hypervisor's battery message to the
+  older agent of the generation systemd-boot fell back to.
+- **Discard through the framework's virtio-blk** advertises granularity 512 B and 8 GiB per
+  request, and has no setting in the 27.0 SDK. The block layer takes at most 4 GiB less a sector
+  from `discard_max_bytes`; 0 refuses every discard.
