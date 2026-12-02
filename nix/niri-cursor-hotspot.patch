@@ -1,0 +1,47 @@
+diff -ru a/src/niri.rs b/src/niri.rs
+--- a/src/niri.rs	2026-12-02 17:34:50.297920864 +1100
++++ b/src/niri.rs	2026-12-02 19:43:56.619998576 +1100
+@@ -3708,7 +3708,9 @@
+         match render_cursor {
+             RenderCursor::Hidden => (),
+             RenderCursor::Surface { surface, hotspot } => {
+-                let pointer_pos =
++                let pointer: Point<i32, Physical> =
++                    pointer_pos.to_physical_precise_round(output_scale);
++                let pointer_pos: Point<i32, Physical> =
+                     (pointer_pos - hotspot.to_f64()).to_physical_precise_round(output_scale);
+ 
+                 push_elements_from_surface_tree(
+@@ -3717,7 +3719,9 @@
+                     pointer_pos,
+                     output_scale,
+                     1.,
+-                    Kind::Cursor,
++                    Kind::CursorWithHotspot {
++                        hotspot: pointer - pointer_pos,
++                    },
+                     &mut |elem| push(elem.into()),
+                 );
+             }
+@@ -3728,7 +3732,9 @@
+             } => {
+                 let (idx, frame) = cursor.frame(self.start_time.elapsed().as_millis() as u32);
+                 let hotspot = XCursor::hotspot(frame).to_logical(scale);
+-                let pointer_pos =
++                let pointer: Point<f64, Physical> =
++                    pointer_pos.to_physical_precise_round(output_scale);
++                let pointer_pos: Point<f64, Physical> =
+                     (pointer_pos - hotspot.to_f64()).to_physical_precise_round(output_scale);
+ 
+                 let texture = self.cursor_texture_cache.get(icon, scale, &cursor, idx);
+@@ -3739,7 +3745,9 @@
+                     None,
+                     None,
+                     None,
+-                    Kind::Cursor,
++                    Kind::CursorWithHotspot {
++                        hotspot: (pointer - pointer_pos).to_i32_round(),
++                    },
+                 ) {
+                     Ok(element) => push(element.into()),
+                     Err(err) => {

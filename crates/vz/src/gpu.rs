@@ -1,9 +1,8 @@
 //! The virtio-gpu device: `hypervisor_devices::gpu` as a custom virtio device, with blob
-//! resources mapped into its shared memory region.
-//!
-//! Present when `HYPERVISOR_GPU` is set to the scanout's size, `<width>x<height>`. With
-//! `HYPERVISOR_GPU_CAPTURE=<directory>`, creating `<directory>/capture` makes the next flush of
-//! the scanout write `<directory>/scanout.png`.
+//! resources mapped into its shared memory region. The renderer runs on a thread of its own,
+//! as virglrenderer's OpenGL contexts are bound to the thread that made them; the device's queue
+//! takes the guest's requests to it and its answers back.
+
 #![expect(
     unsafe_code,
     reason = "a subclass of NSObject, without `Drop`, implementing the custom device delegates' \
@@ -13,12 +12,11 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use hypervisor_devices::gpu::{self, Display, Fences, Frame, Gpu, Wait};
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
+use hypervisor_devices::gpu::{self, Display, Fences, Frame, Gpu, Renderer, Reply, Wait};
 use hypervisor_devices::virtio_gpu;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -38,13 +36,32 @@ const WINDOWS: [u64; 3] = [1 << 30, 64 << 20, 2 << 20];
 /// A request waiting for its fence: the element and its answer.
 type Pending = Arc<OnQueue<RefCell<Fences<(Retained<VZVirtioQueueElement>, Vec<u8>)>>>>;
 
+/// What the renderer's thread hands back to the device's queue.
+enum Answer {
+    /// A request's answer, for its element.
+    Request(Retained<VZVirtioQueueElement>, Reply),
+    /// A new configuration space: a display's new size.
+    Config(Vec<u8>),
+}
+
+/// Work for the renderer's thread.
+enum Job {
+    /// The device, whose guest memory requests read.
+    Device(Retained<VZCustomVirtioDevice>),
+    /// A request, and the element its answer goes to.
+    Request(Vec<u8>, Retained<VZVirtioQueueElement>),
+    /// A display's new size.
+    Resize(usize, Display),
+}
+
 pub(crate) struct Ivars {
     queue: DispatchRetained<DispatchQueue>,
     config: Vec<u8>,
-    gpu: RefCell<Gpu<FrameBuffer>>,
+    jobs: mpsc::Sender<OnQueue<Job>>,
     pending: Pending,
     device: RefCell<Option<Retained<VZCustomVirtioDevice>>>,
-    mappings: RefCell<Vec<Mapping>>,
+    /// The displays, which take the flushed frames.
+    screens: Screens,
 }
 
 define_class!(
@@ -64,117 +81,71 @@ define_class!(
         ) {
             device.setDelegate(Some(ProtocolObject::from_ref(self)));
             *self.ivars().device.borrow_mut() = Some(device.retain());
+            self.job(Job::Device(device.retain()));
         }
     }
 
     unsafe impl VZCustomVirtioDeviceDelegate for GpuDevice {
         #[unsafe(method(customVirtioDevice:didReceiveNotificationForQueue:))]
-        fn did_receive_notification(&self, device: &VZCustomVirtioDevice, queue: &VZVirtioQueue) {
-            let ivars = self.ivars();
-            let memory = Memory {
-                device,
-                mappings: &ivars.mappings,
-            };
+        fn did_receive_notification(&self, _device: &VZCustomVirtioDevice, queue: &VZVirtioQueue) {
             while let Some(element) = queue.nextElement() {
                 let request = element
                     .readBytesWithExactLength_error(element.readBuffersAvailableByteCount())
                     .map_or_else(|_| Vec::new(), |data| data.to_vec());
-                let reply = ivars.gpu.borrow_mut().process(&request, &memory);
-                match reply.wait {
-                    Wait::Now => answer(&element, &reply.bytes),
-                    Wait::Fence(ring, fence_id) => {
-                        ivars
-                            .pending
-                            .0
-                            .borrow_mut()
-                            .push(ring, fence_id, (element, reply.bytes))
+                match gpu::cursor_move(&request) {
+                    Some((scanout, ok)) => {
+                        self.ivars().screens.pointer_moved(scanout);
+                        answer(&element, &ok);
                     }
-                    Wait::Map {
-                        address,
-                        offset,
-                        size,
-                        error,
-                    } => {
-                        let Some(region) = device.sharedMemoryRegions().firstObject() else {
-                            answer(&element, &error);
-                            continue;
-                        };
-                        let ok = reply.bytes;
-                        let handler = RcBlock::new(move |failure: *mut NSError| {
-                            match unsafe { failure.as_ref() } {
-                                None => answer(&element, &ok),
-                                Some(failure) => {
-                                    eprintln!(
-                                        "gpu: map {size:#x} bytes at {address:#x} to offset {offset:#x}: {}",
-                                        crate::message(failure)
-                                    );
-                                    answer(&element, &error);
-                                }
-                            }
-                        });
-                        unsafe {
-                            region.mapMemory_atOffset_size_completionHandler(
-                                address as *mut c_void,
-                                offset,
-                                size,
-                                &handler,
-                            )
-                        };
-                    }
-                    Wait::Unmap { offset, size } => {
-                        let Some(region) = device.sharedMemoryRegions().firstObject() else {
-                            answer(&element, &reply.bytes);
-                            continue;
-                        };
-                        let ok = reply.bytes;
-                        let handler = RcBlock::new(move |failure: *mut NSError| {
-                            if let Some(failure) = unsafe { failure.as_ref() } {
-                                eprintln!(
-                                    "gpu: unmap {size:#x} bytes at offset {offset:#x}: {}",
-                                    crate::message(failure)
-                                );
-                            }
-                            answer(&element, &ok);
-                        });
-                        unsafe {
-                            region
-                                .unmapMemoryAtOffset_size_completionHandler(offset, size, &handler)
-                        };
-                    }
+                    None => self.job(Job::Request(request, element)),
                 }
             }
         }
     }
 );
 
+/// Writes the renderer's log (rutabaga_gfx's, and virglrenderer's through it) to standard error.
+struct RendererLog;
+
+impl log::Log for RendererLog {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target().contains("rutabaga_gfx")
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("gpu: renderer: {}", record.args().to_string().trim_end());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 impl GpuDevice {
-    /// The device with one scanout per display of `screens`, or one offscreen at the size
-    /// `HYPERVISOR_GPU` gives; `None` with neither.
-    pub(crate) fn new(screens: Option<Screens>) -> Result<Option<Retained<Self>>, Error> {
-        let displays = match &screens {
-            Some(screens) => (0..screens.count())
-                .map(|index| screens.size(index))
-                .collect(),
-            None => {
-                let Ok(size) = std::env::var("HYPERVISOR_GPU") else {
-                    return Ok(None);
-                };
-                let pixels = size
-                    .split_once('x')
-                    .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
-                    .ok_or_else(|| Error::Framework {
-                        operation: "gpu",
-                        message: format!("`HYPERVISOR_GPU` is `{size}`, not `<width>x<height>`"),
-                    })?;
-                // An offscreen scanout on a 254 ppi panel, as the Mac's built-in display.
-                vec![Display {
-                    pixels,
-                    millimetres: (pixels.0 / 10, pixels.1 / 10),
-                }]
-            }
+    /// The device with one scanout per display of `screens`; `None` without displays.
+    pub(crate) fn new(
+        screens: Option<Screens>,
+        renderer: Renderer,
+    ) -> Result<Option<Retained<Self>>, Error> {
+        let Some(screens) = screens else {
+            return Ok(None);
         };
-        let capture = std::env::var_os("HYPERVISOR_GPU_CAPTURE").map(PathBuf::from);
-        let queue = DispatchQueue::new("hypervisor.gpu", DispatchQueueAttr::SERIAL);
+        let displays = (0..screens.count())
+            .map(|index| screens.size(index))
+            .collect();
+        if log::set_logger(&RendererLog).is_ok() {
+            log::set_max_level(log::LevelFilter::Warn);
+        }
+        // The device's queue runs at user-interactive quality of service: it carries each
+        // request to the renderer and each answer back.
+        let queue = DispatchQueue::new(
+            "hypervisor.gpu",
+            Some(&DispatchQueueAttr::with_qos_class(
+                DispatchQueueAttr::SERIAL,
+                DispatchQoS::UserInteractive,
+                0,
+            )),
+        );
         let pending: Pending = Arc::new(OnQueue(RefCell::new(Fences::default())));
         let on_fence = {
             let queue = queue.clone();
@@ -190,54 +161,177 @@ impl GpuDevice {
         };
         let present = {
             let screens = screens.clone();
-            move |index, frame: Frame<'_, FrameBuffer>| {
-                if let Some(screens) = &screens {
-                    screens.present(index, frame);
-                }
-            }
+            move |index, frame: Frame<'_, FrameBuffer>| screens.present(index, frame)
         };
-        let gpu =
-            Gpu::new(displays, capture, present, on_fence).map_err(|error| Error::Framework {
+        let cursor = {
+            let screens = screens.clone();
+            move |cursor| screens.cursor(cursor)
+        };
+        // The renderer's thread makes the device and reports its configuration space.
+        let (jobs, received) = mpsc::channel::<OnQueue<Job>>();
+        let (made, configured) = mpsc::channel();
+        let (replies, answered) = mpsc::channel::<OnQueue<Answer>>();
+        crate::qos::interactive("hypervisor-gpu", move || {
+            let gpu = match Gpu::new(displays, renderer, present, cursor, on_fence) {
+                Ok(gpu) => gpu,
+                Err(error) => {
+                    let _ = made.send(Err(error.to_string()));
+                    return;
+                }
+            };
+            let _ = made.send(Ok(gpu.config()));
+            render(gpu, received, replies);
+        })
+        .map_err(|error| Error::Framework {
+            operation: "gpu",
+            message: error.to_string(),
+        })?;
+        let config = configured
+            .recv()
+            .map_err(|error| error.to_string())
+            .and_then(|made| made)
+            .map_err(|message| Error::Framework {
                 operation: "gpu",
-                message: error.to_string(),
+                message,
             })?;
         let ivars = Ivars {
             queue,
-            config: gpu.config(),
-            gpu: RefCell::new(gpu),
+            config,
+            jobs,
             pending,
             device: RefCell::new(None),
-            mappings: RefCell::new(Vec::new()),
+            screens: screens.clone(),
         };
         let this: Retained<Self> =
             unsafe { msg_send![super(Self::alloc().set_ivars(ivars)), init] };
-        if let Some(screens) = screens {
-            let device = Arc::new(OnQueue(this.clone()));
-            for index in 0..screens.count() {
-                let (device, queue) = (Arc::clone(&device), this.ivars().queue.clone());
-                screens.on_resize(index, move |size| {
-                    let device = Arc::clone(&device);
-                    queue.exec_async(move || device.0.resize(index, size));
+        // Answers go back to the device's queue, in the order the renderer gave them.
+        let device = Arc::new(OnQueue(this.clone()));
+        let queue = this.ivars().queue.clone();
+        crate::qos::interactive("hypervisor-gpu-answers", move || {
+            for reply in answered {
+                let device = Arc::clone(&device);
+                queue.exec_async(move || {
+                    let reply = reply;
+                    let OnQueue(answer) = reply;
+                    match answer {
+                        Answer::Request(element, reply) => device.0.reply(element, reply),
+                        Answer::Config(config) => device.0.reconfigure(&config),
+                    }
                 });
             }
+        })
+        .map_err(|error| Error::Framework {
+            operation: "gpu",
+            message: error.to_string(),
+        })?;
+        let device = Arc::new(OnQueue(this.clone()));
+        for index in 0..screens.count() {
+            let (device, queue) = (Arc::clone(&device), this.ivars().queue.clone());
+            screens.on_resize(index, move |size| {
+                let device = Arc::clone(&device);
+                queue.exec_async(move || device.0.job(Job::Resize(index, size)));
+            });
         }
         Ok(Some(this))
     }
 
-    /// Gives scanout `index` the new size and tells the guest.
-    fn resize(&self, index: usize, size: Display) {
+    /// Hands `job` to the renderer's thread.
+    fn job(&self, job: Job) {
+        if self.ivars().jobs.send(OnQueue(job)).is_err() {
+            eprintln!("gpu: the renderer's thread has stopped");
+        }
+    }
+
+    /// Gives the guest the renderer's answer to a request: now, at its fence, or once its blob
+    /// is mapped or unmapped in the shared memory region.
+    fn reply(&self, element: Retained<VZVirtioQueueElement>, reply: Reply) {
         let ivars = self.ivars();
-        let config = ivars.gpu.borrow_mut().resize(index, size);
-        eprintln!(
-            "gpu: display {index} {}x{}, {}x{} mm",
-            size.pixels.0, size.pixels.1, size.millimetres.0, size.millimetres.1
-        );
         let Some(device) = &*ivars.device.borrow() else {
+            return;
+        };
+        match reply.wait {
+            Wait::Now => answer(&element, &reply.bytes),
+            Wait::Shown { display, frame } => {
+                let (queue, answered) = (ivars.queue.clone(), OnQueue((element, reply.bytes)));
+                ivars.screens.after(display, frame, move || {
+                    queue.exec_async(move || {
+                        let answered = answered;
+                        let OnQueue((element, bytes)) = answered;
+                        answer(&element, &bytes);
+                    });
+                });
+            }
+            Wait::Fence(ring, fence_id) => {
+                let held =
+                    ivars
+                        .pending
+                        .0
+                        .borrow_mut()
+                        .push(ring, fence_id, (element, reply.bytes));
+                if let Some((element, bytes)) = held {
+                    answer(&element, &bytes);
+                }
+            }
+            Wait::Map {
+                address,
+                offset,
+                size,
+                error,
+            } => {
+                let Some(region) = device.sharedMemoryRegions().firstObject() else {
+                    return answer(&element, &error);
+                };
+                let ok = reply.bytes;
+                let handler = RcBlock::new(move |failure: *mut NSError| {
+                    match unsafe { failure.as_ref() } {
+                        None => answer(&element, &ok),
+                        Some(failure) => {
+                            eprintln!(
+                                "gpu: map {size:#x} bytes at {address:#x} to offset {offset:#x}: {}",
+                                crate::message(failure)
+                            );
+                            answer(&element, &error);
+                        }
+                    }
+                });
+                unsafe {
+                    region.mapMemory_atOffset_size_completionHandler(
+                        address as *mut c_void,
+                        offset,
+                        size,
+                        &handler,
+                    )
+                };
+            }
+            Wait::Unmap { offset, size } => {
+                let Some(region) = device.sharedMemoryRegions().firstObject() else {
+                    return answer(&element, &reply.bytes);
+                };
+                let ok = reply.bytes;
+                let handler = RcBlock::new(move |failure: *mut NSError| {
+                    if let Some(failure) = unsafe { failure.as_ref() } {
+                        eprintln!(
+                            "gpu: unmap {size:#x} bytes at offset {offset:#x}: {}",
+                            crate::message(failure)
+                        );
+                    }
+                    answer(&element, &ok);
+                });
+                unsafe {
+                    region.unmapMemoryAtOffset_size_completionHandler(offset, size, &handler)
+                };
+            }
+        }
+    }
+
+    /// Tells the guest of a new configuration space: a display's new size.
+    fn reconfigure(&self, config: &[u8]) {
+        let Some(device) = &*self.ivars().device.borrow() else {
             return;
         };
         let specific = VZVirtioDeviceSpecificConfiguration::initWithConfigurationData(
             VZVirtioDeviceSpecificConfiguration::alloc(),
-            &NSData::with_bytes(&config),
+            &NSData::with_bytes(config),
         );
         let handler = RcBlock::new(|error: *mut NSError| {
             if let Some(error) = unsafe { error.as_ref() } {
@@ -282,6 +376,49 @@ impl GpuDevice {
         configuration.setProvider(Some(&provider));
         configuration.setSupportsSaveRestore(false);
         configuration
+    }
+}
+
+/// The renderer's thread: runs each job on the device, guest memory read through the device's
+/// mappings, and hands the answers back.
+fn render(
+    mut gpu: Gpu<FrameBuffer>,
+    jobs: mpsc::Receiver<OnQueue<Job>>,
+    answers: mpsc::Sender<OnQueue<Answer>>,
+) {
+    let mut device = None;
+    let mappings = RefCell::new(Vec::new());
+    for job in jobs {
+        let answer = match job.0 {
+            Job::Device(new) => {
+                device = Some(new);
+                continue;
+            }
+            Job::Request(request, element) => {
+                let Some(device) = &device else {
+                    continue;
+                };
+                let memory = Memory {
+                    device,
+                    mappings: &mappings,
+                };
+                Answer::Request(element, gpu.process(&request, &memory))
+            }
+            Job::Resize(index, size) => {
+                eprintln!(
+                    "gpu: display {index} {}x{}, {}x{} mm, {} Hz",
+                    size.pixels.0,
+                    size.pixels.1,
+                    size.millimetres.0,
+                    size.millimetres.1,
+                    size.refresh
+                );
+                Answer::Config(gpu.resize(index, size))
+            }
+        };
+        if answers.send(OnQueue(answer)).is_err() {
+            return;
+        }
     }
 }
 

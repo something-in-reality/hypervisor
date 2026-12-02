@@ -8,6 +8,8 @@ mod display;
 #[cfg(feature = "gpu")]
 mod gpu;
 pub mod pasteboard;
+#[cfg(feature = "gpu")]
+mod qos;
 
 #[cfg(feature = "gpu")]
 pub use display::Screens;
@@ -34,7 +36,7 @@ use std::time::Duration;
 
 use block2::{DynBlock, RcBlock};
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use hypervisor_core::config::{Hardware, Host, ROSETTA_TAG};
+use hypervisor_core::config::{Hardware, Host, ROSETTA_TAG, Renderer};
 use hypervisor_core::protocol::{Battery, BatteryStatus, Power};
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, ProtocolObject};
@@ -278,7 +280,7 @@ impl Machine {
         if hardware.sound.input {
             request_microphone();
         }
-        let gpu = gpu(screens)?;
+        let gpu = gpu(screens, hardware.renderer)?;
         let custom: Vec<_> = gpu.iter().map(|(_, c)| c.clone()).collect();
         let configuration = configuration(
             hardware,
@@ -734,11 +736,10 @@ type CustomDevice = (
     Retained<custom::VZCustomVirtioDeviceConfiguration>,
 );
 
-/// The GPU device: presenting into `screens`, or offscreen when `HYPERVISOR_GPU` asks for one;
-/// and its configuration.
+/// The GPU device presenting into `screens`, and its configuration.
 #[cfg(feature = "gpu")]
-fn gpu(screens: Option<Screens>) -> Result<Option<CustomDevice>, Error> {
-    Ok(gpu::GpuDevice::new(screens)?.map(|device| {
+fn gpu(screens: Option<Screens>, renderer: Renderer) -> Result<Option<CustomDevice>, Error> {
+    Ok(gpu::GpuDevice::new(screens, renderer)?.map(|device| {
         let configuration = device.configuration();
         (device.into_super(), configuration)
     }))
@@ -746,7 +747,7 @@ fn gpu(screens: Option<Screens>) -> Result<Option<CustomDevice>, Error> {
 
 /// Without the `gpu` feature there is no GPU device.
 #[cfg(not(feature = "gpu"))]
-fn gpu(_: Option<Screens>) -> Result<Option<CustomDevice>, Error> {
+fn gpu(_: Option<Screens>, _: Renderer) -> Result<Option<CustomDevice>, Error> {
     Ok(None)
 }
 

@@ -8,7 +8,7 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
 
 | Crate | What | Builds on |
 |---|---|---|
-| `core` | Configuration (`Config`, `Hardware`, the derivations), `plan` (live / at restart / refused), the agent `protocol`, `clipboard`'s connection, `input` mapping, `memory::effective` | Linux and Mac |
+| `core` | Configuration (`Config`, `Hardware`, the derivations), `plan` (live / at restart / refused), the agent `protocol`, `clipboard`'s connection, `input` mapping, `display` (the guest's mode on a screen, the frame mailbox, frame figures), `memory::effective` | Linux and Mac |
 | `vz` | Everything that touches macOS: `Machine` over objc2-virtualization, the pasteboard, IOKit power, notifications, display windows and the custom GPU device (feature `gpu`) | Mac |
 | `hypervisor` | The binary: `run` (one loop: signals, the machine's stop, a 2 s tick), `plan`, `console`, `connect`; control socket, home mount, forwards | Mac (its modules but `run` test on Linux) |
 | `agent` | The guest side: memory figures, sync, clock, battery, notifications, uinput devices, the session clipboard | Linux |
@@ -48,6 +48,71 @@ rustdoc. BELMONT.md is the interface belmont, which runs the owner's guests, bui
   mounted again (`home::step`).
 - Memory: the balloon target is the limit; nothing returns a guest's touched memory to the Mac on
   macOS 27.
+
+## Display
+
+- One borderless window per guest display covers a Mac screen. The GPU device (`devices::gpu`
+  over rutabaga and virglrenderer) runs on one renderer thread; a presenter thread per display
+  waits for a flushed frame, then for the `CAMetalLayer`'s next drawable, copies the newest frame
+  staged by then (the renderer's Metal texture, or a blob's host memory) into it and presents it
+  at once; a flush is answered once the GPU has copied its frame.
+- Presenting on arrival into a drawable is measured (2026-12-02, built-in panel, 3600x2338,
+  full-screen terminal scrolling, Mac load 3 to 5): a frame is on the screen 9.5 ms after its
+  flush, of which 0.5 ms waiting for the GPU, 0.7 ms copying, and one 120 Hz refresh. A
+  presenter driven by `CAMetalDisplayLink` shows the same frames after 29 ms. The renderer's
+  textures have no IOSurface a layer could show, and the copy is what orders a frame after the
+  renderer's own GPU work on it.
+- A burst after stillness (a window's open or close animation, 150 ms) is what an adaptive
+  panel loses: under a still picture the built-in panel refreshes every 41.7 ms, and the first
+  frames wait for that refresh (measured: first frame on the screen 36 to 77 ms after its
+  flush, 5 to 14 of a burst's 19 frames shown). So each view holds a `CADisplayLink` at the
+  display's full rate from the guest's input or flush until a quiet second (`Refresh`): a burst
+  inside it shows 19 of 19 frames, the first after 7 to 9 ms. The layer has three drawables,
+  as macOS returns the one last shown only at the next refresh. A panel of a fixed rate has no
+  slow refresh to wait for.
+- `HYPERVISOR_OVERLAY=1` shows each second's frames over the picture's bottom left corner
+  (frames/s, frame time, flush to screen, GPU queue, key to flush) and logs every second, for
+  looking at a scratch guest.
+- `HYPERVISOR_RECORD=<file>` records what the presenters see (input, flushes, waits for a
+  drawable, frames on the screen) a line an event; `core::display::replay` replays a recording
+  against a model of the display in tests, on Linux.
+- A guest client that renders without waiting for the compositor (glmark2, 1,700 frames/s) fills
+  the GPU's queue: the copy waits 27 to 35 ms for the GPU behind the client's frames, as the
+  guest compositor's pass does before it, and the layer's drawables at that latency bound the rate.
+  virgl gives every guest context one ANGLE command queue.
+- `vz::display` is `window` (the window and the guest's display as it shows it), `presenter`
+  (the layer, the frames' mailbox and the thread) and `input` (the view, the key tap, the
+  cursor); what they decide without macOS is `core::display`, tested on Linux. Every 5 s of
+  frames a presenter logs their rate and, as mean/max, flush to drawable, the copy's wait for
+  the GPU, the copy, and flush to screen. The threads between a key and its frame are spawned
+  by `qos::interactive`.
+- The windows open while the app is an accessory (macOS shows a regular app's windows only once
+  it has been active, and refuses activation while the user types); then the app becomes
+  regular and asks for activation once. Scratch guests stay accessories on the built-in panel.
+- The guest's mode is the pixel grid that reaches the panel resampled at most once: the panel's
+  native mode where the screen's backing store is a whole multiple of it (the layer draws each
+  guest pixel as a block, which macOS scales back exactly), else the backing store's size, drawn
+  1:1 (a scaled mode, which macOS resamples once for every app). The layer is tagged sRGB. The
+  guest's compositor picks its scale from the panel's size in the EDID.
+- The pointer is the Mac's cursor. Its position over the view goes to the guest as an absolute
+  pointer (`hypervisor pointer`, uinput; axes span the displays left to right) with buttons and
+  high-resolution wheels; macOS's scrolling, momentum included, is the wheel. Its image over
+  the view is the guest's cursor plane image and hot spot (`UPDATE_CURSOR`); `MOVE_CURSOR` is
+  answered on the device's queue and dropped. So the pointer never waits for a guest frame, and
+  pointer motion costs the renderer nothing.
+- Linux shows virtio-gpu's cursor plane only to atomic clients that set
+  `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT` and the plane's hot spot. `nix/niri.nix` is niri with
+  Smithay patched to do so, and the guest module's default `programs.niri.package`; a compositor
+  without it draws its pointer into the frame, under the Mac's arrow.
+- `renderer = "venus"`: the device offers the Venus capset alone. The guest module's Mesa
+  (`nix/mesa.nix`) names zink for such a device and flushes zink in one batch, one ring
+  submission and one fence per flush. The Mac's render server runs a worker process per context
+  on KosmicKrisp (`nix/kosmickrisp.nix`: Mesa main and `nix/kosmickrisp/`), so a driver fault ends
+  one context; its ring thread submits the fence a guest orders after the ring.
+- A CPU-rendered client's buffer reaches the GPU through virgl's texture upload:
+  `nix/virglrenderer-upload.patch` gathers the guest's pages into a pixel unpack buffer, which
+  ANGLE copies to the texture on the GPU from Metal buffers it reuses: one copy on the renderer
+  thread, into memory that is already mapped.
 
 ## Build and test
 

@@ -78,17 +78,18 @@ pub enum ToHost {
 }
 
 /// The input port in the guest: the hypervisor writes `InputEvent`s, which the agent replays on
-/// its uinput keyboard and touchpad.
+/// its uinput keyboard and pointer.
 pub const INPUT_PORT: u32 = 1025;
 
-/// The touchpad's size in units, 100 per mm: a MacBook Pro 14-inch's trackpad.
-pub const TOUCHPAD: (u32, u32) = (15_000, 9_800);
+/// The largest value of the pointer's axes, which span the guest's displays from 0.
+pub const POINTER: i32 = 65_535;
 
 /// The guest's input devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Device {
     Keyboard,
-    Touchpad,
+    /// The absolute pointer: position, buttons and wheels.
+    Pointer,
 }
 
 /// An evdev event (`linux/input-event-codes.h`) for one of the guest's input devices; 12 bytes
@@ -108,7 +109,7 @@ impl InputEvent {
         let mut bytes = [0; Self::SIZE];
         let device: u16 = match self.device {
             Device::Keyboard => 0,
-            Device::Touchpad => 1,
+            Device::Pointer => 3,
         };
         bytes[0..2].copy_from_slice(&device.to_le_bytes());
         bytes[2..4].copy_from_slice(&self.kind.to_le_bytes());
@@ -122,7 +123,7 @@ impl InputEvent {
         let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
         let device = match u16_at(0) {
             0 => Device::Keyboard,
-            1 => Device::Touchpad,
+            3 => Device::Pointer,
             _ => return None,
         };
         Some(InputEvent {
@@ -141,7 +142,7 @@ mod tests {
     #[test]
     fn input_events_round_trip() {
         let event = InputEvent {
-            device: Device::Touchpad,
+            device: Device::Pointer,
             kind: 3,
             code: 0x35,
             value: -1,

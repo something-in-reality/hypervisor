@@ -2,15 +2,16 @@
 //! and 2D resources (the guest's dumb buffers) in host memory for the scanout.
 
 use std::collections::HashMap;
-use std::fs;
+use std::io::IoSliceMut;
 use std::ops::DerefMut;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+
+pub use hypervisor_core::config::Renderer;
 
 use rutabaga_gfx::{
     RUTABAGA_BLOB_MEM_GUEST, RUTABAGA_BLOB_MEM_HOST3D_GUEST, RUTABAGA_CAPSET_VENUS,
-    RUTABAGA_MAP_CACHE_MASK, ResourceCreateBlob, Rutabaga, RutabagaBuilder, RutabagaComponentType,
-    RutabagaFence, RutabagaFenceHandler, RutabagaIovec,
+    RUTABAGA_CAPSET_VIRGL, RUTABAGA_CAPSET_VIRGL2, RUTABAGA_MAP_CACHE_MASK, ResourceCreate3D,
+    ResourceCreateBlob, Rutabaga, RutabagaBuilder, RutabagaComponentType, RutabagaFence,
+    RutabagaFenceHandler, RutabagaIovec, Transfer3D, VirglRendererFlags,
 };
 use zerocopy::IntoBytes;
 
@@ -40,26 +41,40 @@ pub struct Fence {
     pub fence_id: u64,
 }
 
-/// Requests waiting for their fence, completed in fence order per ring.
+/// Requests waiting for their fence, completed in fence order per ring, and each ring's last
+/// signalled fence.
 pub struct Fences<T> {
     pending: Vec<(Ring, u64, T)>,
+    signalled: HashMap<Ring, u64>,
 }
 
 impl<T> Default for Fences<T> {
     fn default() -> Self {
         Fences {
             pending: Vec::new(),
+            signalled: HashMap::new(),
         }
     }
 }
 
 impl<T> Fences<T> {
-    pub fn push(&mut self, ring: Ring, fence_id: u64, request: T) {
+    /// Holds `request` until its fence; returns it when the fence has already signalled.
+    pub fn push(&mut self, ring: Ring, fence_id: u64, request: T) -> Option<T> {
+        if self
+            .signalled
+            .get(&ring)
+            .is_some_and(|&last| fence_id <= last)
+        {
+            return Some(request);
+        }
         self.pending.push((ring, fence_id, request));
+        None
     }
 
     /// The requests `fence` completes: those on its ring with a fence id up to its own.
     pub fn complete(&mut self, fence: Fence) -> Vec<T> {
+        let last = self.signalled.entry(fence.ring).or_default();
+        *last = (*last).max(fence.fence_id);
         let (done, pending) = std::mem::take(&mut self.pending)
             .into_iter()
             .partition(|(ring, id, _)| *ring == fence.ring && *id <= fence.fence_id);
@@ -84,6 +99,9 @@ pub enum Wait {
     },
     /// Unmapping `size` bytes at `offset` in the host-visible region.
     Unmap { offset: u64, size: u64 },
+    /// Display `display` taking frame `frame` for the screen: a flush is answered then, which
+    /// paces the guest to the display.
+    Shown { display: usize, frame: u64 },
 }
 
 /// The answer to a request: the bytes for its writable buffers, and when to give them.
@@ -92,15 +110,29 @@ pub struct Reply {
     pub wait: Wait,
 }
 
-/// Memory for a 2D resource's pixels, which the host may show without copying it.
-pub trait Pixels: DerefMut<Target = [u8]> + 'static {
+/// Memory for a scanout's pixels, which the host may show without copying it.
+pub trait Pixels: DerefMut<Target = [u8]> + Sized + 'static {
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Self;
+    /// The `len` bytes of host memory at `address`, which the renderer keeps while the blob
+    /// resource they back lives; `None` when they cannot be shown from there.
+    fn host(address: u64, len: usize) -> Option<Self>;
+    /// The renderer's texture of the 3D resource `resource_id` as a scanout of `width` by
+    /// `height` pixels; `None` when it has none to show.
+    fn texture(resource_id: u32, width: u32, height: u32) -> Option<Self>;
 }
 
 impl Pixels for Vec<u8> {
     fn zeroed(len: usize) -> Self {
         vec![0; len]
+    }
+
+    fn host(_address: u64, _len: usize) -> Option<Self> {
+        None
+    }
+
+    fn texture(_resource_id: u32, _width: u32, _height: u32) -> Option<Self> {
+        None
     }
 }
 
@@ -147,6 +179,46 @@ impl Backing {
     }
 }
 
+/// A blob resource: its size, its offset in the host-visible region while mapped, and its host
+/// memory once a scanout shows it.
+struct Blob<P> {
+    size: u64,
+    offset: Option<u64>,
+    pixels: Option<P>,
+}
+
+/// What a scanout shows: nothing, a 2D resource, a 3D resource's texture, or a blob resource's
+/// pixels in the layout `SET_SCANOUT_BLOB` gives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scanout {
+    None,
+    Image(u32),
+    Texture {
+        resource_id: u32,
+        width: u32,
+        height: u32,
+    },
+    Blob {
+        resource_id: u32,
+        width: u32,
+        height: u32,
+        format: u32,
+        stride: u32,
+        offset: u32,
+    },
+}
+
+impl Scanout {
+    fn shows(&self, id: u32) -> bool {
+        match *self {
+            Scanout::None => false,
+            Scanout::Image(resource_id)
+            | Scanout::Texture { resource_id, .. }
+            | Scanout::Blob { resource_id, .. } => resource_id == id,
+        }
+    }
+}
+
 /// A 2D resource: 4 bytes per pixel, and the guest pages backing it.
 struct Image<P> {
     width: u32,
@@ -156,62 +228,78 @@ struct Image<P> {
     backing: Backing,
 }
 
-/// The scanout's size in pixels, and its panel's in millimetres.
+/// The scanout's size in pixels, its panel's in millimetres, and the panel's refresh rate in
+/// hertz.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Display {
     pub pixels: (u32, u32),
     pub millimetres: (u32, u32),
+    pub refresh: u32,
 }
 
-/// A frame of the scanout: 4 bytes per pixel, rows `width * 4` bytes apart, in the virtio-gpu
-/// `format` the guest chose.
+/// A frame of the scanout: 4 bytes per pixel in the virtio-gpu `format` the guest chose, from
+/// byte `offset` of `pixels`, rows `stride` bytes apart.
 pub struct Frame<'a, P> {
     pub width: u32,
     pub height: u32,
     pub format: u32,
+    pub stride: u32,
+    pub offset: u32,
     pub pixels: &'a P,
 }
 
-/// Flush counts of the scanouts and transfer times of the 2D resources, reported every 5 s.
-struct Stats {
-    since: Instant,
-    flushes: u32,
-    transfers: u32,
-    transfer: Duration,
-    transfer_max: Duration,
-}
-
 /// Shows a flushed frame of a scanout.
-type Present<P> = Box<dyn FnMut(usize, Frame<'_, P>)>;
+type Present<P> = Box<dyn FnMut(usize, Frame<'_, P>) -> u64>;
+
+/// The cursor's side: 64 by 64 pixels, as virtio-gpu defines it.
+pub const CURSOR: u32 = 64;
+
+/// The guest's pointer image on a scanout, from the cursor queue. The host's own pointer shows
+/// it, so the guest's reports of where its pointer is (`MOVE_CURSOR`) are answered and dropped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cursor {
+    /// A new image, `CURSOR` pixels square in B8G8R8A8 rows, with its hot spot.
+    Image {
+        scanout: usize,
+        hot: (u32, u32),
+        pixels: Vec<u8>,
+    },
+    /// No pointer image on the scanout.
+    Hidden { scanout: usize },
+}
 
 pub struct Gpu<P: Pixels = Vec<u8>> {
     rutabaga: Rutabaga,
     /// The scanouts' sizes.
     displays: Vec<Display>,
     images: HashMap<u32, Image<P>>,
-    /// Blob resources: their size, and their offset in the host-visible region while mapped.
-    blobs: HashMap<u32, (u64, Option<u64>)>,
-    /// The resource each scanout shows, 0 for none.
-    scanouts: Vec<u32>,
-    stats: Stats,
-    /// When `<capture>/capture` exists at a flush of scanout 0, the frame is written to
-    /// `<capture>/scanout.png` and the file removed.
-    capture: Option<PathBuf>,
+    blobs: HashMap<u32, Blob<P>>,
+    /// 3D resources' textures, once a scanout shows them.
+    textures: HashMap<u32, P>,
+    scanouts: Vec<Scanout>,
     /// Shows each flushed frame of a scanout.
     present: Present<P>,
+    /// Shows the guest's pointer.
+    cursor: Box<dyn FnMut(Cursor)>,
 }
+
+/// virglrenderer shares its resources' textures natively (`VIRGL_RENDERER_NATIVE_SHARE_TEXTURE`):
+/// Metal textures on macOS.
+const NATIVE_SHARE_TEXTURE: u32 = 1 << 12;
 
 /// The host's page size: the alignment of blob sizes and offsets in the host-visible region.
 const PAGE: u64 = 16 << 10;
 
 impl<P: Pixels> Gpu<P> {
-    /// A device with one scanout per display and the Venus capset. `present` shows each flushed
-    /// frame of a scanout; `fence` is called, from the renderer's threads, for each signalled
-    /// fence.
+    /// A device with one scanout per display, offering the guest `renderer`'s capsets. `present` takes each flushed
+    /// frame of a scanout and returns its number, by which the flush's answer waits for the
+    /// display (`Wait::Shown`); `fence` is called, from the renderer's threads, for each
+    /// signalled fence.
     pub fn new(
         displays: Vec<Display>,
-        capture: Option<PathBuf>,
-        present: impl FnMut(usize, Frame<'_, P>) + 'static,
+        renderer: Renderer,
+        present: impl FnMut(usize, Frame<'_, P>) -> u64 + 'static,
+        cursor: impl FnMut(Cursor) + 'static,
         fence: impl Fn(Fence) + Send + Sync + 'static,
     ) -> Result<Gpu<P>, Error> {
         let handler = RutabagaFenceHandler::new(move |f: RutabagaFence| {
@@ -228,28 +316,38 @@ impl<P: Pixels> Gpu<P> {
                 fence_id: f.fence_id,
             });
         });
+        // virgl (OpenGL ES on ANGLE, its resources' textures shared as Metal textures) and
+        // Venus, in virglrenderer's render server (a process of its own, one worker process per
+        // context, so a fault in the Vulkan driver ends the context alone); a thread of the
+        // renderer signals fences as they retire.
+        let flags = VirglRendererFlags::new()
+            .use_virgl(true)
+            .use_egl(true)
+            .use_gles(true)
+            .use_surfaceless(true)
+            .use_venus(true)
+            .use_render_server(true)
+            .use_thread_sync(true)
+            .use_async_fence_cb(true);
         let rutabaga = RutabagaBuilder::new(
             RutabagaComponentType::VirglRenderer,
-            0,
-            1 << RUTABAGA_CAPSET_VENUS,
+            i32::from(flags) as u32 | NATIVE_SHARE_TEXTURE,
+            match renderer {
+                Renderer::Virgl => 1 << RUTABAGA_CAPSET_VIRGL | 1 << RUTABAGA_CAPSET_VIRGL2,
+                Renderer::Venus => 1 << RUTABAGA_CAPSET_VENUS,
+            },
         )
         .build(handler, None)
         .map_err(|error| Error::Gpu(format!("rutabaga: {error}")))?;
         Ok(Gpu {
             rutabaga,
-            scanouts: vec![0; displays.len()],
+            scanouts: vec![Scanout::None; displays.len()],
             displays,
             images: HashMap::new(),
             blobs: HashMap::new(),
-            stats: Stats {
-                since: Instant::now(),
-                flushes: 0,
-                transfers: 0,
-                transfer: Duration::ZERO,
-                transfer_max: Duration::ZERO,
-            },
-            capture,
+            textures: HashMap::new(),
             present: Box::new(present),
+            cursor: Box::new(cursor),
         })
     }
 
@@ -353,11 +451,15 @@ impl<P: Pixels> Gpu<P> {
                     .ok_or(RESP_ERR_INVALID_SCANOUT_ID)?;
                 let mut response = resp_edid {
                     hdr: reply(RESP_OK_EDID, hdr),
-                    size: 128,
+                    size: 256,
                     padding: 0,
                     edid: [0; 1024],
                 };
-                response.edid[..128].copy_from_slice(&edid(display.pixels, display.millimetres));
+                response.edid[..256].copy_from_slice(&edid(
+                    display.pixels,
+                    display.millimetres,
+                    display.refresh,
+                ));
                 Ok(now(response.as_bytes().to_vec()))
             }
             CMD_GET_CAPSET_INFO => {
@@ -407,13 +509,14 @@ impl<P: Pixels> Gpu<P> {
                 let (c, _) = parse::<resource_id>(body)?;
                 if self.images.remove(&c.resource_id).is_none() {
                     self.blobs.remove(&c.resource_id);
+                    self.textures.remove(&c.resource_id);
                     self.rutabaga
                         .unref_resource(c.resource_id)
                         .map_err(|_| RESP_ERR_INVALID_RESOURCE_ID)?;
                 }
                 for shown in &mut self.scanouts {
-                    if *shown == c.resource_id {
-                        *shown = 0;
+                    if shown.shows(c.resource_id) {
+                        *shown = Scanout::None;
                     }
                 }
                 nodata()
@@ -423,17 +526,72 @@ impl<P: Pixels> Gpu<P> {
                 *self
                     .scanouts
                     .get_mut(c.scanout_id as usize)
-                    .ok_or(RESP_ERR_INVALID_SCANOUT_ID)? = c.resource_id;
+                    .ok_or(RESP_ERR_INVALID_SCANOUT_ID)? = match c.resource_id {
+                    0 => Scanout::None,
+                    id if self.images.contains_key(&id) => Scanout::Image(id),
+                    id => {
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            self.textures.entry(id)
+                        {
+                            let texture = P::texture(id, c.r.width, c.r.height);
+                            entry.insert(texture.ok_or(RESP_ERR_INVALID_RESOURCE_ID)?);
+                        }
+                        Scanout::Texture {
+                            resource_id: id,
+                            width: c.r.width,
+                            height: c.r.height,
+                        }
+                    }
+                };
+                nodata()
+            }
+            CMD_SET_SCANOUT_BLOB => {
+                let (c, _) = parse::<set_scanout_blob>(body)?;
+                let scanout = if c.resource_id == 0 {
+                    Scanout::None
+                } else {
+                    let address = self.map_ptr(c.resource_id)?;
+                    let blob = self
+                        .blobs
+                        .get_mut(&c.resource_id)
+                        .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
+                    let end = c.offsets[0] as u64 + c.strides[0] as u64 * c.height as u64;
+                    if end > blob.size || c.strides[0] < c.width * 4 {
+                        return Err(RESP_ERR_INVALID_PARAMETER);
+                    }
+                    if blob.pixels.is_none() {
+                        let len = blob.size.next_multiple_of(PAGE) as usize;
+                        blob.pixels = Some(P::host(address, len).ok_or(RESP_ERR_UNSPEC)?);
+                    }
+                    Scanout::Blob {
+                        resource_id: c.resource_id,
+                        width: c.width,
+                        height: c.height,
+                        format: c.format,
+                        stride: c.strides[0],
+                        offset: c.offsets[0],
+                    }
+                };
+                *self
+                    .scanouts
+                    .get_mut(c.scanout_id as usize)
+                    .ok_or(RESP_ERR_INVALID_SCANOUT_ID)? = scanout;
                 nodata()
             }
             CMD_RESOURCE_FLUSH => {
                 let (c, _) = parse::<resource_flush>(body)?;
+                let mut reply = now(reply(RESP_OK_NODATA, hdr).as_bytes().to_vec());
                 for index in 0..self.scanouts.len() {
-                    if self.scanouts[index] == c.resource_id {
-                        self.flushed(index);
+                    if self.scanouts[index].shows(c.resource_id)
+                        && let Some(frame) = self.flushed(index)
+                    {
+                        reply.wait = Wait::Shown {
+                            display: index,
+                            frame,
+                        };
                     }
                 }
-                nodata()
+                Ok(reply)
             }
             CMD_TRANSFER_TO_HOST_2D => {
                 let (c, _) = parse::<transfer_to_host_2d>(body)?;
@@ -441,12 +599,52 @@ impl<P: Pixels> Gpu<P> {
                     .images
                     .get_mut(&c.resource_id)
                     .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
-                let start = Instant::now();
                 transfer(image, &c, memory)?;
-                let took = start.elapsed();
-                self.stats.transfers += 1;
-                self.stats.transfer += took;
-                self.stats.transfer_max = self.stats.transfer_max.max(took);
+                nodata()
+            }
+            CMD_RESOURCE_CREATE_3D => {
+                let (c, _) = parse::<resource_create_3d>(body)?;
+                self.rutabaga
+                    .resource_create_3d(
+                        c.resource_id,
+                        ResourceCreate3D {
+                            target: c.target,
+                            format: c.format,
+                            bind: c.bind,
+                            width: c.width,
+                            height: c.height,
+                            depth: c.depth,
+                            array_size: c.array_size,
+                            last_level: c.last_level,
+                            nr_samples: c.nr_samples,
+                            flags: c.flags,
+                        },
+                    )
+                    .map_err(|_| RESP_ERR_INVALID_RESOURCE_ID)?;
+                nodata()
+            }
+            CMD_TRANSFER_TO_HOST_3D | CMD_TRANSFER_FROM_HOST_3D => {
+                let (c, _) = parse::<transfer_host_3d>(body)?;
+                let transfer = Transfer3D {
+                    x: c.b.x,
+                    y: c.b.y,
+                    z: c.b.z,
+                    w: c.b.w,
+                    h: c.b.h,
+                    d: c.b.d,
+                    level: c.level,
+                    stride: c.stride,
+                    layer_stride: c.layer_stride,
+                    offset: c.offset,
+                };
+                let result = if hdr.type_ == CMD_TRANSFER_TO_HOST_3D {
+                    self.rutabaga
+                        .transfer_write(hdr.ctx_id, c.resource_id, transfer)
+                } else {
+                    self.rutabaga
+                        .transfer_read(hdr.ctx_id, c.resource_id, transfer, None)
+                };
+                result.map_err(unspec)?;
                 nodata()
             }
             CMD_RESOURCE_ATTACH_BACKING => {
@@ -544,15 +742,23 @@ impl<P: Pixels> Gpu<P> {
                         None,
                     )
                     .map_err(unspec)?;
-                self.blobs.insert(c.resource_id, (c.size, None));
+                self.blobs.insert(
+                    c.resource_id,
+                    Blob {
+                        size: c.size,
+                        offset: None,
+                        pixels: None,
+                    },
+                );
                 nodata()
             }
             CMD_RESOURCE_MAP_BLOB => {
                 let (c, _) = parse::<resource_map_blob>(body)?;
-                let (size, _) = *self
+                let size = self
                     .blobs
                     .get(&c.resource_id)
-                    .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
+                    .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?
+                    .size;
                 let address = self.map_ptr(c.resource_id)?;
                 let map_info = self.rutabaga.map_info(c.resource_id).map_err(unspec)?;
                 let size = size.next_multiple_of(PAGE);
@@ -563,7 +769,9 @@ impl<P: Pixels> Gpu<P> {
                     );
                     return Err(RESP_ERR_INVALID_PARAMETER);
                 }
-                self.blobs.insert(c.resource_id, (size, Some(c.offset)));
+                if let Some(blob) = self.blobs.get_mut(&c.resource_id) {
+                    blob.offset = Some(c.offset);
+                }
                 let info = resp_map_info {
                     hdr: reply(RESP_OK_MAP_INFO, hdr),
                     map_info: map_info & RUTABAGA_MAP_CACHE_MASK,
@@ -581,20 +789,39 @@ impl<P: Pixels> Gpu<P> {
             }
             CMD_RESOURCE_UNMAP_BLOB => {
                 let (c, _) = parse::<resource_id>(body)?;
-                let (size, offset) = self
+                let blob = self
                     .blobs
                     .get_mut(&c.resource_id)
                     .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
-                let offset = offset.take().ok_or(RESP_ERR_INVALID_PARAMETER)?;
+                let offset = blob.offset.take().ok_or(RESP_ERR_INVALID_PARAMETER)?;
                 Ok(Reply {
                     bytes: reply(RESP_OK_NODATA, hdr).as_bytes().to_vec(),
                     wait: Wait::Unmap {
                         offset,
-                        size: size.next_multiple_of(PAGE),
+                        size: blob.size.next_multiple_of(PAGE),
                     },
                 })
             }
-            CMD_UPDATE_CURSOR | CMD_MOVE_CURSOR => nodata(),
+            CMD_UPDATE_CURSOR | CMD_MOVE_CURSOR => {
+                let (c, _) = parse::<update_cursor>(body)?;
+                let scanout = c.pos.scanout_id as usize;
+                if scanout >= self.scanouts.len() {
+                    return Err(RESP_ERR_INVALID_SCANOUT_ID);
+                }
+                if hdr.type_ == CMD_UPDATE_CURSOR {
+                    let cursor = if c.resource_id == 0 {
+                        Cursor::Hidden { scanout }
+                    } else {
+                        Cursor::Image {
+                            scanout,
+                            hot: (c.hot_x, c.hot_y),
+                            pixels: self.cursor_pixels(c.resource_id)?,
+                        }
+                    };
+                    (self.cursor)(cursor);
+                }
+                nodata()
+            }
             _ => Err(RESP_ERR_UNSPEC),
         }
     }
@@ -614,51 +841,112 @@ impl<P: Pixels> Gpu<P> {
         Err(RESP_ERR_UNSPEC)
     }
 
-    /// Shows a flush of scanout `index`, counts it, reports every 5 s, and captures scanout 0's
-    /// frame when asked.
-    fn flushed(&mut self, index: usize) {
-        if let Some(image) = self.images.get(&self.scanouts[index]) {
-            (self.present)(
-                index,
-                Frame {
-                    width: image.width,
-                    height: image.height,
-                    format: image.format,
-                    pixels: &image.pixels,
-                },
-            );
+    /// The cursor image in resource `resource_id`: a 2D resource's pixels, or a 3D resource's
+    /// read back from the renderer.
+    fn cursor_pixels(&mut self, resource_id: u32) -> Result<Vec<u8>, u32> {
+        let row = CURSOR as usize * 4;
+        if let Some(image) = self.images.get(&resource_id) {
+            let stride = image.width as usize * 4;
+            return Ok((0..CURSOR as usize)
+                .flat_map(|y| {
+                    let start = (y * stride).min(image.pixels.len());
+                    let end = (start + row.min(stride)).min(image.pixels.len());
+                    let mut line = image.pixels[start..end].to_vec();
+                    line.resize(row, 0);
+                    line
+                })
+                .collect());
         }
-        let stats = &mut self.stats;
-        stats.flushes += 1;
-        let elapsed = stats.since.elapsed();
-        if elapsed >= Duration::from_secs(5) {
-            let mean = stats.transfer.as_secs_f64() * 1e3 / stats.transfers.max(1) as f64;
-            eprintln!(
-                "gpu: {} flushes in {:.1} s ({:.1}/s), transfer to host {mean:.2} ms mean, {:.2} ms max",
-                stats.flushes,
-                elapsed.as_secs_f64(),
-                stats.flushes as f64 / elapsed.as_secs_f64(),
-                stats.transfer_max.as_secs_f64() * 1e3,
-            );
-            *stats = Stats {
-                since: Instant::now(),
-                flushes: 0,
-                transfers: 0,
-                transfer: Duration::ZERO,
-                transfer_max: Duration::ZERO,
-            };
-        }
-        let Some(directory) = self.capture.as_ref().filter(|_| index == 0) else {
-            return;
+        let mut pixels = vec![0; row * CURSOR as usize];
+        let transfer = Transfer3D {
+            x: 0,
+            y: 0,
+            z: 0,
+            w: CURSOR,
+            h: CURSOR,
+            d: 1,
+            level: 0,
+            stride: row as u32,
+            layer_stride: 0,
+            offset: 0,
         };
-        let request = directory.join("capture");
-        if fs::remove_file(&request).is_ok()
-            && let Some(image) = self.images.get(&self.scanouts[0])
-            && let Err(error) = png(image, &directory.join("scanout.png"))
-        {
-            eprintln!("gpu: capture: {error}");
-        }
+        self.rutabaga
+            .transfer_read(0, resource_id, transfer, Some(IoSliceMut::new(&mut pixels)))
+            .map_err(|_| RESP_ERR_INVALID_RESOURCE_ID)?;
+        Ok(pixels)
     }
+
+    /// Hands a flush of scanout `index` to the display, and returns the frame's number.
+    fn flushed(&mut self, index: usize) -> Option<u64> {
+        let Gpu {
+            scanouts,
+            images,
+            blobs,
+            textures,
+            present,
+            ..
+        } = self;
+        frame(scanouts[index], images, blobs, textures).map(|frame| present(index, frame))
+    }
+}
+
+/// The frame `scanout` shows.
+fn frame<'a, P: Pixels>(
+    scanout: Scanout,
+    images: &'a HashMap<u32, Image<P>>,
+    blobs: &'a HashMap<u32, Blob<P>>,
+    textures: &'a HashMap<u32, P>,
+) -> Option<Frame<'a, P>> {
+    match scanout {
+        Scanout::None => None,
+        Scanout::Texture {
+            resource_id,
+            width,
+            height,
+        } => Some(Frame {
+            width,
+            height,
+            format: FORMAT_B8G8R8A8_UNORM,
+            stride: 0,
+            offset: 0,
+            pixels: textures.get(&resource_id)?,
+        }),
+        Scanout::Image(id) => images.get(&id).map(|image| Frame {
+            width: image.width,
+            height: image.height,
+            format: image.format,
+            stride: image.width * 4,
+            offset: 0,
+            pixels: &image.pixels,
+        }),
+        Scanout::Blob {
+            resource_id,
+            width,
+            height,
+            format,
+            stride,
+            offset,
+        } => Some(Frame {
+            width,
+            height,
+            format,
+            stride,
+            offset,
+            pixels: blobs.get(&resource_id)?.pixels.as_ref()?,
+        }),
+    }
+}
+
+/// The scanout of a cursor move in `request`, and its answer: moves need none of the device's
+/// state, so they are answered without waiting behind the renderer's work.
+pub fn cursor_move(request: &[u8]) -> Option<(usize, Vec<u8>)> {
+    let (hdr, body) = split::<ctrl_hdr>(request)?;
+    if hdr.type_ != CMD_MOVE_CURSOR {
+        return None;
+    }
+    let (c, _) = split::<update_cursor>(body)?;
+    let scanout = c.pos.scanout_id as usize;
+    Some((scanout, reply(RESP_OK_NODATA, &hdr).as_bytes().to_vec()))
 }
 
 fn now(bytes: Vec<u8>) -> Reply {
@@ -730,33 +1018,6 @@ fn transfer<P: Pixels>(
     Ok(())
 }
 
-/// Writes the image as an RGBA PNG.
-fn png<P: Pixels>(image: &Image<P>, path: &Path) -> Result<(), Error> {
-    let file = fs::File::create(path).map_err(|source| Error::File {
-        path: path.to_owned(),
-        source,
-    })?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), image.width, image.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let rgba: Vec<u8> = image
-        .pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|p| match image.format {
-            FORMAT_B8G8R8A8_UNORM | FORMAT_B8G8R8X8_UNORM => [p[2], p[1], p[0], 255],
-            FORMAT_A8R8G8B8_UNORM | FORMAT_X8R8G8B8_UNORM => [p[1], p[2], p[3], 255],
-            FORMAT_A8B8G8R8_UNORM | FORMAT_X8B8G8R8_UNORM => [p[3], p[2], p[1], 255],
-            _ => [p[0], p[1], p[2], 255],
-        })
-        .collect();
-    encoder
-        .write_header()
-        .and_then(|mut writer| writer.write_image_data(&rgba))
-        .map_err(|error| Error::Gpu(format!("png `{}`: {error}", path.display())))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -801,9 +1062,9 @@ mod tests {
             ring_idx: 1,
         };
         let mut fences = Fences::default();
-        fences.push(ring, 1, "a");
-        fences.push(ring, 3, "b");
-        fences.push(Ring::Global, 2, "c");
+        assert_eq!(fences.push(ring, 1, "a"), None);
+        assert_eq!(fences.push(ring, 3, "b"), None);
+        assert_eq!(fences.push(Ring::Global, 2, "c"), None);
         assert_eq!(fences.complete(Fence { ring, fence_id: 2 }), vec!["a"]);
         assert_eq!(fences.complete(Fence { ring, fence_id: 3 }), vec!["b"]);
         let global = Fence {
@@ -811,5 +1072,7 @@ mod tests {
             fence_id: 9,
         };
         assert_eq!(fences.complete(global), vec!["c"]);
+        // A fence that signals before its request is held answers the request at once.
+        assert_eq!(fences.push(ring, 3, "d"), Some("d"));
     }
 }

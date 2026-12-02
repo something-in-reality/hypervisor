@@ -1,0 +1,157 @@
+From fb97bdf22c05d27a44fb7fa0125fafb015172906 Mon Sep 17 00:00:00 2001
+From: Something in Reality <dylanphillips0000@gmail.com>
+Date: Wed, 2 Dec 2026 16:29:31 +1100
+Subject: [PATCH] vkr: give host memory imports a memory type host memory can
+ back
+
+Where dma_buf is emulated, host visible allocations and every allocation
+the guest asks to export are shm imported as host memory, and so are the
+shm resources a guest imports back. A driver can have memory types host
+memory cannot be imported into, such as KosmicKrisp's device local type
+for tiled images, which need a Metal heap: a guest exporting from, or
+importing into, such a type (zink places linear dma_buf images there)
+failed to allocate, and its next command naming the memory made the
+context fatal.
+
+Such an import takes a host visible type of the same heap instead: what
+the guest exports, linear images and buffers, host memory does back.
+Other allocations of those types are made as they are, and the guest's
+dma_buf export request, which the host can neither honour nor be shown,
+is dropped for every type.
+---
+ src/venus/vkr_device_memory.c | 72 ++++++++++++++++++++++++++---------
+ 1 file changed, 53 insertions(+), 19 deletions(-)
+
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index be39611..9d9e67d 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -285,6 +285,27 @@ vkr_shm_free(struct vkr_shm *shm)
+    free(shm);
+ }
+ 
++/* The memory type a host memory import takes for the guest's mem_type_index:
++ * itself when host visible, else a host visible type of its heap, which host
++ * memory can back where the guest's type cannot (KosmicKrisp's device local
++ * type holds tiled images, which need a Metal heap); memoryTypeCount if none.
++ */
++static uint32_t
++vkr_host_import_memory_type(const struct vkr_physical_device *physical_dev,
++                            uint32_t mem_type_index)
++{
++   const VkPhysicalDeviceMemoryProperties *props = &physical_dev->memory_properties;
++   if (props->memoryTypes[mem_type_index].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++      return mem_type_index;
++
++   for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
++      if ((props->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
++          props->memoryTypes[i].heapIndex == props->memoryTypes[mem_type_index].heapIndex)
++         return i;
++   }
++   return props->memoryTypeCount;
++}
++
+ /* Imports a shm resource, which is how this renderer shares memory where dma_buf is
+  * emulated, as host memory: the context's mapping of it, which lives as long as the
+  * resource is attached, and the guest keeps it attached while memory imports it.
+@@ -295,8 +316,11 @@ vkr_get_host_import_from_shm_resource(struct vkr_device *dev,
+                                       VkMemoryAllocateInfo *alloc_info,
+                                       VkImportMemoryHostPointerInfoEXT *out)
+ {
++   const uint32_t host_type =
++      vkr_host_import_memory_type(dev->physical_device, alloc_info->memoryTypeIndex);
+    if (!dev->physical_device->is_dma_buf_emulated ||
+-       align64(alloc_info->allocationSize, (uint64_t)getpagesize()) > res->size) {
++       align64(alloc_info->allocationSize, (uint64_t)getpagesize()) > res->size ||
++       host_type == dev->physical_device->memory_properties.memoryTypeCount) {
+       vkr_log("shm resource %u cannot back an allocation of %" PRIu64 " bytes", res->res_id,
+               alloc_info->allocationSize);
+       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+@@ -308,9 +332,8 @@ vkr_get_host_import_from_shm_resource(struct vkr_device *dev,
+    VkResult ret = dev->GetMemoryHostPointerPropertiesEXT(
+       dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+       res->u.data, &host_props);
+-   if (ret == VK_SUCCESS && !(host_props.memoryTypeBits & (1u << alloc_info->memoryTypeIndex))) {
+-      vkr_log("host memory import is unsupported for memory type %u",
+-              alloc_info->memoryTypeIndex);
++   if (ret == VK_SUCCESS && !(host_props.memoryTypeBits & (1u << host_type))) {
++      vkr_log("host memory import is unsupported for memory type %u", host_type);
+       ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    if (ret != VK_SUCCESS)
+@@ -318,6 +341,7 @@ vkr_get_host_import_from_shm_resource(struct vkr_device *dev,
+ 
+    /* A host memory import covers whole pages of the mapping */
+    alloc_info->allocationSize = align64(alloc_info->allocationSize, (uint64_t)getpagesize());
++   alloc_info->memoryTypeIndex = host_type;
+ 
+    *out = (VkImportMemoryHostPointerInfoEXT){
+       .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+@@ -337,7 +361,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    struct vkr_physical_device *physical_dev = dev->physical_device;
+ 
+    VkMemoryAllocateInfo *alloc_info = (VkMemoryAllocateInfo *)args->pAllocateInfo;
+-   const uint32_t mem_type_index = alloc_info->memoryTypeIndex;
++   uint32_t mem_type_index = alloc_info->memoryTypeIndex;
+    if (unlikely(mem_type_index >= physical_dev->memory_properties.memoryTypeCount)) {
+       args->ret = VK_ERROR_UNKNOWN;
+       return;
+@@ -388,7 +412,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+     * Skip forcing external if a valid VkImportMemoryResourceInfoMESA is provided, since
+     * the mapping will be directly set up from the existing virgl resource.
+     */
+-   const uint32_t property_flags =
++   uint32_t property_flags =
+       physical_dev->memory_properties.memoryTypes[mem_type_index].propertyFlags;
+    uint32_t valid_fd_types = 0;
+    int udmabuf_fd = -1;
+@@ -401,26 +425,36 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+     * visible memory, which is always made exportable below, and any allocation
+     * the guest itself asked to export.  The latter is only ever a dma_buf
+     * request -- dma_buf is emulated on top of VK_EXT_external_memory_host --
+-    * and is otherwise left to fall through to a host that supports no fd handle
+-    * type at all.
++    * which the host can neither honour nor be shown.  An export from a type
++    * host memory cannot back takes a host visible type of its heap (see
++    * vkr_host_import_memory_type): what the guest exports, linear images and
++    * buffers, host memory does back.  Other allocations of such types are made
++    * as they are.
+     */
+    const bool force_shm_import = physical_dev->is_dma_buf_emulated && !res_info &&
+                                  ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
+                                   might_export);
+-
+    if (force_shm_import) {
+-      if (export_info) {
+-         /* Strip export info since valid_fd_types can only be shm here.  The
+-          * guest asks for a dma_buf export when dma_buf is emulated, which
+-          * the host can neither honour nor be shown.
+-          */
+-         VkBaseInStructure *prev_of_export_info = vkr_find_prev_struct(
+-            alloc_info, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
+-
+-         prev_of_export_info->pNext = export_info->pNext;
+-         export_info = NULL;
++      mem_type_index = vkr_host_import_memory_type(physical_dev, mem_type_index);
++      if (mem_type_index == physical_dev->memory_properties.memoryTypeCount) {
++         vkr_log("no host visible memory type to export memory type %u from",
++                 alloc_info->memoryTypeIndex);
++         args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         return;
+       }
++      alloc_info->memoryTypeIndex = mem_type_index;
++      property_flags = physical_dev->memory_properties.memoryTypes[mem_type_index].propertyFlags;
++   }
++
++   if (physical_dev->is_dma_buf_emulated && export_info) {
++      VkBaseInStructure *prev_of_export_info =
++         vkr_find_prev_struct(alloc_info, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
+ 
++      prev_of_export_info->pNext = export_info->pNext;
++      export_info = NULL;
++   }
++
++   if (force_shm_import) {
+       /* Allocate shm and import it as host memory. */
+       shm = vkr_shm_alloc(alloc_info->allocationSize);
+       if (!shm) {

@@ -1,0 +1,355 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Willie Abrams <willie@pobox.com>
+Date: Sat, 31 Oct 2026 16:20:16 -0500
+Subject: [PATCH 04/12] kk: Compile layer-writing pipelines for both input
+ attachment reads
+
+A pipeline whose last pre-rasterization stage writes the layer can draw
+into a single-layer framebuffer or a layered one, and only the draw
+knows which. Linear images are about to become attachments, with one
+layer and no array view. A single-layer framebuffer can hold one, and
+there a layer other than 0 leaves every layer undefined, so the 2D read
+is right. A layered framebuffer can't, so the array read is right there.
+
+Lower such reads to both, picked by load_single_layer_fb_kk. After
+varying linking, clone the fragment shader and make that true in the
+copy and false in the original, so each folds to one read. The vertex
+shader holding the pipeline gets a second Metal render pipeline from the
+copy, bound when rendering has one layer. The copy's MSL is serialized
+with the shader.
+
+A nonzero view mask other than 0b1 needs attachments with more than one
+layer, so those pipelines keep the array read.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_cmd_draw.c          |  6 +-
+ .../vulkan/kk_nir_lower_descriptors.c         | 40 ++++++--
+ src/kosmickrisp/vulkan/kk_shader.c            | 95 ++++++++++++++++++-
+ src/kosmickrisp/vulkan/kk_shader.h            | 24 ++++-
+ 4 files changed, 152 insertions(+), 13 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index dc79dd457fc..db03a7e1609 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1046,7 +1046,11 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
+ 
+    if (IS_SHADER_DIRTY(VERTEX)) {
+       struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+-      mtl_render_set_pipeline_state(enc, vs->pipeline.gfx.render);
++      /* See KK_INPUT_READ_BY_LAYERS. Beginning rendering dirties shaders. */
++      mtl_render_pipeline_state *render = vs->pipeline.gfx.render;
++      if (vs->pipeline.gfx.render_single_layer && gfx->render.layer_count == 1u)
++         render = vs->pipeline.gfx.render_single_layer;
++      mtl_render_set_pipeline_state(enc, render);
+       if (gfx->depth_stencil_state)
+          mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+index 8d166253381..e3fac43ffcc 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -619,7 +619,7 @@ lower_input_attachment_select(nir_builder *b, nir_tex_instr *tex, void *_data)
+ {
+    const struct lower_descriptors_ctx *ctx = _data;
+ 
+-   if (ctx->input_read != KK_INPUT_READ_2D || tex->op != nir_texop_txf ||
++   if (ctx->input_read == KK_INPUT_READ_ARRAY || tex->op != nir_texop_txf ||
+        !tex->is_array || tex->is_shadow ||
+        (tex->backend_flags & KK_TEXTURE_FLAG_INPUT_SELECTED))
+       return false;
+@@ -631,12 +631,38 @@ lower_input_attachment_select(nir_builder *b, nir_tex_instr *tex, void *_data)
+ 
+    b->cursor = nir_before_instr(&tex->instr);
+ 
+-   int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+-   tex->backend_flags |= KK_TEXTURE_FLAG_INPUT_SELECTED;
+-   tex->is_array = false;
+-   tex->coord_components = 2;
+-   nir_src_rewrite(&tex->src[coord].src,
+-                   nir_trim_vector(b, tex->src[coord].src.ssa, 2));
++   if (ctx->input_read == KK_INPUT_READ_2D) {
++      int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++      tex->backend_flags |= KK_TEXTURE_FLAG_INPUT_SELECTED;
++      tex->is_array = false;
++      tex->coord_components = 2;
++      nir_src_rewrite(&tex->src[coord].src,
++                      nir_trim_vector(b, tex->src[coord].src.ssa, 2));
++      return true;
++   }
++
++   nir_tex_instr *tex_array =
++      nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
++   tex_array->backend_flags |= KK_TEXTURE_FLAG_INPUT_SELECTED;
++
++   nir_tex_instr *tex_2d =
++      nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
++   tex_2d->backend_flags |= KK_TEXTURE_FLAG_INPUT_SELECTED;
++   tex_2d->is_array = false;
++   tex_2d->coord_components = 2;
++   int coord = nir_tex_instr_src_index(tex_2d, nir_tex_src_coord);
++   /* Not inserted yet, so its sources aren't on any use list. */
++   tex_2d->src[coord].src =
++      nir_src_for_ssa(nir_trim_vector(b, tex->src[coord].src.ssa, 2));
++
++   /* Constant by the time the shader is translated, so one side folds away */
++   nir_push_if(b, nir_load_single_layer_fb_kk(b));
++   nir_builder_instr_insert(b, &tex_2d->instr);
++   nir_push_else(b, NULL);
++   nir_builder_instr_insert(b, &tex_array->instr);
++   nir_pop_if(b, NULL);
++
++   nir_def_replace(&tex->def, nir_if_phi(b, &tex_2d->def, &tex_array->def));
+    return true;
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 5412382331f..2f473bbccd0 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -860,6 +860,9 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+ 
+       /* Graphics pipeline. */
+       mtl_release(pipe->gfx.render);
++      if (pipe->gfx.render_single_layer)
++         mtl_release(pipe->gfx.render_single_layer);
++      pipe->gfx.render_single_layer = NULL;
+       if (pipe->gfx.ds_handle)
+          mtl_release(pipe->gfx.ds_handle);
+       pipe->gfx.render = NULL;
+@@ -883,6 +886,9 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+    ralloc_free((void *)shader->gs_main.entrypoint_name);
+    ralloc_free((void *)shader->gs_main.code);
+ 
++   ralloc_free((void *)shader->fs_single_layer.entrypoint_name);
++   ralloc_free((void *)shader->fs_single_layer.code);
++
+    vk_shader_free(&dev->vk, pAllocator, &shader->vk);
+ }
+ 
+@@ -1494,6 +1500,11 @@ gather_graphics_pipeline_create_info(
+          kk_msl_copy(&vs->gs_main, &s->gs_main);
+          gs = s;
+       }
++
++      if (s->info.has_fs_single_layer) {
++         kk_msl_copy(&vs->fs_single_layer, &s->fs_single_layer);
++         info->has_fs_single_layer = true;
++      }
+    }
+ 
+    uint8_t topology = state->ia->primitive_topology;
+@@ -1633,6 +1644,28 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+    if (pipe->gfx.render == NULL)
+       result = VK_ERROR_INVALID_SHADER_NV;
+ 
++   if (result == VK_SUCCESS && vs->info.has_fs_single_layer) {
++      mtl_library *single_layer_library = mtl_new_library(
++         device->mtl_compiler_handle, vs->fs_single_layer.code,
++         pdev->info.msl_version, MTL_MATH_MODE_FAST,
++         MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++      if (single_layer_library == NULL) {
++         result = VK_ERROR_INVALID_SHADER_NV;
++      } else {
++         mtl_function_descriptor *single_layer_function =
++            mtl_new_library_function_descriptor(
++               single_layer_library, vs->fs_single_layer.entrypoint_name);
++         mtl_render_pipeline_descriptor_set_fragment_shader(
++            pipeline_descriptor, single_layer_function);
++         pipe->gfx.render_single_layer = mtl_new_render_pipeline(
++            device->mtl_compiler_handle, pipeline_descriptor);
++         if (pipe->gfx.render_single_layer == NULL)
++            result = VK_ERROR_INVALID_SHADER_NV;
++         mtl_release(single_layer_function);
++         mtl_release(single_layer_library);
++      }
++   }
++
+    mtl_release(pipeline_descriptor);
+    mtl_release(fragment_function);
+    mtl_release(fragment_library);
+@@ -1702,6 +1735,18 @@ kk_forward_gs_primitive_id(nir_shader *gs, nir_shader *fs)
+    gs->info.outputs_written |= BITFIELD64_BIT(slot);
+ }
+ 
++static bool
++resolve_single_layer_fb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_single_layer_fb_kk)
++      return false;
++
++   const bool *single_layer = data;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def_replace(&intr->def, nir_imm_bool(b, *single_layer));
++   return true;
++}
++
+ static VkResult
+ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+                    struct vk_shader_compile_info *infos,
+@@ -1734,7 +1779,7 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+          if (infos[i].stage == MESA_SHADER_FRAGMENT)
+             continue;
+          if (infos[i].nir->info.outputs_written & VARYING_BIT_LAYER)
+-            input_read = KK_INPUT_READ_ARRAY;
++            input_read = KK_INPUT_READ_BY_LAYERS;
+          break;
+       }
+    }
+@@ -1792,6 +1837,26 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+    nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
+                          UINT32_MAX, nir_opts, NULL, NULL);
+ 
++   /* Split a fragment shader that reads input attachments by the
++    * framebuffer's layers into one per layer count.
++    */
++   nir_shader *fs_single_layer = NULL;
++   if (input_read == KK_INPUT_READ_BY_LAYERS) {
++      nir_shader *fs = nir_shaders[total_shaders - 1u];
++      bool single_layer = false;
++      fs_single_layer = nir_shader_clone(NULL, fs);
++      if (nir_shader_intrinsics_pass(fs, resolve_single_layer_fb,
++                                     nir_metadata_control_flow,
++                                     &single_layer)) {
++         single_layer = true;
++         nir_shader_intrinsics_pass(fs_single_layer, resolve_single_layer_fb,
++                                    nir_metadata_control_flow, &single_layer);
++      } else {
++         ralloc_free(fs_single_layer);
++         fs_single_layer = NULL;
++      }
++   }
++
+    for (uint32_t i = 0; i < total_shaders; i++) {
+       struct kk_shader *prev_stage = i > 0 ? shaders[i - 1] : NULL;
+       result =
+@@ -1806,6 +1871,7 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+          /* Clean up all the NIR after this point */
+          for (uint32_t j = i + 1; j < total_shaders; j++)
+             ralloc_free(nir_shaders[j]);
++         ralloc_free(fs_single_layer);
+ 
+          /* Memset the output array */
+          memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+@@ -1814,12 +1880,29 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+       }
+    }
+ 
++   if (fs_single_layer) {
++      struct kk_shader *fs = shaders[total_shaders - 1u];
++      struct kk_shader *single_layer;
++      result = kk_compile_shader(dev, fs_single_layer,
++                                 shaders[total_shaders - 2u], vertex_robustness,
++                                 state, pAllocator, &single_layer, apply_wa19);
++      if (result == VK_SUCCESS) {
++         fs->fs_single_layer = single_layer->msl_data[MESA_SHADER_FRAGMENT];
++         fs->info.has_fs_single_layer = true;
++         single_layer->msl_data[MESA_SHADER_FRAGMENT] =
++            (struct msl_compile_data){0};
++         kk_shader_destroy(&dev->vk, single_layer, pAllocator);
++      }
++   }
++
+    /* Compile pipeline:
+     * 1. Compute pipeline
+     * 2. Graphics with all stages (since we don't support GPL nor shader
+     * objects for now). This will be addressed later.
+     */
+-   if (shaders[0]->vk.stage == MESA_SHADER_COMPUTE) {
++   if (result != VK_SUCCESS) {
++      /* Cleaned up below */
++   } else if (shaders[0]->vk.stage == MESA_SHADER_COMPUTE) {
+       struct kk_shader *s = shaders[0];
+       uint32_t local_size_threads = s->info.cs.local_size.x *
+                                     s->info.cs.local_size.y *
+@@ -1886,6 +1969,8 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
+    }
+    if (kk_has_gs_main(&shader->info))
+       kk_msl_serialize(&shader->gs_main, blob);
++   if (shader->info.has_fs_single_layer)
++      kk_msl_serialize(&shader->fs_single_layer, blob);
+ 
+    return !blob->out_of_memory;
+ }
+@@ -1950,6 +2035,12 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+          goto fail;
+    }
+ 
++   if (info.has_fs_single_layer) {
++      result = kk_msl_deserialize(blob, &shader->fs_single_layer);
++      if (result != VK_SUCCESS)
++         goto fail;
++   }
++
+    if (info.stage == MESA_SHADER_COMPUTE) {
+       uint32_t local_size_threads = shader->info.cs.local_size.x *
+                                     shader->info.cs.local_size.y *
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 37c89c1ea92..38c1f47f6db 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -57,6 +57,10 @@ struct kk_shader_info {
+    /* Outputs a VS, or a TES followed by a GS, writes for the next stage */
+    uint64_t outputs_written;
+ 
++   /* A fragment shader, and the VS holding its pipeline, has a variant for
++    * single-layer framebuffers (see KK_INPUT_READ_BY_LAYERS) */
++   bool has_fs_single_layer;
++
+    union {
+       /* Vertex shader is the pipeline, store all relevant data here. */
+       struct {
+@@ -122,6 +126,9 @@ struct kk_pipeline_handles {
+    union {
+       struct {
+          mtl_render_pipeline_state *render;
++         /* Bound instead of render when the framebuffer has one layer, if
++          * the fragment shader has that variant */
++         mtl_render_pipeline_state *render_single_layer;
+          /* VS, TCS, TES and the GS compute pass at most run before the render
+           * pipeline. */
+          mtl_compute_pipeline_state *pre_render[4];
+@@ -146,6 +153,9 @@ struct kk_shader {
+    /* Compute pass of a GS. Its rasterization VS is in
+     * msl_data[MESA_SHADER_GEOMETRY]. */
+    struct msl_compile_data gs_main;
++   /* Fragment shader for single-layer framebuffers, if info.has_fs_single_layer
++    */
++   struct msl_compile_data fs_single_layer;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
+@@ -168,13 +178,21 @@ kk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
+ }
+ 
+ /* How input attachments read as textures are read. They're 2D arrays, and
+- * every single-sample one also has a 2D view of its first layer.
++ * every single-sample one also has a 2D view of its first layer. Metal can't
++ * view linear textures as arrays, so a linear image will only have the 2D
++ * view.
+  */
+ enum kk_input_read {
+    /* The pipeline only renders layer 0 */
+    KK_INPUT_READ_2D,
+-   /* The pipeline can render other layers */
++   /* Views past the first need attachments with more layers than a linear
++    * image has */
+    KK_INPUT_READ_ARRAY,
++   /* A pre-rasterization stage picks the layer. Only a single-layer
++    * framebuffer can hold a linear image, and only its layer 0 is defined.
++    * The fragment shader is compiled both ways and the draw picks one.
++    */
++   KK_INPUT_READ_BY_LAYERS,
+ };
+ 
+ bool
+@@ -197,7 +215,7 @@ bool kk_nir_lower_fs_multiview(nir_shader *nir, uint32_t view_mask);
+ 
+ /* Indicates that the sampler should be overridden to clamp to 0 instead of 1 */
+ #define KK_TEXTURE_FLAG_CLAMP_TO_0 (1 << 0)
+-/* Input attachment read already turned into its 2D read */
++/* Input attachment read already picked as its array or 2D read */
+ #define KK_TEXTURE_FLAG_INPUT_SELECTED (1 << 1)
+ 
+ bool kk_nir_lower_custom_border(nir_shader *nir);

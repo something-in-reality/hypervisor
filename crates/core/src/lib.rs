@@ -3,6 +3,7 @@
 
 pub mod clipboard;
 pub mod config;
+pub mod display;
 pub mod input;
 pub mod memory;
 pub mod plan;

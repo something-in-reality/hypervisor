@@ -1,0 +1,220 @@
+diff -ru a/src/backend/drm/compositor/mod.rs b/src/backend/drm/compositor/mod.rs
+--- a/src/backend/drm/compositor/mod.rs	2026-12-02 17:33:47.700317100 +1100
++++ b/src/backend/drm/compositor/mod.rs	2026-12-02 19:43:27.796693972 +1100
+@@ -487,6 +487,8 @@
+     pub damage_clips: Option<PlaneDamageClips>,
+     pub plane_claim: PlaneClaim,
+     pub sync: Option<(SyncPoint, Option<Arc<OwnedFd>>)>,
++    /// The pointer's place in a cursor plane's buffer
++    pub hotspot: Option<Point<i32, Physical>>,
+ }
+ 
+ impl<B: Buffer, F: Framebuffer> PlaneConfig<B, F> {
+@@ -505,6 +507,7 @@
+             damage_clips: self.damage_clips.clone(),
+             plane_claim: self.plane_claim.clone(),
+             sync: self.sync.clone(),
++            hotspot: self.hotspot,
+         }
+     }
+ }
+@@ -815,6 +818,7 @@
+                     transform: config.properties.transform,
+                     damage_clips: config.damage_clips.as_ref().map(|d| d.blob()),
+                     fb: *config.buffer.as_ref(),
++                    hotspot: config.hotspot,
+                     fence: config
+                         .sync
+                         .as_ref()
+@@ -1555,6 +1559,7 @@
+             needs_test: true,
+             element_state: None,
+             config: Some(PlaneConfig {
++                hotspot: None,
+                 properties: PlaneProperties {
+                     src: Rectangle::from_size(dmabuf.size()).to_f64(),
+                     dst: Rectangle::from_size(mode_size),
+@@ -1820,6 +1825,7 @@
+             needs_test: false,
+             element_state: None,
+             config: Some(PlaneConfig {
++                hotspot: None,
+                 properties: PlaneProperties {
+                     src: Rectangle::from_size(dmabuf.size()).to_f64(),
+                     dst: Rectangle::from_size(current_size),
+@@ -3033,7 +3039,7 @@
+         };
+ 
+         // only try to assign elements on a cursor plane that indicate so
+-        if element.kind() != Kind::Cursor {
++        if !matches!(element.kind(), Kind::Cursor | Kind::CursorWithHotspot { .. }) {
+             trace!(
+                 "skipping element {:?} on cursor plane(s), element kind not cursor",
+                 element.id(),
+@@ -3125,6 +3131,11 @@
+             .transform_point_in(element.location(scale), &output_geometry.size)
+             - output_transform.transform_point_in(Point::default(), &cursor_plane_size);
+ 
++        let hotspot = match element.kind() {
++            Kind::CursorWithHotspot { hotspot } => Some(hotspot),
++            _ => None,
++        };
++
+         let previous_state = self
+             .pending_frame
+             .as_ref()
+@@ -3196,6 +3207,7 @@
+             plane_state.needs_test = false;
+             let config = plane_state.config.as_mut().unwrap();
+             config.properties.dst.loc = cursor_plane_location;
++            config.hotspot = hotspot;
+             frame_state.set_state(plane_info.handle, plane_state);
+             return Some(plane_info.into());
+         }
+@@ -3376,6 +3388,7 @@
+             damage_clips: None,
+             plane_claim,
+             sync: None,
++            hotspot,
+         };
+         let is_compatible = previous_state
+             .plane_state(plane_info.handle)
+@@ -3718,7 +3731,10 @@
+         }
+ 
+         // only try to assign elements on an overlay plane that indicate so
+-        if element.kind() != Kind::ScanoutCandidate && element.kind() != Kind::Cursor {
++        if !matches!(
++            element.kind(),
++            Kind::ScanoutCandidate | Kind::Cursor | Kind::CursorWithHotspot { .. }
++        ) {
+             trace!(
+                 "skipping element {:?} on overlay plane(s), element kind not scanout-candidate/cursor",
+                 element.id(),
+@@ -3975,6 +3991,7 @@
+         };
+ 
+         let config = PlaneConfig {
++            hotspot: None,
+             properties: element_config.properties,
+             buffer: element_config.buffer.clone(),
+             damage_clips,
+diff -ru a/src/backend/drm/device/mod.rs b/src/backend/drm/device/mod.rs
+--- a/src/backend/drm/device/mod.rs	2026-12-02 17:33:47.701253397 +1100
++++ b/src/backend/drm/device/mod.rs	2026-12-02 17:34:33.334704829 +1100
+@@ -250,6 +250,9 @@
+ 
+         Ok(
+             if !force_legacy && fd.set_client_capability(ClientCapability::Atomic, true).is_ok() {
++                // Para-virtualized drivers show their cursor plane only to clients that set its
++                // hotspot.
++                let _ = fd.set_client_capability(ClientCapability::CursorPlaneHotspot, true);
+                 DrmDeviceInternal::Atomic(AtomicDrmDevice::new(fd, active, disable_connectors)?)
+             } else {
+                 info!("Falling back to LegacyDrmDevice");
+diff -ru a/src/backend/drm/surface/atomic.rs b/src/backend/drm/surface/atomic.rs
+--- a/src/backend/drm/surface/atomic.rs	2026-12-02 17:33:47.701032938 +1100
++++ b/src/backend/drm/surface/atomic.rs	2026-12-02 17:34:33.334574912 +1100
+@@ -343,6 +343,7 @@
+             let plane_state = PlaneState {
+                 handle: self.plane,
+                 config: Some(PlaneConfig {
++                    hotspot: None,
+                     src: Rectangle::from_size(pending.mode.size().into()).to_f64(),
+                     dst: Rectangle::from_size(
+                         (pending.mode.size().0 as i32, pending.mode.size().1 as i32).into(),
+@@ -402,6 +403,7 @@
+         let plane_state = PlaneState {
+             handle: self.plane,
+             config: Some(PlaneConfig {
++                hotspot: None,
+                 src: Rectangle::from_size(pending.mode.size().into()).to_f64(),
+                 dst: Rectangle::from_size(
+                     (pending.mode.size().0 as i32, pending.mode.size().1 as i32).into(),
+@@ -462,6 +464,7 @@
+         let plane_state = PlaneState {
+             handle: self.plane,
+             config: Some(PlaneConfig {
++                hotspot: None,
+                 src: Rectangle::from_size(pending.mode.size().into()).to_f64(),
+                 dst: Rectangle::from_size(
+                     (pending.mode.size().0 as i32, pending.mode.size().1 as i32).into(),
+@@ -518,6 +521,7 @@
+         let plane_state = PlaneState {
+             handle: self.plane,
+             config: Some(PlaneConfig {
++                hotspot: None,
+                 src: Rectangle::from_size(mode.size().into()).to_f64(),
+                 dst: Rectangle::from_size((mode.size().0 as i32, mode.size().1 as i32).into()),
+                 transform: Transform::Normal,
+@@ -638,6 +642,7 @@
+         let plane_config = PlaneState {
+             handle: self.plane,
+             config: Some(PlaneConfig {
++                hotspot: None,
+                 src: Rectangle::from_size(pending.mode.size().into()).to_f64(),
+                 dst: Rectangle::from_size(
+                     (pending.mode.size().0 as i32, pending.mode.size().1 as i32).into(),
+@@ -1268,6 +1273,11 @@
+                     plane_props.insert("FB_DAMAGE_CLIPS", property::Value::Blob(0));
+                 }
+             }
++            if self.mapping.plane_prop_handle(handle, "HOTSPOT_X").is_ok() {
++                let hotspot = config.hotspot.unwrap_or_default();
++                plane_props.insert("HOTSPOT_X", property::Value::SignedRange(hotspot.x as i64));
++                plane_props.insert("HOTSPOT_Y", property::Value::SignedRange(hotspot.y as i64));
++            }
+             if self.mapping.plane_prop_handle(handle, "IN_FENCE_FD").is_ok() {
+                 if let Some(fence) = config.fence.as_ref().map(|f| f.as_raw_fd()) {
+                     plane_props.insert("IN_FENCE_FD", property::Value::SignedRange(fence as i64));
+diff -ru a/src/backend/drm/surface/gbm.rs b/src/backend/drm/surface/gbm.rs
+--- a/src/backend/drm/surface/gbm.rs	2026-12-02 17:33:47.701071854 +1100
++++ b/src/backend/drm/surface/gbm.rs	2026-12-02 17:34:33.334388702 +1100
+@@ -219,6 +219,7 @@
+         let plane_state = PlaneState {
+             handle: drm.plane(),
+             config: Some(PlaneConfig {
++                hotspot: None,
+                 src: Rectangle::from_size((mode.size().0 as i32, mode.size().1 as i32).into()).to_f64(),
+                 dst: Rectangle::from_size((mode.size().0 as i32, mode.size().1 as i32).into()),
+                 alpha: 1.0,
+@@ -378,6 +379,7 @@
+         let plane_state = PlaneState {
+             handle: self.plane(),
+             config: Some(PlaneConfig {
++                hotspot: None,
+                 src,
+                 dst,
+                 transform: Transform::Normal,
+diff -ru a/src/backend/drm/surface/mod.rs b/src/backend/drm/surface/mod.rs
+--- a/src/backend/drm/surface/mod.rs	2026-12-02 17:33:47.701113105 +1100
++++ b/src/backend/drm/surface/mod.rs	2026-12-02 17:34:22.318351483 +1100
+@@ -155,6 +155,8 @@
+     pub fb: framebuffer::Handle,
+     /// Optional fence
+     pub fence: Option<BorrowedFd<'a>>,
++    /// The pointer's place in a cursor plane's framebuffer
++    pub hotspot: Option<Point<i32, Physical>>,
+ }
+ 
+ /// VRR support state
+diff -ru a/src/backend/renderer/element/mod.rs b/src/backend/renderer/element/mod.rs
+--- a/src/backend/renderer/element/mod.rs	2026-12-02 19:43:27.770081095 +1100
++++ b/src/backend/renderer/element/mod.rs	2026-12-02 19:43:27.786257197 +1100
+@@ -492,6 +492,16 @@
+     /// Not marking a cursor element as `Cursor` may result in lower performance and increased power usage.
+     /// In contrast, marking elements that change frequently as `Cursor` can degrade performance significantly.
+     Cursor,
++    /// The element represents a cursor whose hotspot is known
++    ///
++    /// Handled as [`Kind::Cursor`]. The hotspot is the pointer's position relative to the
++    /// element's location in physical coordinates. Drivers for para-virtualized hardware hand
++    /// the hotspot of a cursor plane to the host, which shows the plane's image as its own
++    /// pointer; the kernel only exposes their cursor planes to clients that provide it.
++    CursorWithHotspot {
++        /// Position of the pointer relative to the element's location
++        hotspot: Point<i32, Physical>,
++    },
+     /// The element is a good candidate for scanout
+     ///
+     /// An element marked as a scanout candidate is expected to refresh frequently or with a constant rate.

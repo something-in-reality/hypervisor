@@ -240,6 +240,12 @@ pub fn plan(running: Option<&Running>, candidate: &Config, host: &Host, peers: &
             Effect::AtRestart,
         ),
         (
+            "renderer",
+            was.renderer.to_string(),
+            is.renderer.to_string(),
+            Effect::AtRestart,
+        ),
+        (
             "share",
             list(
                 was.shares

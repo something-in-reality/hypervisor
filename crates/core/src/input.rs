@@ -1,24 +1,24 @@
-//! The Mac's keyboard and trackpad as the guest's evdev devices: key codes, and the touchpad's
-//! multitouch protocol (type B) from the trackpad's touches.
+//! The Mac's keyboard and pointer as the guest's evdev devices: key codes, and an absolute pointer
+//! whose position is the Mac cursor's over the guest's displays, with a mouse's buttons and
+//! high-resolution wheels.
 
-use crate::protocol::{Device, InputEvent, TOUCHPAD};
+use crate::protocol::{Device, InputEvent, POINTER};
 
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
+pub const EV_REL: u16 = 0x02;
 pub const EV_ABS: u16 = 0x03;
 pub const BTN_LEFT: u16 = 0x110;
-const BTN_TOOL_FINGER: u16 = 0x145;
-const BTN_TOUCH: u16 = 0x14a;
-const BTN_TOOL_DOUBLETAP: u16 = 0x14d;
-const BTN_TOOL_TRIPLETAP: u16 = 0x14e;
-const BTN_TOOL_QUADTAP: u16 = 0x14f;
-const BTN_TOOL_QUINTTAP: u16 = 0x148;
-const ABS_X: u16 = 0x00;
-const ABS_Y: u16 = 0x01;
-const ABS_MT_SLOT: u16 = 0x2f;
-const ABS_MT_POSITION_X: u16 = 0x35;
-const ABS_MT_POSITION_Y: u16 = 0x36;
-const ABS_MT_TRACKING_ID: u16 = 0x39;
+pub const BTN_RIGHT: u16 = 0x111;
+pub const BTN_MIDDLE: u16 = 0x112;
+pub const BTN_SIDE: u16 = 0x113;
+pub const BTN_EXTRA: u16 = 0x114;
+pub const REL_HWHEEL: u16 = 0x06;
+pub const REL_WHEEL: u16 = 0x08;
+pub const REL_WHEEL_HI_RES: u16 = 0x0b;
+pub const REL_HWHEEL_HI_RES: u16 = 0x0c;
+pub const ABS_X: u16 = 0x00;
+pub const ABS_Y: u16 = 0x01;
 
 /// The Linux key code (`KEY_*`) of a Mac virtual key code (`kVK_*`).
 pub fn key(mac: u16) -> Option<u16> {
@@ -153,102 +153,111 @@ pub fn press(code: u16, down: bool) -> [InputEvent; 2] {
     ]
 }
 
-/// A trackpad touch's phase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
-    /// The finger touches.
-    Touching,
-    /// The finger lifted, or the touch was cancelled.
-    Ended,
-}
-
-/// A trackpad touch: its identity, phase and normalized position (0 to 1, origin bottom left).
-#[derive(Debug, Clone, Copy)]
-pub struct Touch {
-    pub identity: u64,
-    pub phase: Phase,
-    pub x: f64,
-    pub y: f64,
-}
-
-/// The touchpad's slots: which touch holds each, and its tracking id.
+/// The pointer: the Mac cursor's position over the guest's displays, a mouse's buttons 1 to 5,
+/// and wheels in high-resolution units (120 a detent) with the detents they add up to.
 #[derive(Default)]
-pub struct Touchpad {
-    slots: [Option<(u64, i32)>; 10],
-    tracking: i32,
+pub struct Pointer {
+    /// Wheel turns not yet sent: fractions of a unit.
+    wheel: (f64, f64),
+    /// High-resolution units sent since the last whole detent.
+    detents: (i32, i32),
 }
 
-impl Touchpad {
-    /// The events that bring the guest's touchpad to `touches`, the trackpad's touches now.
-    pub fn update(&mut self, touches: &[Touch]) -> Vec<InputEvent> {
-        let mut events = Vec::new();
-        let abs = |code, value| event(Device::Touchpad, EV_ABS, code, value);
-        let position = |touch: &Touch| {
-            let x = (touch.x.clamp(0.0, 1.0) * TOUCHPAD.0 as f64) as i32;
-            let y = ((1.0 - touch.y.clamp(0.0, 1.0)) * TOUCHPAD.1 as f64) as i32;
-            (x, y)
+impl Pointer {
+    /// The pointer at `x`, `y` of display `index`, each from 0 at the display's left or top to 1.
+    /// The device's axes span the guest's displays, `displays` their sizes in pixels, as a
+    /// compositor lays them out by default: left to right in order, their tops aligned.
+    pub fn position(displays: &[(u32, u32)], index: usize, x: f64, y: f64) -> [InputEvent; 3] {
+        let width: f64 = displays.iter().map(|&(w, _)| f64::from(w)).sum();
+        let height = displays.iter().map(|&(_, h)| h).max().unwrap_or(0);
+        let left: f64 = displays[..index].iter().map(|&(w, _)| f64::from(w)).sum();
+        let (w, h) = displays[index];
+        let axis = |pixels: f64, span: f64| {
+            let units = f64::from(POINTER) + 1.0;
+            ((pixels / span.max(1.0) * units) as i32).clamp(0, POINTER)
         };
-        for touch in touches {
-            let held = self
-                .slots
-                .iter()
-                .position(|slot| slot.is_some_and(|(identity, _)| identity == touch.identity));
-            match (touch.phase, held) {
-                (Phase::Touching, held) => {
-                    let slot = match held {
-                        Some(slot) => slot,
-                        None => {
-                            let Some(free) = self.slots.iter().position(Option::is_none) else {
-                                continue;
-                            };
-                            self.tracking = (self.tracking + 1) & 0xffff;
-                            self.slots[free] = Some((touch.identity, self.tracking));
-                            events.push(abs(ABS_MT_SLOT, free as i32));
-                            events.push(abs(ABS_MT_TRACKING_ID, self.tracking));
-                            free
-                        }
-                    };
-                    let (x, y) = position(touch);
-                    events.push(abs(ABS_MT_SLOT, slot as i32));
-                    events.push(abs(ABS_MT_POSITION_X, x));
-                    events.push(abs(ABS_MT_POSITION_Y, y));
-                }
-                (Phase::Ended, Some(slot)) => {
-                    self.slots[slot] = None;
-                    events.push(abs(ABS_MT_SLOT, slot as i32));
-                    events.push(abs(ABS_MT_TRACKING_ID, -1));
-                }
-                (Phase::Ended, None) => {}
-            }
-        }
-        let count = self.slots.iter().flatten().count();
-        let key = |code, on: bool| event(Device::Touchpad, EV_KEY, code, on.into());
-        events.push(key(BTN_TOUCH, count > 0));
-        for (code, fingers) in [
-            (BTN_TOOL_FINGER, 1),
-            (BTN_TOOL_DOUBLETAP, 2),
-            (BTN_TOOL_TRIPLETAP, 3),
-            (BTN_TOOL_QUADTAP, 4),
-            (BTN_TOOL_QUINTTAP, 5),
-        ] {
-            events.push(key(code, count == fingers || (fingers == 5 && count > 5)));
-        }
-        if let Some(first) = touches.iter().find(|touch| touch.phase == Phase::Touching) {
-            let (x, y) = position(first);
-            events.push(abs(ABS_X, x));
-            events.push(abs(ABS_Y, y));
-        }
-        events.push(event(Device::Touchpad, EV_SYN, 0, 0));
-        events
-    }
-
-    /// The touchpad's button: the trackpad clicked (`true`) or released.
-    pub fn click(down: bool) -> [InputEvent; 2] {
         [
-            event(Device::Touchpad, EV_KEY, BTN_LEFT, down.into()),
-            event(Device::Touchpad, EV_SYN, 0, 0),
+            event(
+                Device::Pointer,
+                EV_ABS,
+                ABS_X,
+                axis(left + x.clamp(0.0, 1.0) * f64::from(w), width),
+            ),
+            event(
+                Device::Pointer,
+                EV_ABS,
+                ABS_Y,
+                axis(y.clamp(0.0, 1.0) * f64::from(h), f64::from(height)),
+            ),
+            event(Device::Pointer, EV_SYN, 0, 0),
         ]
     }
+
+    /// The Linux button code (`BTN_*`) of a Mac mouse button number (0 left, 1 right, 2 middle,
+    /// 3 back, 4 forward).
+    pub fn button_code(number: isize) -> Option<u16> {
+        Some(match number {
+            0 => BTN_LEFT,
+            1 => BTN_RIGHT,
+            2 => BTN_MIDDLE,
+            3 => BTN_SIDE,
+            4 => BTN_EXTRA,
+            _ => return None,
+        })
+    }
+
+    /// A button's press (`true`) or release.
+    pub fn button(code: u16, down: bool) -> [InputEvent; 2] {
+        [
+            event(Device::Pointer, EV_KEY, code, down.into()),
+            event(Device::Pointer, EV_SYN, 0, 0),
+        ]
+    }
+
+    /// Wheel turns of `dx` and `dy` detents (right and up positive), fractions included.
+    pub fn wheel(&mut self, dx: f64, dy: f64) -> Vec<InputEvent> {
+        let mut events = Vec::new();
+        for (turn, remainder, detents, high, low) in [
+            (
+                dy,
+                &mut self.wheel.1,
+                &mut self.detents.1,
+                REL_WHEEL_HI_RES,
+                REL_WHEEL,
+            ),
+            (
+                dx,
+                &mut self.wheel.0,
+                &mut self.detents.0,
+                REL_HWHEEL_HI_RES,
+                REL_HWHEEL,
+            ),
+        ] {
+            let units = take(remainder, turn * 120.0);
+            if units == 0 {
+                continue;
+            }
+            events.push(event(Device::Pointer, EV_REL, high, units));
+            *detents += units;
+            let whole = *detents / 120;
+            if whole != 0 {
+                *detents -= whole * 120;
+                events.push(event(Device::Pointer, EV_REL, low, whole));
+            }
+        }
+        if !events.is_empty() {
+            events.push(event(Device::Pointer, EV_SYN, 0, 0));
+        }
+        events
+    }
+}
+
+/// Adds `amount` to `remainder` and takes out its whole part.
+fn take(remainder: &mut f64, amount: f64) -> i32 {
+    *remainder += amount;
+    let whole = remainder.trunc();
+    *remainder -= whole;
+    whole as i32
 }
 
 fn event(device: Device, kind: u16, code: u16, value: i32) -> InputEvent {
@@ -264,19 +273,10 @@ fn event(device: Device, kind: u16, code: u16, value: i32) -> InputEvent {
 mod tests {
     use super::*;
 
-    fn touch(identity: u64, phase: Phase, x: f64) -> Touch {
-        Touch {
-            identity,
-            phase,
-            x,
-            y: 0.0,
-        }
-    }
-
-    fn values(events: &[InputEvent], code: u16) -> Vec<i32> {
+    fn values(events: &[InputEvent], kind: u16, code: u16) -> Vec<i32> {
         events
             .iter()
-            .filter(|e| e.kind == EV_ABS && e.code == code)
+            .filter(|e| e.kind == kind && e.code == code)
             .map(|e| e.value)
             .collect()
     }
@@ -290,26 +290,40 @@ mod tests {
     }
 
     #[test]
-    fn touches_take_slots_and_release_them() {
-        let mut pad = Touchpad::default();
-        let first = pad.update(&[
-            touch(7, Phase::Touching, 0.5),
-            touch(9, Phase::Touching, 1.0),
-        ]);
-        assert_eq!(values(&first, ABS_MT_TRACKING_ID), vec![1, 2]);
-        assert_eq!(values(&first, ABS_MT_POSITION_X), vec![7500, 15000]);
-        assert!(
-            first
-                .iter()
-                .any(|e| e.code == BTN_TOOL_DOUBLETAP && e.value == 1)
-        );
-        let lifted = pad.update(&[touch(7, Phase::Ended, 0.5), touch(9, Phase::Touching, 1.0)]);
-        assert_eq!(values(&lifted, ABS_MT_TRACKING_ID), vec![-1]);
-        assert!(
-            lifted
-                .iter()
-                .any(|e| e.code == BTN_TOOL_FINGER && e.value == 1)
-        );
-        assert_eq!(lifted.last().map(|e| e.kind), Some(EV_SYN));
+    fn the_pointer_spans_the_displays_left_to_right() {
+        let one = [(3024, 1964)];
+        let centre = Pointer::position(&one, 0, 0.5, 0.5);
+        assert_eq!(values(&centre, EV_ABS, ABS_X), vec![32768]);
+        assert_eq!(values(&centre, EV_ABS, ABS_Y), vec![32768]);
+        assert_eq!(centre[2].kind, EV_SYN);
+        let corner = Pointer::position(&one, 0, 1.0, 1.0);
+        assert_eq!(values(&corner, EV_ABS, ABS_X), vec![POINTER]);
+        assert_eq!(values(&corner, EV_ABS, ABS_Y), vec![POINTER]);
+
+        // The second of two displays starts where the first ends; a shorter display's bottom
+        // is above the taller one's.
+        let two = [(1000, 500), (3000, 1000)];
+        let second = Pointer::position(&two, 1, 0.0, 1.0);
+        assert_eq!(values(&second, EV_ABS, ABS_X), vec![16384]);
+        assert_eq!(values(&second, EV_ABS, ABS_Y), vec![POINTER]);
+        let first = Pointer::position(&two, 0, 0.5, 1.0);
+        assert_eq!(values(&first, EV_ABS, ABS_X), vec![8192]);
+        assert_eq!(values(&first, EV_ABS, ABS_Y), vec![32768]);
+    }
+
+    #[test]
+    fn a_wheel_sends_high_resolution_units_and_whole_detents() {
+        let mut pointer = Pointer::default();
+        let hi_res = |events: &[InputEvent]| values(events, EV_REL, REL_WHEEL_HI_RES);
+        assert_eq!(hi_res(&pointer.wheel(0.0, 0.5)), vec![60]);
+        assert_eq!(hi_res(&pointer.wheel(0.0, 0.5)), vec![60]);
+        assert!(pointer.wheel(0.0, 0.0).is_empty());
+        let mut pointer = Pointer::default();
+        let events = pointer.wheel(-1.0, 1.0);
+        assert_eq!(values(&events, EV_REL, REL_WHEEL), vec![1]);
+        assert_eq!(values(&events, EV_REL, REL_HWHEEL), vec![-1]);
+        let mut pointer = Pointer::default();
+        pointer.wheel(0.0, 0.5);
+        assert_eq!(values(&pointer.wheel(0.0, 0.5), EV_REL, REL_WHEEL), vec![1]);
     }
 }

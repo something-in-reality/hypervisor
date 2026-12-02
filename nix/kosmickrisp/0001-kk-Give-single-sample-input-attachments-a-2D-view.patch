@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Willie Abrams <willie@pobox.com>
+Date: Sat, 31 Oct 2026 16:20:15 -0500
+Subject: [PATCH 01/12] kk: Give single-sample input attachments a 2D view
+
+Input attachments that aren't framebuffer fetches are read as 2D arrays,
+and Metal can't view linear textures as arrays. Give every single-sample
+input attachment view that isn't 3D a 2D view of its first layer, and
+its descriptor a 2D ID beside the array one, from the padding. Nothing
+reads the 2D ID yet.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_descriptor_set.c   |  5 +++-
+ src/kosmickrisp/vulkan/kk_descriptor_types.h |  7 +++++-
+ src/kosmickrisp/vulkan/kk_image_view.c       | 25 ++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_image_view.h       |  4 ++++
+ 4 files changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+index c817d18b6c9..731ae81f78a 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -68,9 +68,12 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
+       plane_count = view->plane_count;
+       for (uint8_t plane = 0; plane < plane_count; plane++) {
+          if (is_input_attachment) {
+-            assert(view->planes[plane].input_gpu_resource_id);
++            assert(view->planes[plane].input_gpu_resource_id ||
++                   view->planes[plane].input_2d_gpu_resource_id);
+             desc[plane].image_gpu_resource_id =
+                view->planes[plane].input_gpu_resource_id;
++            desc[plane].input_2d_gpu_resource_id =
++               view->planes[plane].input_2d_gpu_resource_id;
+          } else {
+             assert(view->planes[plane].sampled_gpu_resource_id);
+             desc[plane].image_gpu_resource_id =
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_types.h b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+index 3c0f8b8b79a..0141b36b17d 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_types.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+@@ -28,7 +28,12 @@ struct kk_sampled_image_descriptor {
+ 
+    uint16_t pad_to_64_bits;
+    uint32_t border[4];
+-   uint64_t pad_to_power_2[3];
++
++   /* Single-sample input attachments only: a 2D view of the first layer,
++    * beside the array view in image_gpu_resource_id.
++    */
++   uint64_t input_2d_gpu_resource_id;
++   uint64_t pad_to_power_2[2];
+ };
+ 
+ static_assert(sizeof(struct kk_sampled_image_descriptor) == 64,
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.c b/src/kosmickrisp/vulkan/kk_image_view.c
+index d87825821f2..e63df3219bd 100644
+--- a/src/kosmickrisp/vulkan/kk_image_view.c
++++ b/src/kosmickrisp/vulkan/kk_image_view.c
+@@ -220,6 +220,26 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+           * 0, 1) for d/s attachments and render targets cannot have swizzle
+           * according to Metal...
+           */
++         if ((view->vk.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
++             image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
++             view_layout.view_type != VK_IMAGE_VIEW_TYPE_3D) {
++            /* A 2D view of the first layer. Always a view: the image's
++             * texture has no swizzle. 3D views can't be input attachments,
++             * and Metal has no 2D view of a 3D texture.
++             */
++            VkImageViewType original_type = view_layout.view_type;
++            uint32_t original_len = view_layout.array_len;
++            view_layout.view_type = VK_IMAGE_VIEW_TYPE_2D;
++            view_layout.array_len = 1u;
++            view->planes[view_plane].mtl_handle_input_2d =
++               mtl_new_texture_view_with(mtl_handle, &view_layout, true);
++            view->planes[view_plane].input_2d_gpu_resource_id =
++               mtl_texture_get_gpu_resource_id(
++                  view->planes[view_plane].mtl_handle_input_2d);
++            view_layout.view_type = original_type;
++            view_layout.array_len = original_len;
++         }
++
+          if (view->vk.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) {
+             VkImageViewType original_type = view_layout.view_type;
+             bool requires_subresource =
+@@ -270,6 +290,9 @@ kk_image_view_finish(struct kk_device *dev, struct kk_image_view *view)
+       if (view->planes[plane].mtl_handle_input)
+          mtl_release(view->planes[plane].mtl_handle_input);
+ 
++      if (view->planes[plane].mtl_handle_input_2d)
++         mtl_release(view->planes[plane].mtl_handle_input_2d);
++
+       if (view->planes[plane].mtl_handle_render)
+          mtl_release(view->planes[plane].mtl_handle_render);
+ 
+@@ -328,6 +351,8 @@ kk_image_view_set_label(struct kk_image_view *iview, const char *label)
+          mtl_resource_set_label(iview->planes[i].mtl_handle_storage, label);
+       if (iview->planes[i].mtl_handle_subres)
+          mtl_resource_set_label(iview->planes[i].mtl_handle_subres, label);
++      if (iview->planes[i].mtl_handle_input_2d)
++         mtl_resource_set_label(iview->planes[i].mtl_handle_input_2d, label);
+       /* mtl_handle_render and mtl_handle_input might be the VkImage's handle */
+    }
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.h b/src/kosmickrisp/vulkan/kk_image_view.h
+index 16ef4047d6c..dc702a37c86 100644
+--- a/src/kosmickrisp/vulkan/kk_image_view.h
++++ b/src/kosmickrisp/vulkan/kk_image_view.h
+@@ -41,12 +41,16 @@ struct kk_image_view {
+        * arrays, and sampled may not be */
+       mtl_texture *mtl_handle_input;
+ 
++      /* Single-sample input attachments only: a 2D view of the first layer */
++      mtl_texture *mtl_handle_input_2d;
++
+       /* Used if view has to create its own alias of a specific subresource */
+       mtl_texture *mtl_handle_subres;
+ 
+       uint64_t sampled_gpu_resource_id;
+       uint64_t storage_gpu_resource_id;
+       uint64_t input_gpu_resource_id;
++      uint64_t input_2d_gpu_resource_id;
+    } planes[3];
+ };
+ 

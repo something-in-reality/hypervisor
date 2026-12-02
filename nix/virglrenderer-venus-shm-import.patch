@@ -1,0 +1,152 @@
+From 95b64201a34d22cf15ac625e85b401d06191a340 Mon Sep 17 00:00:00 2001
+From: Something in Reality <dylanphillips0000@gmail.com>
+Date: Wed, 2 Dec 2026 16:17:59 +1100
+Subject: [PATCH] vkr: import shm resources as host memory
+
+Where dma_buf is emulated, exportable device memory is shm imported as host
+memory, and the blob a guest makes from it is a shm resource. A guest that
+imports such a blob back into Vulkan (a dma_buf another context, or the
+same one, exported: zink's GBM buffers, a compositor's client buffers)
+sends VkImportMemoryResourceInfoMESA for it, which had no shm case:
+vkAllocateMemory failed without a log, and the first command naming the
+memory made the context fatal.
+
+Import the context's mapping of a shm resource as host memory instead,
+whole pages of it. A shm resource the context made from its own device
+memory had no mapping (its union held an fd, which freeing it then
+unmapped as a pointer); it now maps the blob as an imported one does.
+---
+ src/venus/vkr_context.c       | 19 ++++++++++
+ src/venus/vkr_device_memory.c | 68 +++++++++++++++++++++++++++++++----
+ 2 files changed, 80 insertions(+), 7 deletions(-)
+
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 2ea5898..6cd96bd 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -332,6 +332,25 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
+    if (!vkr_device_memory_export_blob(mem, blob_size, blob_flags, &blob))
+       return false;
+ 
++   /* A shm resource keeps a mapping of its own, as an imported one does, which a
++    * vkAllocateMemory importing the resource imports as host memory.
++    */
++   if (blob.type == VIRGL_RESOURCE_FD_SHM) {
++      void *mmap_ptr = mmap(NULL, blob_size, PROT_WRITE | PROT_READ, MAP_SHARED, blob.u.fd, 0);
++      if (mmap_ptr == MAP_FAILED) {
++         close(blob.u.fd);
++         return false;
++      }
++      if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, VIRGL_RESOURCE_FD_SHM,
++                                                -1, mmap_ptr)) {
++         munmap(mmap_ptr, blob_size);
++         close(blob.u.fd);
++         return false;
++      }
++      *out_blob = blob;
++      return true;
++   }
++
+    /* If memory might get exported, store a dup'ed fd in vkr_resource for:
+     * - vkAllocateMemory for dma_buf import
+     * - vkGetMemoryFdPropertiesKHR for dma_buf fd properties query
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 1c460fd..be39611 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -285,6 +285,48 @@ vkr_shm_free(struct vkr_shm *shm)
+    free(shm);
+ }
+ 
++/* Imports a shm resource, which is how this renderer shares memory where dma_buf is
++ * emulated, as host memory: the context's mapping of it, which lives as long as the
++ * resource is attached, and the guest keeps it attached while memory imports it.
++ */
++static VkResult
++vkr_get_host_import_from_shm_resource(struct vkr_device *dev,
++                                      const struct vkr_resource *res,
++                                      VkMemoryAllocateInfo *alloc_info,
++                                      VkImportMemoryHostPointerInfoEXT *out)
++{
++   if (!dev->physical_device->is_dma_buf_emulated ||
++       align64(alloc_info->allocationSize, (uint64_t)getpagesize()) > res->size) {
++      vkr_log("shm resource %u cannot back an allocation of %" PRIu64 " bytes", res->res_id,
++              alloc_info->allocationSize);
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++
++   VkMemoryHostPointerPropertiesEXT host_props = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++   };
++   VkResult ret = dev->GetMemoryHostPointerPropertiesEXT(
++      dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++      res->u.data, &host_props);
++   if (ret == VK_SUCCESS && !(host_props.memoryTypeBits & (1u << alloc_info->memoryTypeIndex))) {
++      vkr_log("host memory import is unsupported for memory type %u",
++              alloc_info->memoryTypeIndex);
++      ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++   if (ret != VK_SUCCESS)
++      return ret;
++
++   /* A host memory import covers whole pages of the mapping */
++   alloc_info->allocationSize = align64(alloc_info->allocationSize, (uint64_t)getpagesize());
++
++   *out = (VkImportMemoryHostPointerInfoEXT){
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++      .pHostPointer = res->u.data,
++   };
++   return VK_SUCCESS;
++}
++
+ static void
+ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+                               struct vn_command_vkAllocateMemory *args)
+@@ -301,19 +343,32 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       return;
+    }
+ 
+-   /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
++   /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place,
++    * or, for a shm resource, into VkImportMemoryHostPointerInfoEXT of its mapping
++    */
+    VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
++   VkImportMemoryHostPointerInfoEXT local_host_import;
+    VkImportMemoryResourceInfoMESA *res_info = NULL;
+    VkBaseInStructure *prev_of_res_info = vkr_find_prev_struct(
+       alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
+    if (prev_of_res_info) {
+       res_info = (VkImportMemoryResourceInfoMESA *)prev_of_res_info->pNext;
+-      if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
+-         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-         return;
+-      }
++      struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
++      if (res && res->fd_type == VIRGL_RESOURCE_FD_SHM) {
++         args->ret = vkr_get_host_import_from_shm_resource(dev, res, alloc_info,
++                                                           &local_host_import);
++         if (args->ret != VK_SUCCESS)
++            return;
++         local_host_import.pNext = res_info->pNext;
++         prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_host_import;
++      } else {
++         if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
+ 
+-      prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
++         prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
++      }
+    }
+ 
+    VkExportMemoryAllocateInfo *export_info =
+@@ -340,7 +395,6 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    void *gbm_bo = NULL;
+    struct vkr_shm *shm = NULL;
+    VkExportMemoryAllocateInfo local_export_info;
+-   VkImportMemoryHostPointerInfoEXT local_host_import;
+ 
+    /* Importing host memory is the only way this host can hand memory out as an
+     * fd, so it has to cover everything the guest may want an fd for: host

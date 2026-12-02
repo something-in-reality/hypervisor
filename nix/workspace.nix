@@ -11,12 +11,23 @@ let
   craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
   inherit (pkgs.stdenv) hostPlatform;
 
+  # The Mac's side of the GPU: the renderer the `vz/gpu` feature links, with its render server.
+  gpu = pkgs.callPackage ./gpu-host.nix { };
+  gpuFeature = lib.optionalString hostPlatform.isDarwin " --features vz/gpu";
+
   commonArgs = {
     src = craneLib.cleanCargoSource ../.;
     strictDeps = true;
     pname = "hypervisor";
     version = "0.1.0";
-    buildInputs = lib.optionals hostPlatform.isDarwin [ pkgs.apple-sdk_27 ];
+    # On the Mac the workspace builds with the GPU device.
+    cargoExtraArgs = "--locked" + gpuFeature;
+    nativeBuildInputs = lib.optionals hostPlatform.isDarwin [ pkgs.pkg-config ];
+    buildInputs = lib.optionals hostPlatform.isDarwin [
+      pkgs.apple-sdk_27
+      gpu.virglrenderer
+      pkgs.libepoxy
+    ];
   };
   args = commonArgs // {
     cargoArtifacts = craneLib.buildDepsOnly commonArgs;
@@ -29,7 +40,7 @@ let
       args
       // {
         inherit pname;
-        cargoExtraArgs = "-p ${pname}";
+        cargoExtraArgs = "--locked -p ${pname}" + lib.optionalString (pname == "hypervisor") gpuFeature;
         doCheck = false;
         meta.mainProgram = pname;
       }
@@ -50,6 +61,7 @@ in
     // lib.optionalAttrs hostPlatform.isLinux {
       hypervisor-agent = binary "hypervisor-agent";
       scratch = self.nixosConfigurations.scratch.config.system.build.image;
+      scratch-display = self.nixosConfigurations.scratch-display.config.system.build.image;
     };
 
   apps = lib.optionalAttrs hostPlatform.isDarwin {
@@ -60,7 +72,7 @@ in
   };
 
   devShells.default = craneLib.devShell {
-    inherit (commonArgs) buildInputs;
+    inherit (commonArgs) buildInputs nativeBuildInputs;
     packages = lib.optionals hostPlatform.isDarwin [ pkgs.rcodesign ];
   };
 }
