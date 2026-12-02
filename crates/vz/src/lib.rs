@@ -23,7 +23,6 @@ impl Screens {
     }
 }
 
-use std::ffi::CStr;
 use std::fs;
 use std::io;
 use std::mem::ManuallyDrop;
@@ -70,14 +69,15 @@ pub enum Error {
     },
 }
 
-/// The Mac's limits: `hw.ncpu`, `hw.memsize`,
+/// The Mac's limits: `NSProcessInfo`'s processor count and physical memory,
 /// `VZVirtualMachineConfiguration.maximumAllowedMemorySize`, and whether nested virtualization is
 /// supported and Rosetta installed.
 #[expect(unsafe_code, reason = "class properties without preconditions")]
 pub fn host() -> Host {
+    let process = NSProcessInfo::processInfo();
     Host {
-        cpus: sysctl::<libc::c_int>(c"hw.ncpu").expect("sysctl `hw.ncpu`") as usize,
-        memory: sysctl::<u64>(c"hw.memsize").expect("sysctl `hw.memsize`"),
+        cpus: process.processorCount(),
+        memory: process.physicalMemory(),
         maximum_guest_memory: unsafe { VZVirtualMachineConfiguration::maximumAllowedMemorySize() },
         nested_virtualization: unsafe {
             VZGenericPlatformConfiguration::isNestedVirtualizationSupported()
@@ -154,23 +154,6 @@ pub fn power() -> Power {
             })
         });
     Power { ac, battery }
-}
-
-/// Reads a sysctl whose value is a `T`.
-#[expect(unsafe_code, reason = "`value` is a writable `T` and `size` its size")]
-fn sysctl<T: Copy + Default>(name: &CStr) -> Option<T> {
-    let mut value = T::default();
-    let mut size = size_of::<T>();
-    let result = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            (&raw mut value).cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    (result == 0 && size == size_of::<T>()).then_some(value)
 }
 
 /// The guest's serial console: the descriptor the guest reads and the one it writes.

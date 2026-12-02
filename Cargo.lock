@@ -1637,7 +1637,6 @@ dependencies = [
  "dispatch2",
  "hypervisor-core",
  "hypervisor-devices",
- "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-av-foundation",
