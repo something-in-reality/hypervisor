@@ -19,7 +19,7 @@ use std::thread;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use hypervisor_core::input::{self, Phase, Touch, Touchpad};
+use hypervisor_core::input::{self, Mouse, Phase, Touch, Touchpad};
 use hypervisor_core::protocol::InputEvent;
 use hypervisor_devices::gpu::{Display, Frame, Pixels};
 use objc2::rc::Retained;
@@ -34,6 +34,7 @@ use objc2_core_foundation::{
     CFMachPort, CFRetained, CFRunLoop, CGPoint, CGRect, CGSize, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
+    CGAssociateMouseAndMouseCursorPosition, CGDisplayCopyAllDisplayModes, CGDisplayMode,
     CGDisplayScreenSize, CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation,
     CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
     CGPreflightPostEventAccess,
@@ -44,7 +45,7 @@ use objc2_metal::{
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLOrigin, MTLPixelFormat,
     MTLResourceOptions, MTLSize, MTLTexture,
 };
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer, kCAFilterLinear, kCAFilterNearest};
 
 /// The windows' layers, which the GPU device presents into.
 #[derive(Clone)]
@@ -315,6 +316,14 @@ impl Screens {
             width: width as f64,
             height: height as f64,
         });
+        // A frame the window shows at a whole multiple of its pixels keeps them sharp.
+        let backing = screen.layer.bounds().size.width * screen.layer.contentsScale();
+        let whole = backing % width as f64 == 0.0;
+        screen.layer.setMagnificationFilter(if whole {
+            unsafe { kCAFilterNearest }
+        } else {
+            unsafe { kCAFilterLinear }
+        });
         let commands = self.0.queue.commandBuffer();
         let (Some(drawable), Some(commands)) = (screen.layer.nextDrawable(), commands) else {
             return screen.done();
@@ -400,16 +409,14 @@ pub fn run<T: Send + 'static>(
         let window: Retained<NSWindow> = DisplayWindow::new(mtm, mac.frame()).into_super();
         unsafe { window.setReleasedWhenClosed(false) };
         cover(&window);
-        {
-            let size = mac.convertRectToBacking(mac.frame()).size;
-            eprintln!(
-                "display {index} is on {}, {}x{} pixels at {} Hz",
-                mac.localizedName(),
-                size.width,
-                size.height,
-                mac.maximumFramesPerSecond()
-            );
-        }
+        let size = display(&window);
+        eprintln!(
+            "display {index} is on {}, {}x{} pixels at {} Hz",
+            mac.localizedName(),
+            size.pixels.0,
+            size.pixels.1,
+            size.refresh
+        );
         window.setTitle(&NSString::from_str(title));
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(&device));
@@ -419,7 +426,7 @@ pub fn run<T: Send + 'static>(
         layer.setContentsScale(window.backingScaleFactor());
         screens.push(Screen {
             layer,
-            size: Mutex::new(display(&window)),
+            size: Mutex::new(size),
             resized: Mutex::new(None),
             pending: Mutex::new(0),
             copied: Condvar::new(),
@@ -449,6 +456,7 @@ pub fn run<T: Send + 'static>(
         .map(|(index, window)| {
             let delegate = WindowDelegate::new(mtm, shared.clone(), index);
             window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            window.setAcceptsMouseMovedEvents(true);
             window.makeKeyAndOrderFront(None);
             delegate
         })
@@ -576,6 +584,12 @@ fn captured_view() -> Option<Retained<InputView>> {
     view.ivars().captured.get().then_some(view)
 }
 
+/// Holds the Mac's cursor still while the guest has the mouse, so that it moves only the guest's
+/// pointer, or lets it move again.
+fn pin_cursor(pinned: bool) {
+    CGAssociateMouseAndMouseCursorPosition(!pinned);
+}
+
 /// Makes the window cover its screen, menu bar and Dock included.
 fn cover(window: &NSWindow) {
     let Some(screen) = window.screen() else {
@@ -643,35 +657,61 @@ impl DisplayWindow {
     }
 }
 
-/// The size of the window's content: in pixels, and in millimetres on its screen's panel; and
-/// the screen's refresh rate.
+/// The window's content as the guest's display: its size in the panel's own pixels (the panel's
+/// native mode, whatever resolution macOS renders the screen at) and in millimetres on the panel,
+/// and the screen's refresh rate.
 fn display(window: &NSWindow) -> Display {
-    let pixels = window.contentView().map_or((0, 0), |view| {
-        let size = view.convertRectToBacking(view.bounds()).size;
-        (size.width as u32, size.height as u32)
+    let (Some(screen), Some(view)) = (window.screen(), window.contentView()) else {
+        return Display {
+            pixels: (0, 0),
+            millimetres: (0, 0),
+            refresh: 60,
+        };
+    };
+    let number = screen
+        .deviceDescription()
+        .objectForKey(&NSString::from_str("NSScreenNumber"))
+        .and_then(|number| number.downcast::<NSNumber>().ok())
+        .map_or(0, |number| number.unsignedIntValue());
+    let frame = screen.frame().size;
+    let native = native_pixels(number).unwrap_or_else(|| {
+        let backing = screen.convertRectToBacking(screen.frame()).size;
+        (backing.width as u32, backing.height as u32)
     });
-    let millimetres = window.screen().map_or((0, 0), |screen| {
-        let number = screen
-            .deviceDescription()
-            .objectForKey(&NSString::from_str("NSScreenNumber"))
-            .and_then(|number| number.downcast::<NSNumber>().ok())
-            .map_or(0, |number| number.unsignedIntValue());
-        let panel = CGDisplayScreenSize(number);
-        let frame = screen.convertRectToBacking(screen.frame()).size;
-        let share = |pixels: u32, total: f64, mm: f64| (mm * pixels as f64 / total.max(1.0)) as u32;
-        (
-            share(pixels.0, frame.width, panel.width),
-            share(pixels.1, frame.height, panel.height),
-        )
-    });
-    let refresh = window
-        .screen()
-        .map_or(60, |screen| screen.maximumFramesPerSecond().max(1) as u32);
+    let content = view.bounds().size;
+    let share = |part: f64, whole: f64, of: f64| (of * part / whole.max(1.0)).round() as u32;
+    let pixels = (
+        share(content.width, frame.width, native.0 as f64),
+        share(content.height, frame.height, native.1 as f64),
+    );
+    let panel = CGDisplayScreenSize(number);
     Display {
         pixels,
-        millimetres,
-        refresh,
+        millimetres: (
+            share(content.width, frame.width, panel.width),
+            share(content.height, frame.height, panel.height),
+        ),
+        refresh: screen.maximumFramesPerSecond().max(1) as u32,
     }
+}
+
+/// The panel's native mode in pixels: the display mode macOS marks native
+/// (`kDisplayModeNativeFlag`).
+fn native_pixels(display: u32) -> Option<(u32, u32)> {
+    const NATIVE: u32 = 0x0200_0000;
+    // No options: the modes the display offers.
+    let modes = unsafe { CGDisplayCopyAllDisplayModes(display, None) }?;
+    // The array holds display modes.
+    let modes = unsafe { modes.cast_unchecked::<CGDisplayMode>() };
+    modes
+        .iter()
+        .find(|mode| CGDisplayMode::io_flags(Some(mode)) & NATIVE != 0)
+        .map(|mode| {
+            (
+                CGDisplayMode::pixel_width(Some(&mode)) as u32,
+                CGDisplayMode::pixel_height(Some(&mode)) as u32,
+            )
+        })
 }
 
 pub(crate) struct Ivars {
@@ -697,6 +737,22 @@ define_class!(
         #[unsafe(method(windowDidChangeBackingProperties:))]
         fn window_did_change_backing_properties(&self, notification: &NSNotification) {
             self.resized(notification);
+        }
+
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, notification: &NSNotification) {
+            let captured = notification
+                .object()
+                .and_then(|object| object.downcast::<NSWindow>().ok())
+                .and_then(|window| window.contentView())
+                .and_then(|view| view.downcast::<InputView>().ok())
+                .is_some_and(|view| view.ivars().captured.get());
+            pin_cursor(captured);
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _notification: &NSNotification) {
+            pin_cursor(false);
         }
     }
 );
@@ -729,7 +785,8 @@ impl WindowDelegate {
 pub(crate) struct ViewIvars {
     screens: Screens,
     touchpad: RefCell<Touchpad>,
-    /// Whether the keyboard and trackpad go to the guest.
+    mouse: RefCell<Mouse>,
+    /// Whether the keyboard, trackpad and mouse go to the guest.
     captured: Cell<bool>,
     /// The keys held down, released when Command is: macOS sends no key up for a key pressed
     /// with Command.
@@ -804,30 +861,66 @@ define_class!(
         }
 
         #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, _event: &NSEvent) {
+        fn mouse_down(&self, event: &NSEvent) {
             if !self.ivars().captured.replace(true) {
                 NSCursor::hide();
+                pin_cursor(true);
                 if let Some(window) = self.window() {
                     cover(&window);
                 }
                 return;
             }
-            self.send(&Touchpad::click(true));
+            self.button(event, true);
         }
 
         #[unsafe(method(mouseUp:))]
-        fn mouse_up(&self, _event: &NSEvent) {
-            self.send(&Touchpad::click(false));
+        fn mouse_up(&self, event: &NSEvent) {
+            self.button(event, false);
         }
 
         #[unsafe(method(rightMouseDown:))]
-        fn right_mouse_down(&self, _event: &NSEvent) {
-            self.send(&Touchpad::click(true));
+        fn right_mouse_down(&self, event: &NSEvent) {
+            self.button(event, true);
         }
 
         #[unsafe(method(rightMouseUp:))]
-        fn right_mouse_up(&self, _event: &NSEvent) {
-            self.send(&Touchpad::click(false));
+        fn right_mouse_up(&self, event: &NSEvent) {
+            self.button(event, false);
+        }
+
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, event: &NSEvent) {
+            self.button(event, true);
+        }
+
+        #[unsafe(method(otherMouseUp:))]
+        fn other_mouse_up(&self, event: &NSEvent) {
+            self.button(event, false);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.moved(event);
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            self.moved(event);
+        }
+
+        #[unsafe(method(rightMouseDragged:))]
+        fn right_mouse_dragged(&self, event: &NSEvent) {
+            self.moved(event);
+        }
+
+        #[unsafe(method(otherMouseDragged:))]
+        fn other_mouse_dragged(&self, event: &NSEvent) {
+            self.moved(event);
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            self.scrolled(event);
         }
 
         #[unsafe(method(touchesBeganWithEvent:))]
@@ -857,6 +950,7 @@ impl InputView {
         let this = Self::alloc(mtm).set_ivars(ViewIvars {
             screens,
             touchpad: RefCell::default(),
+            mouse: RefCell::default(),
             captured: Cell::new(true),
             held: RefCell::default(),
         });
@@ -927,8 +1021,56 @@ impl InputView {
         self.send(&events);
     }
 
-    /// Returns the keyboard and trackpad to macOS: every held key released, the window an
-    /// ordinary one and the cursor shown.
+    /// A button of the trackpad (while fingers rest on it) or of a mouse: the trackpad's is the
+    /// touchpad's one button, which the guest reads with the fingers on it.
+    fn button(&self, event: &NSEvent, down: bool) {
+        if self.ivars().touchpad.borrow().touching() {
+            self.send(&Touchpad::click(down));
+        } else if let Some(code) = Mouse::button_code(event.buttonNumber()) {
+            self.send(&Mouse::button(code, down));
+        }
+    }
+
+    /// A mouse's motion; the trackpad's reaches the guest as its touches.
+    fn moved(&self, event: &NSEvent) {
+        if self.ivars().touchpad.borrow().touching() {
+            return;
+        }
+        let events = self
+            .ivars()
+            .mouse
+            .borrow_mut()
+            .motion(event.deltaX(), event.deltaY());
+        self.send(&events);
+    }
+
+    /// A mouse's wheels, in detents (a line, or ten points of a precise wheel) in the direction
+    /// the device turned; the trackpad's scrolling, which has phases, reaches the guest as its
+    /// touches.
+    fn scrolled(&self, event: &NSEvent) {
+        if !event.phase().is_empty() || !event.momentumPhase().is_empty() {
+            return;
+        }
+        let per_detent = if event.hasPreciseScrollingDeltas() {
+            10.0
+        } else {
+            1.0
+        };
+        let direction = if event.isDirectionInvertedFromDevice() {
+            -1.0
+        } else {
+            1.0
+        };
+        let (dx, dy) = (
+            -event.scrollingDeltaX() * direction / per_detent,
+            event.scrollingDeltaY() * direction / per_detent,
+        );
+        let events = self.ivars().mouse.borrow_mut().wheel(dx, dy);
+        self.send(&events);
+    }
+
+    /// Returns the keyboard, trackpad and mouse to macOS: every held key released, the window
+    /// an ordinary one and the cursor shown and free.
     fn release(&self) {
         let held: Vec<u16> = self.ivars().held.borrow().iter().copied().collect();
         for key in held {
@@ -936,6 +1078,7 @@ impl InputView {
         }
         self.ivars().captured.set(false);
         NSCursor::unhide();
+        pin_cursor(false);
         if let Some(window) = self.window() {
             uncover(&window);
         }
