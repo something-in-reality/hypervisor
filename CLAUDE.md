@@ -322,7 +322,8 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   branch). A branch is judged by its own tree's image and app: the image follows the guest's code
   alone, as the agent builds from `agent` and `core` over crane's dummy workspace.
 - Each run starts the guest from a clone of the image, offscreen (`HYPERVISOR_TEST_SCREEN`), under
-  the Mac's lock, and stops it by its own pid. Frames and scenes are kept on dev in
+  the Mac's lock taken once without waiting, and stops it by its own pid; the Mac stops a guest
+  300 s after its start whatever became of the run (`session::LIMIT`). Frames and scenes are kept on dev in
   `$TMPDIR/gputest-frames/`.
 - The Mac's GPU also draws the owner's screens: the pattern page draws for 5 s after each layout
   and then rests, deqp-runner runs two tests at a time, and runs on the Mac go through the
