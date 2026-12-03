@@ -3,7 +3,7 @@
 
 use std::process::Command;
 
-use crate::session::{Error, MAC, mac, run};
+use crate::session::{Error, MAC, mac, on, run};
 
 /// The builder's directory of roots, one per image built for gputest; the newest four are kept.
 const ROOTS: &str = "gputest-images";
@@ -49,7 +49,7 @@ fn realise(installable: &str) -> Result<String, Error> {
     let script = format!(
         "set -e; mkdir -p ~/{ROOTS}; nix-store --realise {drv} --add-root ~/{ROOTS}/{name} --quiet >/dev/null; readlink -f ~/{ROOTS}/{name}; cd ~/{ROOTS} && ls -t | tail -n +5 | xargs rm -f"
     );
-    let built = stdout(run("ssh", &["build", &script], b"")?);
+    let built = stdout(on("build", &["sh", "-c", &script], b"")?);
     built
         .lines()
         .next()
@@ -61,21 +61,13 @@ fn realise(installable: &str) -> Result<String, Error> {
 /// and written under `taskpolicy -b`; a file not of the image's size is not kept. The Mac keeps
 /// the two images used last.
 fn copy(output: &str, file: &str) -> Result<(), Error> {
-    let size = String::from_utf8_lossy(
-        &run(
-            "ssh",
-            &["build", &format!("stat -c %s {output}/disk.raw")],
-            b"",
-        )?
-        .stdout,
-    )
-    .trim()
-    .to_owned();
+    let disk = format!("{output}/disk.raw");
+    let size = stdout(on("build", &["stat", "-c", "%s", &disk], b"")?);
     let receive = format!(
         "set -e; mkdir -p {MAC}/image; taskpolicy -b sh -c \"cat > {file}.part\"; [ $(stat -f %z {file}.part) = {size} ] || {{ rm -f {file}.part; echo not {size} bytes >&2; exit 1; }}; mv {file}.part {file}; cd {MAC}/image && ls -t *.raw | tail -n +3 | xargs rm -f"
     );
     let pipeline = format!(
-        "set -o pipefail; ssh build zstd -T0 -1 -q -c {output}/disk.raw | zstd -d -q -c | belmont ssh laptop -- sh -c '{receive}'"
+        "set -o pipefail; locket ssh build -- zstd -T0 -1 -q -c {disk} | zstd -d -q -c | locket ssh laptop -- sh -c '{receive}'"
     );
     let status = Command::new("bash")
         .args(["-c", &pipeline])

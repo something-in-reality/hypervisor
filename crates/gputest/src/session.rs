@@ -1,5 +1,5 @@
 //! The test guest on the Mac, driven from dev: a scratch hypervisor with an offscreen display in
-//! [`MAC`], reached through `belmont ssh laptop`, and the guest's root shell through the
+//! [`MAC`], reached through `locket ssh laptop`, and the guest's root shell through the
 //! hypervisor's vsock connection. The guest is a clone of an image [`crate::image::place`] put on
 //! the Mac, run by a given scratch app.
 
@@ -83,14 +83,15 @@ pub fn run(program: &str, args: &[&str], input: &[u8]) -> Result<Output, Error> 
     }
 }
 
+/// Runs `argv` on the locket's host `host` (`locket ssh`, which hands the words over as they
+/// are), `input` on its standard input; its output, or what it said when it failed.
+pub fn on(host: &str, argv: &[&str], input: &[u8]) -> Result<Output, Error> {
+    run("locket", &[&["ssh", host, "--"], argv].concat(), input)
+}
+
 /// Runs the shell script `script` on the Mac; its standard output.
 pub fn mac(script: &str) -> Result<Vec<u8>, Error> {
-    Ok(run(
-        "belmont",
-        &["ssh", "laptop", "--", "sh", "-s"],
-        script.as_bytes(),
-    )?
-    .stdout)
+    Ok(on("laptop", &["sh", "-s"], script.as_bytes())?.stdout)
 }
 
 /// The test guest, up.
@@ -110,7 +111,7 @@ impl Guest {
         std::fs::write(
             &config,
             format!(
-                "Host gputest\n  User root\n  ProxyCommand belmont ssh laptop -- env HOME={MAC}/home {app}/Contents/MacOS/hypervisor connect {MAC}/g.toml\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n  PreferredAuthentications none,password\n  ConnectTimeout 20\n  ServerAliveInterval 5\n  ServerAliveCountMax 3\n  ControlMaster auto\n  ControlPath /tmp/gputest-ssh-%C\n  ControlPersist 600\n"
+                "Host gputest\n  User root\n  ProxyCommand locket ssh laptop -- env HOME={MAC}/home {app}/Contents/MacOS/hypervisor connect {MAC}/g.toml\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n  PreferredAuthentications none,password\n  ConnectTimeout 20\n  ServerAliveInterval 5\n  ServerAliveCountMax 3\n  ControlMaster auto\n  ControlPath /tmp/gputest-ssh-%C\n  ControlPersist 600\n"
             ),
         )
         .map_err(|source| Error::Spawn {
@@ -213,12 +214,9 @@ pub fn native(rev: &str, package: &str, limit: u64) -> Result<(String, bool), Er
     if !built.starts_with("/nix/store/") {
         return Err(Error::NotBuilt(format!("{package} at {rev}")));
     }
-    let output = run(
-        "belmont",
+    let output = on(
+        "laptop",
         &[
-            "ssh",
-            "laptop",
-            "--",
             "/usr/bin/lockf",
             "-k",
             "-t",

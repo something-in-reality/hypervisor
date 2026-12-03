@@ -1,6 +1,6 @@
 //! `gputest`: checks of the GPU path (guest app, Mesa, Venus, virglrenderer, KosmicKrisp, Metal,
 //! the device and the presenter) in a test guest on the Mac with an offscreen display, printed as
-//! one table. It runs on dev and reaches the Mac with `belmont ssh laptop`.
+//! one table. It runs on dev and reaches the Mac and `build` with `locket ssh`.
 //!
 //! The guest runs a clone of a `gputest-image` ([`image`]) under a scratch app on the Mac
 //! ([`session`]); see CLAUDE.md, "GPU tests".
