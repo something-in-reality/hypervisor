@@ -399,6 +399,10 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   What `locket ssh laptop` starts inherits its daemon's priority, 20 on every thread, below the
   guest's own vCPUs at 31, and `taskpolicy` and `nice` cannot raise it; a rate measured that way
   is not the product's.
+- A run's scripts on the Mac go over one `locket ssh` connection (`session::Shell`), as a
+  connection takes 1.7 s to open. The native row's `devices` tests build from that crate's
+  source over crane's dummy workspace, so a commit that leaves `crates/devices` alone finds
+  them built.
 - The Mac's GPU also draws the owner's screens: the pattern page draws for 5 s after each layout
   and then rests, deqp-runner runs two tests at a time, and runs on the Mac go through the
   coordinator, each under 30 s with two minutes between; long suites only while the owner is away.
@@ -456,7 +460,12 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   at 4 W of GPU power; the same page in a guest holds the GPU at 100% and 12 W for 46 frames/s.
   The replay measures what the driver spends on passes and submits, on the CPU and as the GPU's
   fixed cost of a pass. A page's cost on the GPU is measured in a guest, with the timer and
-  `macmon` (GPU frequency, use and power).
+  `macmon` (GPU frequency, use and power). So the replay tests one thing, in seconds and with
+  no guest: a change to how the driver encodes passes, draws and submits shows in its pass
+  count and GPU time a frame. Its wall time is one thread's way through the stream with the
+  client's waits and its GPU time has no fragment work, so neither is a frame's cost end to
+  end and neither has a refresh's 8.3 ms as a target; the heavy page's frame time is its rate
+  row's.
 - gputest's heavy page is bound by the GPU (measured in a guest, M3 Pro, 3600x2338, 2026-12-04):
   43 to 46 frames/s with the GPU at its highest clock and 12 W, about 20 ms of GPU time a frame.
   WebRender's frame is one commit of about 200 render passes and 86 texture copies that takes

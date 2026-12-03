@@ -3,9 +3,11 @@
 //! hypervisor's vsock connection. The guest is a clone of an image [`crate::image::place`] put on
 //! the Mac, run by a given scratch app.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The Mac's directory of the test guest: the default scratch app, the images in `image/`, the
@@ -40,6 +42,8 @@ pub enum Error {
         status: std::process::ExitStatus,
         output: String,
     },
+    #[error("the Mac's shell answered `{0}`")]
+    Answer(String),
     #[error("the guest's session did not come up within {0} s")]
     NoSession(u64),
     #[error("no snapshot of the display within 5 s")]
@@ -99,9 +103,94 @@ pub fn on(host: &str, argv: &[&str], input: &[u8]) -> Result<Output, Error> {
     run("locket", &[&["ssh", host, "--"], argv].concat(), input)
 }
 
+/// What a [`Shell`] runs: for each line `<length>` on its input it reads that many bytes of
+/// script, runs them in `sh` with no input, and answers a line `<status> <length of output>
+/// <length of error output>`, then the two outputs.
+const SERVE: &str = r#"d=$(mktemp -d) || exit; while read -r n; do dd bs=1 count="$n" of="$d/s" 2>/dev/null; sh "$d/s" </dev/null >"$d/o" 2>"$d/e"; s=$?; printf '%d %d %d\n' "$s" "$(($(wc -c <"$d/o")))" "$(($(wc -c <"$d/e")))"; cat "$d/o" "$d/e"; done; rm -rf "$d""#;
+
+/// A shell that runs scripts one after another over one connection, which ends with this
+/// process.
+struct Shell {
+    command: String,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Shell {
+    /// Starts `program` with `args`, which is to run `sh -c` [`SERVE`].
+    fn open(program: &str, args: &[&str]) -> Result<Shell, Error> {
+        let command = format!("{program} {}", args.join(" "));
+        let spawn = |source| Error::Spawn {
+            command: command.clone(),
+            source,
+        };
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(spawn)?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(spawn(std::io::ErrorKind::BrokenPipe.into()));
+        };
+        Ok(Shell {
+            command,
+            stdin,
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    /// Runs `script`; its standard output, or what it said when it failed.
+    fn run(&mut self, script: &str) -> Result<Vec<u8>, Error> {
+        let closed = |source| Error::Spawn {
+            command: self.command.clone(),
+            source,
+        };
+        write!(self.stdin, "{}\n{script}", script.len())
+            .and_then(|()| self.stdin.flush())
+            .map_err(closed)?;
+        let mut answer = String::new();
+        self.stdout.read_line(&mut answer).map_err(closed)?;
+        let numbers: Vec<usize> = answer
+            .split_whitespace()
+            .filter_map(|number| number.parse().ok())
+            .collect();
+        let &[status, output, error] = &numbers[..] else {
+            return Err(Error::Answer(answer.trim().to_owned()));
+        };
+        let mut said = vec![0; output + error];
+        self.stdout.read_exact(&mut said).map_err(closed)?;
+        if status == 0 {
+            said.truncate(output);
+            Ok(said)
+        } else {
+            Err(Error::Failed {
+                command: "a script on the Mac".into(),
+                status: ExitStatus::from_raw((status as i32) << 8),
+                output: String::from_utf8_lossy(&said).trim().to_owned(),
+            })
+        }
+    }
+}
+
+/// The Mac's shell, opened by the first script: `locket ssh` takes over a second to connect, so
+/// one connection carries every script of a run.
+static MAC_SHELL: Mutex<Option<Shell>> = Mutex::new(None);
+
 /// Runs the shell script `script` on the Mac; its standard output.
 pub fn mac(script: &str) -> Result<Vec<u8>, Error> {
-    Ok(on("laptop", &["sh", "-s"], script.as_bytes())?.stdout)
+    let mut shell = MAC_SHELL.lock().unwrap_or_else(PoisonError::into_inner);
+    let open = match shell.take() {
+        Some(open) => open,
+        None => Shell::open("locket", &["ssh", "laptop", "--", "sh", "-c", SERVE])?,
+    };
+    let open = shell.insert(open);
+    let answer = open.run(script);
+    // A connection that broke is opened anew by the next script.
+    if matches!(answer, Err(Error::Spawn { .. } | Error::Answer(_))) {
+        *shell = None;
+    }
+    answer
 }
 
 /// The test guest, up.
@@ -366,4 +455,33 @@ p=$(cat pid)
 echo started
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shell_runs_scripts_one_after_another() {
+        let mut shell = Shell::open("sh", &["-c", SERVE]).unwrap();
+        assert_eq!(shell.run("echo one").unwrap(), b"one\n");
+        // A script's own input is empty, and a here-document is the script's text.
+        assert_eq!(
+            shell.run("cat; cat <<'END'\n$0 \"two\"\nEND\n").unwrap(),
+            b"$0 \"two\"\n"
+        );
+        // Bytes that are no text come back as they are.
+        assert_eq!(
+            shell.run("printf '\\000\\377\\n\\n'").unwrap(),
+            [0, 255, b'\n', b'\n']
+        );
+        match shell.run("echo out; echo err >&2; exit 75") {
+            Err(Error::Failed { status, output, .. }) => {
+                assert_eq!(status.code(), Some(75));
+                assert_eq!(output, "out\nerr");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(shell.run("true").unwrap(), b"");
+    }
 }

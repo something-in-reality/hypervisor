@@ -32,27 +32,37 @@ let
     cargoArtifacts = craneLib.buildDepsOnly commonArgs;
   };
 
-  # The guest agent's source: the workspace's dummy (crane's, which changes only with the
-  # manifests) with the real root manifest, `agent` and `core` over it, so the agent and the guest
-  # images follow the guest's code alone, not the Mac's crates or gputest.
-  agentSrc =
+  # The workspace's source with only `crates` real: the workspace's dummy (crane's, which changes
+  # only with the manifests) with the real root manifest and those crates over it, so what is
+  # built from it follows their code alone.
+  only =
+    name: crates:
     let
       real = lib.fileset.toSource {
         root = ../.;
-        fileset = lib.fileset.unions [
-          ../Cargo.toml
-          ../Cargo.lock
-          (craneLib.fileset.commonCargoSources ../crates/agent)
-          (craneLib.fileset.commonCargoSources ../crates/core)
-        ];
+        fileset = lib.fileset.unions (
+          [
+            ../Cargo.toml
+            ../Cargo.lock
+          ]
+          ++ map craneLib.fileset.commonCargoSources crates
+        );
       };
     in
-    pkgs.runCommand "hypervisor-agent-source" { } ''
+    pkgs.runCommand "hypervisor-${name}-source" { } ''
       cp -r ${craneLib.mkDummySrc { inherit (commonArgs) src; }} $out
       chmod -R u+w $out
-      rm -rf $out/crates/agent $out/crates/core
+      rm -rf ${lib.concatMapStringsSep " " (crate: "$out/crates/${baseNameOf crate}") crates}
       cp -r ${real}/. $out/
     '';
+  # The guest agent and the guest images follow the guest's code, not the Mac's crates or
+  # gputest; the `devices` crate's tests follow that crate.
+  agentSrc = only "agent" [
+    ../crates/agent
+    ../crates/core
+  ];
+  devicesSrc = only "devices" [ ../crates/devices ];
+  vendored = craneLib.vendorCargoDeps { inherit (commonArgs) src; };
 
   # The workspace member `pname`'s binaries.
   binary =
@@ -61,7 +71,7 @@ let
       args
       // lib.optionalAttrs (pname == "hypervisor-agent") {
         src = agentSrc;
-        cargoVendorDir = craneLib.vendorCargoDeps { inherit (commonArgs) src; };
+        cargoVendorDir = vendored;
       }
       // {
         inherit pname;
@@ -80,6 +90,8 @@ let
     args
     // {
       pname = "hypervisor-devices-test";
+      src = devicesSrc;
+      cargoVendorDir = vendored;
       nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.jq ];
       buildPhaseCargoCommand = ''
         cargo test --profile release --locked -p hypervisor-devices --features gpu --no-run \
