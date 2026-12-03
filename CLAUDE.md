@@ -12,10 +12,11 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
 | `vz` | Everything that touches macOS: `Machine` over objc2-virtualization, the pasteboard, IOKit power, notifications, display windows and the custom GPU device (feature `gpu`) | Mac |
 | `hypervisor` | The binary: `run` (one wait for a signal or the machine's stop, beside a 2 s tick on its own thread; also `plan`), `console`, `connect`; `stop` (a stop's sequence within 50 s), `saved` (the saved state and its record), `agent` (the tick's exchange with the guest), `ticker` (the tick's thread), `control` (the socket), `home` (the mount), `forward`, `reconcile`, `clipboard` | Mac (its modules but `run` and `clipboard` test on Linux) |
 | `agent` | The guest side: sync, clock, battery, notifications, uinput devices, the session clipboard | Linux |
+| `gputest` | The GPU path's checks in a test guest on the Mac, run from dev (`cargo run --release -p gputest -- change`), one table; see "GPU tests" | Linux |
 | `devices` | The virtio-gpu device's state machine over a `gpu::Renderer`, tested with a recording one; `gpu::Venus` (feature `gpu`) is rutabaga and virglrenderer | Linux and Mac; `Venus` links on the Mac |
 
 `nix/`: `app.nix` (Hypervisor.app, `hypervisor-install`), `guest.nix` (the NixOS guest module),
-`scratch.nix` (a scratch guest image), `workspace.nix` (crane).
+`scratch.nix` (a scratch guest image), `gputest.nix` (the GPU test guest), `workspace.nix` (crane).
 
 ## Invariants
 
@@ -283,6 +284,30 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   further along than the last. With it the swapchain takes the next list, linear, and presents
   its images themselves. The Mac's render server runs a worker process per context on KosmicKrisp
   (`nix/kosmickrisp.nix`: Mesa main and `nix/kosmickrisp/`), so a driver fault ends one context.
+
+## GPU tests
+
+- `gputest change` is gate 1, for any change to the driver stack, the device or the presenter. Its
+  checks, each a row of one table with its verdict and seconds:
+  - `upload`: `guest/upload.c`, 900 GL texture uploads (row length, skipped pixels and rows,
+    alignment, from memory and a pixel buffer, whole and sub-rectangles; widths 61 and 3600, whose
+    rows are not a multiple of 16 and of 256 bytes), read back and compared, on zink and Venus;
+  - `vk-copy`: dEQP-VK's copies between buffers and images under deqp-runner, against
+    `guest/venus-kk-fails.txt` (Mesa CI's baseline form; an improvement is a line to remove);
+  - `firefox-windowed-<width>`, `firefox-fullscreen`: Firefox draws `guest/pattern.html`, a
+    pattern whose every pixel names its own place, and the display's snapshot must hold it
+    exactly (`pattern::find`). niri gives a full-screen window dma-buf feedback whose scanout
+    tranche has only the implicit modifier, so its swapchain takes Venus's prime blit; a windowed
+    one has modifier 0 and the linear path. Full screen at 3600 pixels is the case the prime
+    blit's row pitch broke.
+- `--env VAR=value` runs the guest's programs with a driver variant: with nixpkgs' stock Venus
+  WSI (`VK_DRIVER_FILES=/etc/mesa-stock/share/vulkan/icd.d/virtio_icd.aarch64.json`)
+  `firefox-fullscreen` fails, which is what shows the check sees that fault. `--only <prefix>`
+  runs some checks; `--keep` leaves the guest up for the next run.
+- The Mac's `/tmp/gt` holds the scratch app built from the branch under test and `disk.raw` of
+  `.#gputest-image`; each run starts the guest from a clone of it, offscreen
+  (`HYPERVISOR_TEST_SCREEN`), under the Mac's lock, and stops it by its own pid. Firefox's frames
+  are kept on dev in `$TMPDIR/gputest-frames/`.
 
 ## Build and test
 

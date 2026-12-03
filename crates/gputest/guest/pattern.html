@@ -1,0 +1,28 @@
+<!doctype html>
+<!-- The test pattern (gputest's `pattern`) over the whole page, one canvas pixel to a device
+     pixel, drawn again every frame so the compositor keeps flushing frames. -->
+<html>
+<body style="margin: 0; overflow: hidden; background: #000">
+<canvas id="c" style="display: block"></canvas>
+<script>
+const canvas = document.getElementById("c");
+const context = canvas.getContext("2d");
+let image;
+function layout() {
+  const w = Math.round(innerWidth * devicePixelRatio), h = Math.round(innerHeight * devicePixelRatio);
+  canvas.width = w; canvas.height = h;
+  canvas.style.width = innerWidth + "px"; canvas.style.height = innerHeight + "px";
+  image = context.createImageData(w, h);
+  const d = image.data;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4;
+    d[i] = x & 255; d[i + 1] = y & 255; d[i + 2] = ((x >> 8) & 15) | (((y >> 8) & 15) << 4); d[i + 3] = 255;
+  }
+  document.title = `pattern ${w}x${h} at ${devicePixelRatio}`;
+}
+addEventListener("resize", layout);
+layout();
+(function frame() { context.putImageData(image, 0, 0); requestAnimationFrame(frame); })();
+</script>
+</body>
+</html>

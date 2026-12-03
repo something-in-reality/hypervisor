@@ -1,0 +1,13 @@
+# Gate 1's conformance: copies between buffers and images, the path of every texture upload and
+# readback (dEQP-VK, 4,228 cases), on the device's Venus, against the known failures.
+[[deqp]]
+deqp = "/run/current-system/sw/bin/deqp-vk"
+caselists = ["/etc/gputest/vk-default/api.txt"]
+include = [
+    "dEQP-VK.api.copy_and_blit.core.buffer_to_image.*",
+    "dEQP-VK.api.copy_and_blit.core.image_to_buffer.*",
+]
+baseline = "/tmp/gputest/venus-kk-fails.txt"
+deqp_args = ["--deqp-log-images=disable", "--deqp-log-shader-sources=disable"]
+timeout = 60.0
+tests_per_group = 500

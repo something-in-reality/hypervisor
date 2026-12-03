@@ -1,0 +1,3 @@
+# Known unexpected results of the device's Venus on KosmicKrisp, in deqp-runner's baseline
+# form `<test>,<status>`: a test listed here that fails is no regression, one that passes is an
+# improvement to remove from this list.

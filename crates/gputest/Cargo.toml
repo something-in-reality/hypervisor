@@ -1,0 +1,14 @@
+[package]
+name = "gputest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+thiserror.workspace = true
+png = "0.18"
+hypervisor-core.workspace = true
