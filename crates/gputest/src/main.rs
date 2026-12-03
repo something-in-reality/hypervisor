@@ -121,18 +121,40 @@ fn main() -> ExitCode {
                     only.is_empty() || only.iter().any(|prefix| check.starts_with(prefix))
                 })
                 .collect();
-            let Some(rows) = session(&target, |guest| gate(guest, &checks, &env, "")) else {
+            let Some(rows) = session(&target, |guest| {
+                gate(
+                    guest,
+                    &checks,
+                    &Variant {
+                        env: &env,
+                        prefix: "",
+                    },
+                )
+            }) else {
                 return ExitCode::FAILURE;
             };
             status(rows.iter().all(|row| row.verdict == Verdict::Pass))
         }
         Command::Accept { target } => {
             let Some(rows) = session(&target, |guest| {
-                let stock = gate(guest, &FIREFOX, &[STOCK_WSI.to_owned()], "stock-wsi/");
-                [stock, gate(guest, &FIREFOX, &[], "")]
-                    .into_iter()
-                    .flatten()
-                    .collect()
+                let stock = [STOCK_WSI.to_owned()];
+                let stock = gate(
+                    guest,
+                    &FIREFOX,
+                    &Variant {
+                        env: &stock,
+                        prefix: "stock-wsi/",
+                    },
+                );
+                let image = gate(
+                    guest,
+                    &FIREFOX,
+                    &Variant {
+                        env: &[],
+                        prefix: "",
+                    },
+                );
+                [stock, image].into_iter().flatten().collect()
             }) else {
                 return ExitCode::FAILURE;
             };
@@ -209,16 +231,16 @@ fn session(target: &Target, checks: impl FnOnce(&Guest) -> Vec<Row>) -> Option<V
     Some(rows)
 }
 
-/// Runs `checks` with `env` for the programs they start, each row named with `prefix`. Firefox
-/// starts afresh at the first Firefox check, so under `env`.
-fn gate(guest: &Guest, checks: &[&str], env: &[String], prefix: &str) -> Vec<Row> {
+/// Runs `checks` under `variant`. Firefox starts afresh at the first Firefox check, so under the
+/// variant's environment.
+fn gate(guest: &Guest, checks: &[&str], variant: &Variant) -> Vec<Row> {
     let first_firefox = checks.iter().position(|check| check.starts_with("firefox"));
     checks
         .iter()
         .enumerate()
         .flat_map(|(index, check)| {
             let start = Instant::now();
-            let parts = match run(guest, env, check, Some(index) == first_firefox) {
+            let parts = match run(guest, variant, check, Some(index) == first_firefox) {
                 Ok(parts) => parts,
                 Err(error) => vec![(check.to_string(), Verdict::Error, chain(&error))],
             };
@@ -227,7 +249,7 @@ fn gate(guest: &Guest, checks: &[&str], env: &[String], prefix: &str) -> Vec<Row
                 .into_iter()
                 .enumerate()
                 .map(move |(part, (check, verdict, detail))| Row {
-                    check: format!("{prefix}{check}"),
+                    check: format!("{}{check}", variant.prefix),
                     verdict,
                     seconds: (part == 0).then_some(seconds),
                     detail,
@@ -257,28 +279,35 @@ fn prepare(guest: &Guest) -> Result<(), session::Error> {
 /// The outcome of a check or of each of its parts: its name, verdict and detail.
 type Outcome = (String, Verdict, String);
 
-/// Runs `check` with `env`; `fresh` starts Firefox anew.
+/// What the checks run under: the environment of every program they start in the guest, and the
+/// prefix of their rows and of the frames they keep.
+struct Variant<'a> {
+    env: &'a [String],
+    prefix: &'a str,
+}
+
+/// Runs `check` under `variant`; `fresh` starts Firefox anew.
 fn run(
     guest: &Guest,
-    env: &[String],
+    variant: &Variant,
     check: &str,
     fresh: bool,
 ) -> Result<Vec<Outcome>, session::Error> {
     let single = |(verdict, detail)| vec![(check.to_owned(), verdict, detail)];
     match check {
-        "scenes" => scenes(guest, env),
-        _ => one(guest, env, check, fresh).map(single),
+        "scenes" => scenes(guest, variant),
+        _ => one(guest, variant, check, fresh).map(single),
     }
 }
 
 /// Runs `check`, a check of one row.
 fn one(
     guest: &Guest,
-    env: &[String],
+    variant: &Variant,
     check: &str,
     fresh: bool,
 ) -> Result<(Verdict, String), session::Error> {
-    let shell = |action: &str, args: &[&str]| guest.shell(env, action, args);
+    let shell = |action: &str, args: &[&str]| guest.shell(variant.env, action, args);
     match check {
         "upload" => {
             // The test's output, also when it found failures.
@@ -344,7 +373,7 @@ fn one(
                 ));
             };
             let png = guest.snapshot()?;
-            let file = keep(&format!("{firefox}.png"), &png);
+            let file = keep(variant, &format!("{firefox}.png"), &png);
             let Some((rgb, width, height)) = results::rgb(&png) else {
                 return Ok((Verdict::Error, "the snapshot is no RGB PNG".into()));
             };
@@ -375,12 +404,12 @@ fn one(
 }
 
 /// The scenes on the device against llvmpipe, a row each, under `guest/scenes.list`.
-fn scenes(guest: &Guest, env: &[String]) -> Result<Vec<Outcome>, session::Error> {
+fn scenes(guest: &Guest, variant: &Variant) -> Result<Vec<Outcome>, session::Error> {
     let bounds = match scenes::manifest(include_str!("../guest/scenes.list")) {
         Ok(bounds) => bounds,
         Err(error) => return Ok(vec![("scenes".into(), Verdict::Error, error)]),
     };
-    let renderers = guest.shell(env, "scenes", &[])?;
+    let renderers = guest.shell(variant.env, "scenes", &[])?;
     let renderers: Vec<&str> = renderers.lines().collect();
     if !matches!(renderers[..], [device, software] if device.contains("zink") && software.contains("llvmpipe"))
     {
@@ -430,12 +459,18 @@ fn scenes(guest: &Guest, env: &[String]) -> Result<Vec<Outcome>, session::Error>
             if bound.holds(&difference) {
                 return (row, Verdict::Pass, measured);
             }
-            let device_file = keep(&format!("scene-{scene}-device.png"), &scenes::png(device));
+            let device_file = keep(
+                variant,
+                &format!("scene-{scene}-device.png"),
+                &scenes::png(device),
+            );
             keep(
+                variant,
                 &format!("scene-{scene}-llvmpipe.png"),
                 &scenes::png(software),
             );
             keep(
+                variant,
                 &format!("scene-{scene}-diff.png"),
                 &scenes::png(&scenes::diff(device, software)),
             );
@@ -452,12 +487,17 @@ fn scenes(guest: &Guest, env: &[String]) -> Result<Vec<Outcome>, session::Error>
         .collect())
 }
 
-/// Writes `bytes` to `name` in `$TMPDIR/gputest-frames`, kept for looking at; its path.
-fn keep(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-    let directory = std::env::temp_dir().join("gputest-frames");
-    let file = directory.join(name);
+/// Writes `bytes` to `name` under `variant`'s prefix in `$TMPDIR/gputest-frames`, kept for
+/// looking at; its path.
+fn keep(variant: &Variant, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let file = std::env::temp_dir()
+        .join("gputest-frames")
+        .join(format!("{}{name}", variant.prefix));
+    let Some(directory) = file.parent() else {
+        return file;
+    };
     // A frame not written is only not kept: the row's verdict does not depend on it.
-    let _ = std::fs::create_dir_all(&directory).and_then(|()| std::fs::write(&file, bytes));
+    let _ = std::fs::create_dir_all(directory).and_then(|()| std::fs::write(&file, bytes));
     file
 }
 
