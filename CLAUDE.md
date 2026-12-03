@@ -216,8 +216,29 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   once; a flush is answered once the GPU has copied its frame. A Linux guest's kernel waits for
   that answer only where the flushed resource is a guest blob, which this device's guests do not
   flush: their frame clock is the kernel's own vblank timer at the mode's refresh rate (Linux
-  6.19 on), which no answer moves. A guest flushes 120.0 frames a second at a phase against the
-  Mac's refresh that is fixed while its compositor draws (measured, Linux 7.3 under niri).
+  6.19 on), which no answer moves. The timer sends the flip event and the compositor commits
+  its next frame once it has both that event and a new picture, so a flush follows the later of
+  the two: 120.0 flushes a second while pictures come early, the client's own period when they
+  come late (measured, Linux 7.3 under niri).
+- niri scans a full-screen client's buffer out directly and applies a commit only when its
+  buffer's fence has signalled (Smithay's dmabuf blocker), so a client's frame is serial: the
+  flush and its frame callback, the client's CPU work, its GPU work, the fence, the next flush.
+  Measured on gputest's webgl page (M3 Pro, the Mac otherwise idle, 2026-12-04): 1.8 ms from a
+  flush to Firefox's first commit, 4.1 ms from there to the end of its GPU work (6.6 ms at the
+  90th percentile), and 0.4 to 1.1 ms from that end to the flush when the frame is late; the
+  frame takes a second refresh when the sum passes 8.3 ms. The same path from niri's own fence
+  to its flush, on the terminal page, is 0.2 ms.
+- A timer wakes an idle guest CPU late: a guest thread that sleeps for a time t wakes up to t/2
+  late, 10 ms at most, when its CPU was idle, and 0.06 ms late when its CPU was busy (measured
+  with Python's `time.sleep` in a test guest and in `dev`, 2026-12-04: an 8 ms sleep wakes 1 to
+  4 ms late). That is the lateness macOS gives a Mac thread's own sleep (`nanosleep` in a
+  launchd job of type `Interactive`: t/2, 10 ms at most, at every quality-of-service class and
+  at latency tier 0; a job of type `Standard` wakes 8t late, 150 ms at most), so it is the wait
+  Virtualization.framework makes for an idle CPU's timer; the app's activity options and the
+  class of the machine's queue do not change it. The kernel's vblank timer is such a timer: on
+  an idle CPU the flip event comes up to 4 ms late, and a page whose pictures come early
+  flushes 6.8 to 9.7 ms apart (10th to 90th percentile). The presenter's one waiting frame
+  takes that up, 1018 of 1023 frames shown a refresh apart, at the cost of that frame's wait.
 - A request with `FLAG_FENCE` on a ring of its context is answered when the renderer signals
   that fence, so a guest's swap throttle follows the GPU. A fenced request that names no ring is
   the device's own 2D work, done when it is answered.
@@ -447,6 +468,19 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   gives each of them a Metal pass; none follows another on the same target. A native
   `WKWebView` (WebKit, a different renderer) shows the same page at 52 rising to 73 frames/s
   with the GPU as busy, at 6 to 9 W.
+- gputest's webgl page is three passes over the whole 3600x2338 target a frame, all Firefox's
+  (measured in a guest, 2026-12-04): the canvas's draw of 20,000 triangles with a depth
+  attachment that is cleared and stored, the copy of the canvas into the buffer Firefox's
+  compositor reads, and WebRender's frame. Their GPU time is 2.7 to 6.1 ms a frame (10th to
+  90th percentile) with the GPU half busy, so below its highest clock. The same draw in a Metal
+  program takes 0.6 to 0.9 ms when drawn back to back, of which storing the depth attachment is
+  0.3 ms, and 1.6 ms when drawn once a refresh; the driver's shaders for it are the page's own
+  arithmetic.
+- gputest's terminal page is bound by the guest's CPUs (measured, 9 CPUs, 88 frames/s with the
+  Mac otherwise idle): `seq` takes 77% of a CPU, foot's main thread 71% and its nine render
+  threads 17% each, the kernel's pty workers 35% together, and niri 27%, which is 3 ms a frame
+  to upload the 33.6 MB buffer. niri commits 9.2 ms after a flush, its GPU work (the upload's
+  copy and one pass) ends 1.9 ms later, and it flushes 0.2 ms after that.
 - `nix run .#gpu-check`, on the Mac with no guest: `nix/gpu-check/unroll.c` draws three
   flat-shaded triangles with last-vertex provoking from one index range, across a copy into the
   index buffer and a change of vertex offset, reads the target back and exits 0 when each has its
