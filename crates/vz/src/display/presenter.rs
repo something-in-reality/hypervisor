@@ -236,9 +236,9 @@ impl Presenter {
         self.frames.lock().unwrap().pressed(CACurrentMediaTime());
     }
 
-    /// Stages `frame` for the next refresh and returns its number. It never waits: the guest is
-    /// paced by [`after`](Self::after), which holds each flush's answer until its frame is
-    /// copied. A frame that cannot be shown is number 0, which waits for nothing.
+    /// Stages `frame` for the next refresh and returns its number. It never waits:
+    /// [`after`](Self::after) holds each flush's answer until its frame is copied. A frame that
+    /// cannot be shown is number 0, which waits for nothing.
     pub(super) fn stage(&self, frame: Frame<'_, FrameBuffer>) -> u64 {
         let flushed = CACurrentMediaTime();
         let (width, height) = (frame.width as usize, frame.height as usize);

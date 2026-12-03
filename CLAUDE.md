@@ -213,7 +213,11 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   over rutabaga and virglrenderer) runs on one renderer thread; a presenter thread per display
   waits for a flushed frame, then for the `CAMetalLayer`'s next drawable, copies the newest frame
   staged by then (a blob's host memory, or a 2D resource's pixels) into it and presents it at
-  once; a flush is answered once the GPU has copied its frame.
+  once; a flush is answered once the GPU has copied its frame. A Linux guest's kernel waits for
+  that answer only where the flushed resource is a guest blob, which this device's guests do not
+  flush: their frame clock is the kernel's own vblank timer at the mode's refresh rate (Linux
+  6.19 on), which no answer moves. A guest flushes 120.0 frames a second at a phase against the
+  Mac's refresh that is fixed while its compositor draws (measured, Linux 7.3 under niri).
 - A request with `FLAG_FENCE` on a ring of its context is answered when the renderer signals
   that fence, so a guest's swap throttle follows the GPU. A fenced request that names no ring is
   the device's own 2D work, done when it is answered.

@@ -138,8 +138,8 @@ impl Screens {
     }
 
     /// Stages `frame` for display `index`'s next refresh and returns its number. It never waits:
-    /// the guest is paced by [`after`](Self::after), which holds each flush's answer until its
-    /// frame is copied. A frame that cannot be shown is number 0, which waits for nothing.
+    /// [`after`](Self::after) holds each flush's answer until its frame is copied. A frame that
+    /// cannot be shown is number 0, which waits for nothing.
     pub fn present(&self, index: usize, frame: Frame<'_, FrameBuffer>) -> u64 {
         self.active(index);
         self.0.screens[index].presenter.stage(frame)

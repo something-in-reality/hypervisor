@@ -188,8 +188,8 @@ pub enum Wait {
     },
     /// Unmapping `size` bytes at `offset` in the host-visible region.
     Unmap { offset: u64, size: u64 },
-    /// Display `display` taking frame `frame` for the screen: a flush is answered then, which
-    /// paces the guest to the display.
+    /// Display `display` copying frame `frame` for the screen: a flush is answered then, so a
+    /// driver that waits for the answer reuses no buffer the copy still reads.
     Shown { display: usize, frame: u64 },
 }
 
