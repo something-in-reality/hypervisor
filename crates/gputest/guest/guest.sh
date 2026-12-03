@@ -5,10 +5,11 @@
 #   clear                    no windows, the output at scale 1 and powered on
 #   firefox                  Firefox on the pattern page, in a profile of its own
 #   work <name> [still] [software]
-#                            the workload <name> full screen, on llvmpipe with `software`: Firefox
-#                            in kiosk mode on $D/pages/<name>.html, or foot printing numbers for
-#                            `terminal`; returns once it animates, or with `still` once it shows
-#                            its still picture
+#                            the workload <name> full screen: Firefox in kiosk mode on
+#                            $D/pages/<name>.html, or foot printing numbers for `terminal`; with
+#                            `software` Firefox draws with WebRender's software renderer and
+#                            llvmpipe's GL, and presents shared memory; returns once it animates,
+#                            or with `still` once it shows its still picture
 #   width <pixels>           the focused column that wide, windowed
 #   fullscreen               the focused window full screen
 #   title                    the focused window's title, once it has been the same for 0.6 s
@@ -38,7 +39,7 @@ closeall() {
   while { [ -n "$(windows)" ] || pgrep -f -- "--profile $D/ff" >/dev/null; } && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
 }
 # A new Firefox profile: no first-run pages, no colour management of the canvas, WebRender on the
-# GPU, no rounded corners over the page.
+# GPU (on the CPU with $1 `true`), no rounded corners over the page.
 profile() {
   rm -rf $D/ff && mkdir -p $D/ff && chown scratch $D/ff
   printf 'user_pref("%s", %s);\n' \
@@ -50,7 +51,7 @@ profile() {
     toolkit.telemetry.reportingpolicy.firstRun false \
     gfx.color_management.mode 0 \
     gfx.webrender.all true \
-    gfx.webrender.software false \
+    gfx.webrender.software "${1:-false}" \
     widget.gtk.rounded-bottom-corners.enabled false >$D/ff/user.js
   chown scratch $D/ff/user.js
 }
@@ -69,7 +70,7 @@ case $1 in
   work)
     closeall
     still=${3:-}; [ "$still" = still ] || still=
-    software=; [ "${3:-}" = software ] || [ "${4:-}" = software ] && software=LIBGL_ALWAYS_SOFTWARE=1
+    software=; [ "${3:-}" = software ] || [ "${4:-}" = software ] && software=true
     case $2 in
       terminal)
         # Animating, it prints numbers without end. Still, 60 rows of ten numbers without a cursor,
@@ -81,13 +82,15 @@ case $1 in
         else
           command="seq 1 1000000000"
         fi
-        niri action spawn -- env ${GPUTEST_ENV:-} $software foot --fullscreen --font=monospace:size=13 sh -c "$command"
+        niri action spawn -- env ${GPUTEST_ENV:-} foot --fullscreen --font=monospace:size=13 sh -c "$command"
         n=0; until [ -n "$(windows)" ]; do sleep 0.2; n=$((n + 1)); [ $n -le 150 ] || { echo "no foot window"; exit 1; }; done
         # A terminal tells no one it animates: its first two seconds are the start.
         sleep 2 ;;
       *)
-        profile
-        niri action spawn -- env ${GPUTEST_ENV:-} $software firefox --new-instance --profile $D/ff --kiosk "file://$D/pages/$2.html${still:+#still}"
+        # llvmpipe's buffers on this device are dma-bufs niri can scan out but the device cannot
+        # show, so the reference presents through WebRender's software renderer in shared memory.
+        profile $software
+        niri action spawn -- env ${GPUTEST_ENV:-} ${software:+LIBGL_ALWAYS_SOFTWARE=1} firefox --new-instance --profile $D/ff --kiosk "file://$D/pages/$2.html${still:+#still}"
         if [ -n "$still" ]; then await still; else await animating; fi ;;
     esac ;;
   width) niri action set-column-width "$2" ;;

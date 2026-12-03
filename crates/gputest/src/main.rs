@@ -266,10 +266,14 @@ fn session(
     if let Err(error) = guest.end(target.keep) {
         eprintln!("gputest: stop: {}", chain(&error));
     }
-    print(
-        &rows,
-        complete && rows.iter().all(|row| row.verdict == Verdict::Pass),
-    );
+    let withheld = if !complete {
+        Some("not every check ran")
+    } else if rows.iter().any(|row| row.verdict != Verdict::Pass) {
+        Some("a check did not pass")
+    } else {
+        None
+    };
+    print(&rows, withheld);
     let boot = boot.map_or("guest was up".into(), |boot| format!("boot {boot:.1} s"));
     let checks: f64 = rows.iter().filter_map(|row| row.seconds).sum();
     println!(
@@ -622,9 +626,10 @@ fn scenes(guest: &Guest, variant: &Variant) -> Result<Vec<Outcome>, session::Err
         .collect())
 }
 
-/// The rate of the workload `work` (`guest/pages/<work>.html`, or `terminal`): the frames the
-/// display presents in a window of [`WINDOW`] seconds once it animates, and its still picture on
-/// the device compared with llvmpipe's under its bound in `guest/rates.list`.
+/// The rate of the workload `work` (`guest/pages/<work>.html`, or `terminal`): its still picture
+/// drawn on the CPU, then the frames the display presents in a window of [`WINDOW`] seconds once
+/// it animates on the device, then its still picture on the device, compared with the first under
+/// its bound in `guest/rates.list`.
 fn rate(
     guest: &Guest,
     variant: &Variant,
@@ -644,9 +649,6 @@ fn rate(
             "no bound in rates.list".into(),
         ));
     };
-    shell(&[work])?;
-    let (seconds, record) = guest.window(WINDOW)?;
-    let window = rate::window(seconds, &record);
     let still = |args: &[&str]| -> Result<Option<scenes::Image>, session::Error> {
         shell(args)?;
         let png = guest.snapshot()?;
@@ -663,10 +665,11 @@ fn rate(
             }),
         )
     };
-    let (Some(device), Some(software)) = (
-        still(&[work, "still"])?,
-        still(&[work, "still", "software"])?,
-    ) else {
+    let software = still(&[work, "still", "software"])?;
+    shell(&[work])?;
+    let (seconds, record) = guest.window(WINDOW)?;
+    let window = rate::window(seconds, &record);
+    let (Some(device), Some(software)) = (still(&[work, "still"])?, software) else {
         return Ok(Outcome::new(
             check,
             Verdict::Error,
@@ -678,13 +681,13 @@ fn rate(
             check,
             Verdict::Fail,
             format!(
-                "{}x{} on the device, {}x{} on llvmpipe",
+                "{}x{} on the device, {}x{} on the CPU",
                 device.width, device.height, software.width, software.height
             ),
         ));
     };
     let measured = format!(
-        "still against llvmpipe: largest difference {} in {} pixels, {bound}",
+        "still against the CPU's: largest difference {} in {} pixels, {bound}",
         difference.largest, difference.pixels
     );
     let (verdict, detail) = if bound.holds(&difference) {
@@ -697,7 +700,7 @@ fn rate(
         );
         keep(
             variant,
-            &format!("{check}-llvmpipe.png"),
+            &format!("{check}-cpu.png"),
             &scenes::png(&software),
         );
         keep(
@@ -746,8 +749,8 @@ fn page(title: &str) -> Option<(u32, u32)> {
     (ratio == "1").then_some((width.parse().ok()?, height.parse().ok()?))
 }
 
-/// Prints the table, with the rows' speeds where `speeds`.
-fn print(rows: &[Row], speeds: bool) {
+/// Prints the table, with the rows' speeds unless they are `withheld` for a reason.
+fn print(rows: &[Row], withheld: Option<&str>) {
     let width = rows
         .iter()
         .map(|row| row.check.len())
@@ -764,9 +767,9 @@ fn print(rows: &[Row], speeds: bool) {
         let seconds = row
             .seconds
             .map_or(String::new(), |seconds| format!("{seconds:.1}"));
-        let detail = match (&row.speed, speeds) {
-            (Some(speed), true) => format!("{speed}; {}", row.detail),
-            (Some(_), false) => format!("speed withheld: not every check passed; {}", row.detail),
+        let detail = match (&row.speed, withheld) {
+            (Some(speed), None) => format!("{speed}; {}", row.detail),
+            (Some(_), Some(why)) => format!("speed withheld, {why}; {}", row.detail),
             (None, _) => row.detail.clone(),
         };
         println!("{:width$}  {verdict:7}  {seconds:>7}  {detail}", row.check);

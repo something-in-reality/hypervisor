@@ -321,8 +321,12 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
     of `HYPERVISOR_RECORD`) in 5 s of the Mac's clock, begun once the page's title says it has
     drawn 60 frames (2 s after the terminal's window opens), with the frames the guest flushed
     and the longest gap between two shown. Its verdict is its still picture (`#still`, the same
-    page held at one frame) on zink and Venus against llvmpipe's, under its bound in
-    `guest/rates.list`.
+    page held at one frame) on zink and Venus against the same picture drawn on the CPU, taken
+    first (WebRender's software renderer presenting shared memory, WebGL on llvmpipe; foot draws
+    on the CPU either way), under its bound in `guest/rates.list`: glyph edges for `text`, edge
+    pixels for `webgl`, and for `heavy` a coarse bound, as the two blend its gradients and
+    translucent layers a step or two apart across most of the page. llvmpipe's own buffers are
+    dma-bufs niri scans out full screen and the device cannot show.
   A row's speed is printed only when every check of the gate ran in the run and passed:
   otherwise it says `speed withheld`.
 - The rates are of the offscreen display, which shows at most one frame each refresh of a fixed

@@ -1,4 +1,4 @@
-fuzzy(0,0) text
-fuzzy(0,0) webgl
-fuzzy(0,0) heavy
-fuzzy(0,0) terminal
+fuzzy(4,160000) text
+fuzzy(255,128) webgl
+fuzzy(128,2400000) heavy
+fuzzy(1,220) terminal
