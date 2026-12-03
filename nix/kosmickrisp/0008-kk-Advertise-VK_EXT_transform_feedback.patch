@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 3d83d99d6dad9300d58ec02730fb52c27a76fcb5 Mon Sep 17 00:00:00 2001
 From: Willie Abrams <willie@pobox.com>
 Date: Thu, 1 Oct 2026 14:07:20 -0500
-Subject: [PATCH 12/12] kk: Advertise VK_EXT_transform_feedback
+Subject: [PATCH 08/16] kk: Advertise VK_EXT_transform_feedback
 
 Enable transformFeedback and geometryStreams. Also set
 transformFeedbackStreamsLinesTriangles: poly handles a multistream GS
@@ -15,7 +15,7 @@ Assisted-by: LLM
  3 files changed, 9 insertions(+), 3 deletions(-)
 
 diff --git a/docs/features.txt b/docs/features.txt
-index 42085fafb74..a25c0c71c34 100644
+index 5aa1c380cef..db33aa788a2 100644
 --- a/docs/features.txt
 +++ b/docs/features.txt
 @@ -711,7 +711,7 @@ Khronos extensions that are not part of any Vulkan version:
@@ -28,13 +28,13 @@ index 42085fafb74..a25c0c71c34 100644
    VK_EXT_vertex_attribute_divisor                       DONE (anv, dzn, hasvk, hk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
    VK_EXT_vertex_attribute_robustness                    DONE (kk, panvk, vn)
 diff --git a/docs/relnotes/new_features.txt b/docs/relnotes/new_features.txt
-index 3f4cc328e27..914c02d4f85 100644
+index dd4aaf43489..6df7c94daaa 100644
 --- a/docs/relnotes/new_features.txt
 +++ b/docs/relnotes/new_features.txt
-@@ -43,3 +43,4 @@ VK_EXT_attachment_feedback_loop_dynamic_state on nvk
- VK_EXT_external_memory_acquire_unmodified on pvr
- VK_EXT_descriptor_buffer on panvk/v9+
- VK_KHR_variable_pointers on dzn
+@@ -49,3 +49,4 @@ cl_khr_external_semaphore_sync_fd on freedreno
+ cl_khr_external_memory on freedreno
+ cl_khr_external_memory_dma_buf on freedreno
+ cl_khr_external_memory_opaque_fd on freedreno
 +VK_EXT_transform_feedback on kk
 diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
 index a6e4a1ca726..0427c73464a 100644
@@ -71,3 +71,6 @@ index a6e4a1ca726..0427c73464a 100644
        .transformFeedbackRasterizationStreamSelect = true,
        .transformFeedbackDraw = true,
  
+-- 
+2.56.1
+

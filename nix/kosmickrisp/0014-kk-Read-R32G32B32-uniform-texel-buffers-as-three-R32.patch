@@ -1,7 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 8c6d6f182fb205721c792f57f1aa7ac771f11a43 Mon Sep 17 00:00:00 2001
 From: Something in Reality <dylanphillips0000@gmail.com>
 Date: Wed, 2 Dec 2026 16:05:46 +1100
-Subject: [PATCH] kk: Read R32G32B32 uniform texel buffers as three R32 texels
+Subject: [PATCH 14/16] kk: Read R32G32B32 uniform texel buffers as three R32
+ texels
 
 GPUs before Apple family 11 have no 96-bit texel buffer formats, so
 R32G32B32 had no UNIFORM_TEXEL_BUFFER feature there, and Zink exposes no
@@ -241,3 +242,6 @@ index 6a916d591e3..13760a013dd 100644
     return true;
  }
  
+-- 
+2.56.1
+

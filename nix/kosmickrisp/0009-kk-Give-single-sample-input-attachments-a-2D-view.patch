@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From ef8ff40af96bb265e95357b0a61cbb68125fb81c Mon Sep 17 00:00:00 2001
 From: Willie Abrams <willie@pobox.com>
 Date: Sat, 31 Oct 2026 16:20:15 -0500
-Subject: [PATCH 01/12] kk: Give single-sample input attachments a 2D view
+Subject: [PATCH 09/16] kk: Give single-sample input attachments a 2D view
 
 Input attachments that aren't framebuffer fetches are read as 2D arrays,
 and Metal can't view linear textures as arrays. Give every single-sample
@@ -124,3 +124,6 @@ index 16ef4047d6c..dc702a37c86 100644
     } planes[3];
  };
  
+-- 
+2.56.1
+

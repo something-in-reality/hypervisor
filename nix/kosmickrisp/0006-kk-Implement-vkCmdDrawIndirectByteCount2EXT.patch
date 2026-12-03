@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 29fe870a15423e10a33af878d2906d696e36d239 Mon Sep 17 00:00:00 2001
 From: Willie Abrams <willie@pobox.com>
 Date: Thu, 1 Oct 2026 14:07:10 -0500
-Subject: [PATCH 11/12] kk: Implement vkCmdDrawIndirectByteCount2EXT
+Subject: [PATCH 06/16] kk: Implement vkCmdDrawIndirectByteCount2EXT
 
 Use a small kernel to turn the XFB byte counter into an indirect draw.
 Subtract counterOffset, clamp to zero and divide by vertexStride. The
@@ -9,9 +9,9 @@ draw starts at vertex zero and uses the usual indirect path.
 
 Assisted-by: LLM
 ---
- src/kosmickrisp/libkk/kk_draws.cl    | 16 +++++++++++
- src/kosmickrisp/vulkan/kk_cmd_draw.c | 41 ++++++++++++++++++++++++++++
- 2 files changed, 57 insertions(+)
+ src/kosmickrisp/libkk/kk_draws.cl    | 16 +++++++++
+ src/kosmickrisp/vulkan/kk_cmd_draw.c | 50 ++++++++++++++++++++++++++++
+ 2 files changed, 66 insertions(+)
 
 diff --git a/src/kosmickrisp/libkk/kk_draws.cl b/src/kosmickrisp/libkk/kk_draws.cl
 index f3afac017af..bf1f954b3c8 100644
@@ -41,10 +41,10 @@ index f3afac017af..bf1f954b3c8 100644
  libkk_unroll_geometry(
     uint64_t index_buffer, global struct poly_heap *heap,
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-index 2ff1416f298..f4d4a133e86 100644
+index 8acea9727a8..0db06ff52a6 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-@@ -3062,3 +3062,44 @@ kk_CmdEndTransformFeedback2EXT(
+@@ -3076,3 +3076,53 @@ kk_CmdEndTransformFeedback2EXT(
     kk_begin_end_xfb(cmd, firstCounterRange, counterRangeCount, pCounterInfos,
                      false);
  }
@@ -73,6 +73,15 @@ index 2ff1416f298..f4d4a133e86 100644
 +                         pCounterInfo->addressRange.address, counterOffset,
 +                         vertexStride, instanceCount, firstInstance);
 +
++   /* Make the indirect command visible to the vertex stage, and to the
++    * compute work tess or geometry shaders might add. */
++   struct mtl_compute_encoder *enc = cs_get_compute(cmd);
++   mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH,
++                            MTL_STAGE_VERTEX | MTL_STAGE_DISPATCH,
++                            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
++                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++
 +   struct kk_draw_command data = {
 +      .prim = vk_topology_to_mesa(dyn->ia.primitive_topology),
 +      .upload_mask = build_per_draw_upload_mask(cmd),
@@ -89,3 +98,6 @@ index 2ff1416f298..f4d4a133e86 100644
 +
 +   kk_draw(cmd, &data);
 +}
+-- 
+2.56.1
+

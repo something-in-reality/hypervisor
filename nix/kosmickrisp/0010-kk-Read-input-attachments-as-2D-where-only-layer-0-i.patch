@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 105017ceda4adff6b03c66e8f71696181d7a1d33 Mon Sep 17 00:00:00 2001
 From: Willie Abrams <willie@pobox.com>
 Date: Sat, 31 Oct 2026 16:20:15 -0500
-Subject: [PATCH 02/12] kk: Read input attachments as 2D where only layer 0 is
+Subject: [PATCH 10/16] kk: Read input attachments as 2D where only layer 0 is
  rendered
 
 Pipelines are compiled whole, so whether one can render past layer 0 is
@@ -52,7 +52,7 @@ index e63df3219bd..e9403303268 100644
              VkImageViewType original_type = view_layout.view_type;
              uint32_t original_len = view_layout.array_len;
 diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
-index 3b54ffddd8e..8d166253381 100644
+index c09da5b0dff..6988a8ada02 100644
 --- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
 +++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
 @@ -27,6 +27,7 @@ struct lower_descriptors_ctx {
@@ -148,10 +148,10 @@ index 3b54ffddd8e..8d166253381 100644
  
  static bool
 diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
-index 5d47d73d5b1..5412382331f 100644
+index f2c65fa0285..8d6fac4407b 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.c
 +++ b/src/kosmickrisp/vulkan/kk_shader.c
-@@ -695,7 +695,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+@@ -699,7 +699,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
               uint32_t set_layout_count,
               struct vk_descriptor_set_layout *const *set_layouts,
               const struct vk_graphics_pipeline_state *state,
@@ -160,7 +160,7 @@ index 5d47d73d5b1..5412382331f 100644
  {
     struct kk_physical_device *pdev = kk_device_physical(dev);
  
-@@ -816,7 +816,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+@@ -820,7 +820,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
      * the lower descriptor pass
      */
     NIR_PASS(_, nir, kk_nir_lower_descriptors, rs, set_layout_count,
@@ -169,7 +169,7 @@ index 5d47d73d5b1..5412382331f 100644
  
     /* KK_WORKAROUND_16 - must be called after kk_nir_lower_descriptors(), which
      * lowers all image intrinsics to be bindless */
-@@ -1183,7 +1183,8 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+@@ -1210,7 +1210,8 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
        msl_nir_lower_clip_cull_distance(nir, 0);
        /* Descriptors were lowered with the GS, this lowers the system values
         * the hardware vertex lowering added */
@@ -179,7 +179,7 @@ index 5d47d73d5b1..5412382331f 100644
     }
  
     /* KK_WORKAROUND_19 Only the stage that feeds geometry will be dispatched
-@@ -1281,7 +1282,8 @@ get_empty_nir(struct kk_device *dev, mesa_shader_stage stage,
+@@ -1308,7 +1309,8 @@ get_empty_nir(struct kk_device *dev, mesa_shader_stage stage,
        .null_uniform_buffer_descriptor = false,
        .null_storage_buffer_descriptor = false,
     };
@@ -189,9 +189,9 @@ index 5d47d73d5b1..5412382331f 100644
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
  
     return nir;
-@@ -1719,6 +1721,24 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
-    nir_shader *nir_shaders[shader_count + 1u];
-    struct kk_shader *shaders[shader_count + 1u];
+@@ -1943,6 +1945,24 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+    bool xfb_gs = state && infos[last_vtg].nir->xfb_info &&
+                  infos[last_vtg].stage != MESA_SHADER_GEOMETRY;
  
 +   /* Whole pipelines are compiled together, so the layers they render are
 +    * known: the view mask's, or the ones a pre-rasterization stage picks.
@@ -214,7 +214,7 @@ index 5d47d73d5b1..5412382331f 100644
     /* Lower shaders, notably lowering IO. This is a prerequisite for intershader
      * optimization. */
     const struct vk_pipeline_robustness_state *vertex_robustness = &rs_none;
-@@ -1733,7 +1753,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+@@ -1959,7 +1979,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
  
        msl_preprocess_nir_workarounds(nir, pdev->settings.disabled_workarounds);
        kk_lower_nir(dev, nir, emulated_stage, info->robustness,
@@ -225,10 +225,10 @@ index 5d47d73d5b1..5412382331f 100644
        if (nir->info.stage == MESA_SHADER_VERTEX)
           vertex_robustness = info->robustness;
 diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
-index b6039438e5c..37c89c1ea92 100644
+index 7a2661591e1..1abee6cce5c 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.h
 +++ b/src/kosmickrisp/vulkan/kk_shader.h
-@@ -167,11 +167,22 @@ kk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
+@@ -187,11 +187,22 @@ kk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
     }
  }
  
@@ -252,7 +252,7 @@ index b6039438e5c..37c89c1ea92 100644
  
  /* KK_WORKAROUND_18 */
  bool kk_nir_add_device_barrier_workaround(nir_shader *nir);
-@@ -186,6 +197,8 @@ bool kk_nir_lower_fs_multiview(nir_shader *nir, uint32_t view_mask);
+@@ -206,6 +217,8 @@ bool kk_nir_lower_fs_multiview(nir_shader *nir, uint32_t view_mask);
  
  /* Indicates that the sampler should be overridden to clamp to 0 instead of 1 */
  #define KK_TEXTURE_FLAG_CLAMP_TO_0 (1 << 0)
@@ -261,3 +261,6 @@ index b6039438e5c..37c89c1ea92 100644
  
  bool kk_nir_lower_custom_border(nir_shader *nir);
  bool kk_nir_lower_image_view_min_lod(nir_shader *nir);
+-- 
+2.56.1
+

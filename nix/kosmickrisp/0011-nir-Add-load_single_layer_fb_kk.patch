@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 1340c5c4fac4f3eaabfe50eadb33191443347016 Mon Sep 17 00:00:00 2001
 From: Willie Abrams <willie@pobox.com>
 Date: Sat, 31 Oct 2026 16:20:15 -0500
-Subject: [PATCH 03/12] nir: Add load_single_layer_fb_kk
+Subject: [PATCH 11/16] nir: Add load_single_layer_fb_kk
 
 KosmicKrisp is about to compile some fragment shaders twice, once for
 single-layer framebuffers and once for layered ones. This intrinsic
@@ -27,10 +27,10 @@ index caa0eb6018d..77331374fdf 100644
     case nir_intrinsic_load_inline_data_intel:
     case nir_intrinsic_load_push_data_intel:
 diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
-index 90f6c14de8b..5b1b30b1e79 100644
+index 312cfaccae9..71e15cbb7e4 100644
 --- a/src/compiler/nir/nir_intrinsics.py
 +++ b/src/compiler/nir/nir_intrinsics.py
-@@ -3387,3 +3387,7 @@ system_value("is_depth_clamp_emulated_kk", 1, bit_sizes=[1])
+@@ -3393,3 +3393,7 @@ system_value("is_depth_clamp_emulated_kk", 1, bit_sizes=[1])
  system_value("is_viewport_z_transform_emulated_kk", 1, bit_sizes=[1])
  # Loads the viewport Z range for a given viewport index.
  load("viewport_z_range_kk", [1], [], [CAN_ELIMINATE, CAN_REORDER])
@@ -38,3 +38,6 @@ index 90f6c14de8b..5b1b30b1e79 100644
 +# MSL translation, in one copy of the fragment shader per value.
 +intrinsic("load_single_layer_fb_kk", dest_comp=1, bit_sizes=[1],
 +          flags=[CAN_ELIMINATE, CAN_REORDER])
+-- 
+2.56.1
+

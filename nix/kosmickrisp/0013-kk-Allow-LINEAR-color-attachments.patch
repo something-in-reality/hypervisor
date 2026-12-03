@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From bb83cb412935db0804deb3acdf61781a9c76fe9c Mon Sep 17 00:00:00 2001
 From: Willie Abrams <willie@pobox.com>
 Date: Sat, 31 Oct 2026 16:20:17 -0500
-Subject: [PATCH 05/12] kk: Allow LINEAR color attachments
+Subject: [PATCH 13/16] kk: Allow LINEAR color attachments
 
 Every pipeline that can read a linear input attachment now reads it as a
 2D texture, so LINEAR color formats can be color attachments and blit
@@ -139,10 +139,10 @@ index dc702a37c86..57b30654b1b 100644
  
        /* Single-sample input attachments only: a 2D view of the first layer */
 diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
-index 38c1f47f6db..52f21f1a128 100644
+index adb2e98d4ba..a9a9b5172b7 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.h
 +++ b/src/kosmickrisp/vulkan/kk_shader.h
-@@ -177,10 +177,9 @@ kk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
+@@ -197,10 +197,9 @@ kk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
     }
  }
  
@@ -156,3 +156,6 @@ index 38c1f47f6db..52f21f1a128 100644
   */
  enum kk_input_read {
     /* The pipeline only renders layer 0 */
+-- 
+2.56.1
+

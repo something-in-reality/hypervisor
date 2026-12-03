@@ -27,14 +27,14 @@ let
 in
 driverOnly.overrideAttrs (old: {
   pname = "kosmickrisp";
-  version = "27.0.0-unstable-2026-12-02";
+  version = "27.0.0-unstable-2026-12-03";
 
   src = fetchFromGitLab {
     domain = "gitlab.freedesktop.org";
     owner = "mesa";
     repo = "mesa";
-    rev = "41265af8487cf13218596c6bee6fde59a5d8c6d5";
-    hash = "sha256-qTRI4tSBT1cwFK64WOUO4j1+vvQhJTKB62YX4/buZPY=";
+    rev = "a41b0ca096afe5a62a71e0502d6086c94698dacb";
+    hash = "sha256-M1H/8uLSHuNZxWjayeLpmdV9DLcjCGHv19yi09pS2nc=";
   };
 
   inherit patches;

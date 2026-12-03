@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 6d9eb32fdc45cd02ad42ea3efc36e942b556dae8 Mon Sep 17 00:00:00 2001
 From: Willie Abrams <willie@pobox.com>
 Date: Thu, 1 Oct 2026 14:07:02 -0500
-Subject: [PATCH 09/12] kk: Rasterize the selected GS stream
+Subject: [PATCH 04/16] kk: Rasterize the selected GS stream
 
 Pass the rasterization stream to poly in the per-draw data. For a
 multistream GS, poly drops vertices from the other streams before
@@ -33,10 +33,10 @@ index 7fd1f1dd124..f1ef53d69f5 100644
  
  struct kk_attachment {
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-index ca3f2355100..2ff1416f298 100644
+index 97c46214470..8acea9727a8 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-@@ -1486,8 +1486,15 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+@@ -1480,8 +1480,15 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
        desc->root_dirty = true;
     }
  
@@ -54,7 +54,7 @@ index ca3f2355100..2ff1416f298 100644
           set_empty_scissor(enc);
        } else {
           /* Enforce setting the correct scissors */
-@@ -1512,7 +1519,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+@@ -1506,7 +1513,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
     }
  
     /* We enable raster discard by setting scissor to size (0, 0) */
@@ -63,7 +63,7 @@ index ca3f2355100..2ff1416f298 100644
         (IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
          IS_DIRTY(VP_SCISSOR_COUNT) || IS_DIRTY(VP_SCISSORS) ||
          IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE)))
-@@ -2214,6 +2221,7 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
+@@ -2208,6 +2215,7 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
           &cmd->vk.dynamic_graphics_state;
        gfx->per_draw_data.provoking_last =
           dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
@@ -72,10 +72,10 @@ index ca3f2355100..2ff1416f298 100644
  
     struct kk_ptr shader_data_gpu =
 diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
-index 813c79633d2..6a916d591e3 100644
+index 6b9dff2c93b..c09da5b0dff 100644
 --- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
 +++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
-@@ -890,6 +890,8 @@ lower_poly(struct nir_builder *b, nir_intrinsic_instr *intrin, void *data)
+@@ -825,6 +825,8 @@ lower_poly(struct nir_builder *b, nir_intrinsic_instr *intrin, void *data)
        return lower_sysval_to_per_draw(b, intrin, geometry_params);
     case nir_intrinsic_load_provoking_last:
        return lower_sysval_to_per_draw(b, intrin, provoking_last);
@@ -84,3 +84,6 @@ index 813c79633d2..6a916d591e3 100644
     case nir_intrinsic_load_index_size_poly:
        return lower_sysval_to_per_draw(b, intrin, index_size);
     case nir_intrinsic_load_first_vertex:
+-- 
+2.56.1
+

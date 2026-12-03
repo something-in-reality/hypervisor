@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 693c81e56107c7bcefb7a255dfce290380fec8e1 Mon Sep 17 00:00:00 2001
 From: Willie Abrams <willie@pobox.com>
 Date: Tue, 6 Oct 2026 11:19:24 -0500
-Subject: [PATCH] kk: Add a device-local memory type for tiled images
+Subject: [PATCH 15/16] kk: Add a device-local memory type for tiled images
 
 Imported host memory has no MTLHeap, and tiled images need one. Venus
 imports guest memory as host pointers on kk, so tiled guest images were
@@ -85,3 +85,6 @@ index 0427c73464a..15392c530a6 100644
     pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
        .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+-- 
+2.56.1
+
