@@ -324,7 +324,11 @@ fn natively(check: &str, rev: &str) -> Row {
                         None,
                     ),
                 },
-                (_, true) => (Verdict::Pass, format!("{said}; at {at}"), None),
+                (_, true) => (
+                    Verdict::Pass,
+                    format!("{}; at {at}", lines.last().unwrap_or(&"no output")),
+                    None,
+                ),
                 (_, false) => (Verdict::Fail, format!("{said}; at {at}"), None),
             }
         }
