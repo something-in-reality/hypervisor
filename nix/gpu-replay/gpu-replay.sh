@@ -2,10 +2,12 @@ capture=${1:-$GPU_REPLAY_CAPTURE}
 export VK_DRIVER_FILES=${VK_DRIVER_FILES:-$GPU_REPLAY_DRIVER}
 export KK_PASS_TIME=1
 
-log=$(mktemp)
-trap 'rm -f "$log"' EXIT
+# The replay tool's lines and the driver's are kept apart: written to one file, the driver's line
+# at exit lands inside the replay tool's last.
+out=$(mktemp) err=$(mktemp)
+trap 'rm -f "$out" "$err"' EXIT
 for run in $(seq "${RUNS:-8}"); do
-  gfxrecon-replay --swapchain offscreen --remove-unsupported "$capture" >>"$log" 2>&1 ||
+  gfxrecon-replay --swapchain offscreen --remove-unsupported "$capture" >>"$out" 2>>"$err" ||
     echo "replay $run: exit $?" >&2
 done
 
@@ -33,4 +35,4 @@ awk '
     for (k in class_passes)
       printf "%8.2f + %-8.2f %5.0f passes  %s\n", class_in[k] / frames, class_before[k] / frames,
         class_passes[k] / frames, k | "sort -k3,3 -rn | head -n 12 >&2"
-  }' "$log"
+  }' "$out" "$err"
