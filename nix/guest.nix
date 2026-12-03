@@ -73,9 +73,14 @@ in
       #
       # virtio-snd waits up to 10 s for the Mac to answer a request (1 s by default): the first
       # start of the Mac's output device in the login session takes up to 4.3 s.
+      #
+      # The Mac fills a capture buffer of more than 768 frames only in part, and the driver counts
+      # it as full: periods of 2 ms hold every buffer to 768 frames at most.
       boot.kernelParams = [
         "fsck.repair=yes"
         "virtio_snd.msg_timeout_ms=10000"
+        "virtio_snd.pcm_period_ms_min=2"
+        "virtio_snd.pcm_period_ms_max=2"
       ];
 
       # `test_power`'s battery and AC adapter, which the agent sets to the Mac's (`test_battery`,
