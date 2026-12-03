@@ -1,7 +1,7 @@
-From b013a0f4265f3d526605cbd1dfc4013c0455cab5 Mon Sep 17 00:00:00 2001
+From 90c607ba1cf2e4c0d2bebf1d45db6ca671506fc4 Mon Sep 17 00:00:00 2001
 From: Something in Reality <dylanphillips0000@gmail.com>
 Date: Thu, 3 Dec 2026 14:56:05 +1100
-Subject: [PATCH 18/18] kk: Continue a render encoder across passes on the same
+Subject: [PATCH 6/8] kk: Continue a render encoder across passes on the same
  attachments
 
 A render pass has a fixed cost on the GPU of tens of microseconds. Zink ends
@@ -23,10 +23,10 @@ ranges: 436 -> 360 render passes, GPU time before passes 15 -> 14 ms.
  3 files changed, 167 insertions(+), 13 deletions(-)
 
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
-index fd0d41915fb..8ce7afdd141 100644
+index ed10963ff..1f2e9d7dc 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
-@@ -396,6 +396,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+@@ -395,6 +395,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
     }
  
     if (cmd->metal.compute == NULL) {
@@ -34,7 +34,7 @@ index fd0d41915fb..8ce7afdd141 100644
        cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
        mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
        kk_encoder_update_debug(cmd, cmd->metal.compute);
-@@ -436,6 +437,143 @@ end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+@@ -435,6 +436,143 @@ end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
     util_dynarray_clear(&cmd->ts_resolves);
  }
  
@@ -178,7 +178,7 @@ index fd0d41915fb..8ce7afdd141 100644
  void
  kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
                 enum mtl_stages before_stages)
-@@ -570,6 +708,8 @@ cs_end(struct kk_cmd_buffer *cmd)
+@@ -569,6 +707,8 @@ cs_end(struct kk_cmd_buffer *cmd)
  {
     assert(cmd);
  
@@ -187,7 +187,7 @@ index fd0d41915fb..8ce7afdd141 100644
     /* Render first as it may open a compute encoder for post render writes. */
     if (cmd->metal.render) {
        end_encoder(cmd, cmd->metal.render);
-@@ -664,6 +804,10 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+@@ -663,6 +803,10 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
     VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
     struct kk_device *dev = kk_cmd_buffer_device(cmd);
  
@@ -199,7 +199,7 @@ index fd0d41915fb..8ce7afdd141 100644
     enum mtl_stages before_stages = 0u;
     vk_dependency_info_to_mtl(pDependencyInfo, &after_stages, &before_stages,
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
-index c1c5a1570d8..acd334d4478 100644
+index f1ef53d69..6debce8c5 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
 +++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
 @@ -257,6 +257,11 @@ struct kk_cmd_buffer {
@@ -214,7 +214,7 @@ index c1c5a1570d8..acd334d4478 100644
     } metal;
     /* Pending timestamp resolves (struct kk_ts_resolve), flushed at cs_end. */
     struct util_dynarray ts_resolves;
-@@ -351,6 +356,9 @@ void cs_start_render(struct kk_cmd_buffer *cmd);
+@@ -340,6 +345,9 @@ void cs_start_render(struct kk_cmd_buffer *cmd);
  mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
  mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
  void cs_end(struct kk_cmd_buffer *cmd);
@@ -225,7 +225,7 @@ index c1c5a1570d8..acd334d4478 100644
                                          uint64_t addr);
  
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-index 02404573381..158893d4138 100644
+index 73a237d73..552cbc20f 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
 @@ -450,7 +450,7 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
@@ -272,6 +272,3 @@ index 02404573381..158893d4138 100644
     mtl_release(cmd->state.gfx.render_pass_descriptor);
     cmd->state.gfx.render_pass_descriptor = NULL;
  
--- 
-2.56.1
-

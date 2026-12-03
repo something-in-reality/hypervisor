@@ -1,0 +1,102 @@
+From 2b91b049c49cb017fd4977223999ba30d7677b20 Mon Sep 17 00:00:00 2001
+From: Something in Reality <dylanphillips0000@gmail.com>
+Date: Thu, 3 Dec 2026 20:15:34 +1100
+Subject: [PATCH 8/8] kk: Copy in a blit that neither scales nor converts
+
+vkCmdBlitImage is a render pass that draws each region, and a render pass
+has a fixed cost on the GPU of about 27 us. A blit whose regions have the
+same extent in the source and the destination, unflipped, between images
+of one format samples each texel at its centre and converts nothing: it is
+a copy, which needs no render pass.
+
+Zink blits so for WebRender's backdrop copies: 60 a frame on a page of
+backdrop filters, each 1:1 between RGBA8 targets.
+---
+ src/kosmickrisp/vulkan/kk_cmd_meta.c | 60 ++++++++++++++++++++++++++++
+ 1 file changed, 60 insertions(+)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_meta.c b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+index 9163df564..d4a93ec36 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_meta.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+@@ -17,6 +17,8 @@
+ 
+ #include "kk_entrypoints.h"
+ 
++#include "util/stack_array.h"
++
+ static VkResult
+ kk_cmd_bind_map_buffer(struct vk_command_buffer *vk_cmd,
+                        struct vk_meta_device *meta, VkBuffer _buffer,
+@@ -232,6 +234,32 @@ kk_CmdUpdateMemoryKHR(VkCommandBuffer commandBuffer,
+    kk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+ }
+ 
++/* Whether the blit moves texels unchanged: every region has the same extent
++ * in the source and the destination, unflipped, and the images have one
++ * format. Filtering then samples each texel at its centre and nothing is
++ * converted. */
++static bool
++kk_blit_is_copy(const VkBlitImageInfo2 *info)
++{
++   VK_FROM_HANDLE(kk_image, src, info->srcImage);
++   VK_FROM_HANDLE(kk_image, dst, info->dstImage);
++
++   if (src->vk.format != dst->vk.format)
++      return false;
++
++   for (uint32_t i = 0; i < info->regionCount; i++) {
++      const VkOffset3D *s = info->pRegions[i].srcOffsets;
++      const VkOffset3D *d = info->pRegions[i].dstOffsets;
++      if (s[1].x <= s[0].x || s[1].y <= s[0].y || s[1].z <= s[0].z ||
++          s[1].x - s[0].x != d[1].x - d[0].x ||
++          s[1].y - s[0].y != d[1].y - d[0].y ||
++          s[1].z - s[0].z != d[1].z - d[0].z)
++         return false;
++   }
++
++   return true;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ kk_CmdBlitImage2(VkCommandBuffer commandBuffer,
+                  const VkBlitImageInfo2 *pBlitImageInfo)
+@@ -239,6 +267,38 @@ kk_CmdBlitImage2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
++   /* A copy needs no render pass. */
++   if (kk_blit_is_copy(pBlitImageInfo)) {
++      STACK_ARRAY(VkImageCopy2, regions, pBlitImageInfo->regionCount);
++      for (uint32_t i = 0; i < pBlitImageInfo->regionCount; i++) {
++         const VkImageBlit2 *blit = &pBlitImageInfo->pRegions[i];
++         regions[i] = (VkImageCopy2){
++            .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
++            .srcSubresource = blit->srcSubresource,
++            .srcOffset = blit->srcOffsets[0],
++            .dstSubresource = blit->dstSubresource,
++            .dstOffset = blit->dstOffsets[0],
++            .extent = {
++               .width = blit->srcOffsets[1].x - blit->srcOffsets[0].x,
++               .height = blit->srcOffsets[1].y - blit->srcOffsets[0].y,
++               .depth = blit->srcOffsets[1].z - blit->srcOffsets[0].z,
++            },
++         };
++      }
++      kk_CmdCopyImage2(commandBuffer,
++                       &(VkCopyImageInfo2){
++                          .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
++                          .srcImage = pBlitImageInfo->srcImage,
++                          .srcImageLayout = pBlitImageInfo->srcImageLayout,
++                          .dstImage = pBlitImageInfo->dstImage,
++                          .dstImageLayout = pBlitImageInfo->dstImageLayout,
++                          .regionCount = pBlitImageInfo->regionCount,
++                          .pRegions = regions,
++                       });
++      STACK_ARRAY_FINISH(regions);
++      return;
++   }
++
+    struct kk_meta_save save;
+    kk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                  "meta:vkCmdBlitImage2");

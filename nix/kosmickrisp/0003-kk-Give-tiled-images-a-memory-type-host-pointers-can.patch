@@ -1,30 +1,33 @@
-From 693c81e56107c7bcefb7a255dfce290380fec8e1 Mon Sep 17 00:00:00 2001
-From: Willie Abrams <willie@pobox.com>
-Date: Tue, 6 Oct 2026 11:19:24 -0500
-Subject: [PATCH 15/16] kk: Add a device-local memory type for tiled images
+From 4cf0771f872c042064275681e86b04728c851668 Mon Sep 17 00:00:00 2001
+From: Something in Reality <dylanphillips0000@gmail.com>
+Date: Thu, 3 Dec 2026 20:25:24 +1100
+Subject: [PATCH 3/8] kk: Give tiled images a memory type host pointers can't
+ have
 
-Imported host memory has no MTLHeap, and tiled images need one. Venus
-imports guest memory as host pointers on kk, so tiled guest images were
-landing there and hitting the assert in kk_image_plane_bind.
+A tiled image is placed in the MTLHeap of the memory it is bound to.
+Memory imported with VK_EXT_external_memory_host is a buffer over the
+caller's pages and has no heap: binding a tiled image to it asserts in
+kk_image_plane_bind. With one memory type, every image could be bound to
+such memory, and a driver that imports all its memory this way, as Venus
+does in virglrenderer for memory the guest maps, bound them so.
 
-This adds a DEVICE_LOCAL-only memory type. Tiled images only use that
-one, and host pointer imports only get the host-visible one, so they
-can't meet.
+The device gets a second memory type, DEVICE_LOCAL without HOST_VISIBLE,
+on the same heap. A tiled image's memory requirements name the types that
+are not host visible; a host pointer's properties name the ones that are.
+The filter of host-transfer images to host visible types goes: no memory
+type would be left for a tiled one, and a host image copy does not map
+the image's memory.
 
-Dropped the HOST_TRANSFER filter too: with two types it breaks
-identicalMemoryTypeRequirements, and host image copy doesn't map memory
-anyway.
-
-Suggested-by: Yiwei Zhang <zzyiwei@chromium.org>
-Assisted-by: Claude Code
+Guarantees: no memory can be both imported from a host pointer and
+bound to a tiled image. Linear images and buffers take every type.
 ---
  src/kosmickrisp/vulkan/kk_device_memory.c   |  8 ++++++--
- src/kosmickrisp/vulkan/kk_image.c           | 11 ++++++-----
- src/kosmickrisp/vulkan/kk_physical_device.c |  8 ++++++++
- 3 files changed, 20 insertions(+), 7 deletions(-)
+ src/kosmickrisp/vulkan/kk_image.c           | 12 ++++++------
+ src/kosmickrisp/vulkan/kk_physical_device.c |  7 +++++++
+ 3 files changed, 19 insertions(+), 8 deletions(-)
 
 diff --git a/src/kosmickrisp/vulkan/kk_device_memory.c b/src/kosmickrisp/vulkan/kk_device_memory.c
-index 797175ef4b9..fd3e70bfc1f 100644
+index 797175ef4..fd3e70bfc 100644
 --- a/src/kosmickrisp/vulkan/kk_device_memory.c
 +++ b/src/kosmickrisp/vulkan/kk_device_memory.c
 @@ -80,8 +80,12 @@ kk_GetMemoryHostPointerPropertiesEXT(
@@ -43,20 +46,20 @@ index 797175ef4b9..fd3e70bfc1f 100644
     return VK_SUCCESS;
  }
 diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
-index 05bf9ead77b..4d5a21a01d4 100644
+index 05bf9ead7..36b7559d0 100644
 --- a/src/kosmickrisp/vulkan/kk_image.c
 +++ b/src/kosmickrisp/vulkan/kk_image.c
-@@ -708,13 +708,14 @@ kk_get_image_memory_requirements(struct kk_device *dev, struct kk_image *image,
+@@ -708,13 +708,13 @@ kk_get_image_memory_requirements(struct kk_device *dev, struct kk_image *image,
     struct kk_physical_device *pdev = kk_device_physical(dev);
     uint32_t memory_types = (1 << pdev->mem_type_count) - 1;
  
 -   /* Remove non host visible heaps from the types for host image copy in case
 -    * of potential issues. This should be removed when we get ReBAR.
-+   /* Tiled textures need a heap, which memory imported from a host pointer
-+    * doesn't have. Keep them off the host visible types, the only ones such
-+    * memory can have.
-     */
+-    */
 -   if (image->vk.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT) {
++   /* A tiled image is placed in its memory's heap. Memory imported from a
++    * host pointer has none and has a host visible type, so a tiled image takes
++    * the other types. */
 +   if (image->vk.tiling == VK_IMAGE_TILING_OPTIMAL) {
        for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
 -         if (!(pdev->mem_types[i].propertyFlags &
@@ -67,16 +70,15 @@ index 05bf9ead77b..4d5a21a01d4 100644
        }
     }
 diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
-index 0427c73464a..15392c530a6 100644
+index a6e4a1ca7..eb55e3596 100644
 --- a/src/kosmickrisp/vulkan/kk_physical_device.c
 +++ b/src/kosmickrisp/vulkan/kk_physical_device.c
-@@ -1221,6 +1221,14 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+@@ -1216,6 +1216,13 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
        .used = kk_get_sysmem_heap_used,
     };
  
-+   /* Tiled images only take this type (kk_get_image_memory_requirements), so
-+    * they can't be bound to memory imported from a host pointer, which has no
-+    * heap for them */
++   /* The only type of a tiled image's memory: allocations of it always have
++    * a heap, which a host pointer import, of a host visible type, has not. */
 +   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
 +      .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
 +      .heapIndex = sysmem_heap_idx,
@@ -85,6 +87,3 @@ index 0427c73464a..15392c530a6 100644
     pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
        .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
--- 
-2.56.1
-

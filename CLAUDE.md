@@ -394,10 +394,12 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   (`nix/gpu-replay/pass-time.patch`), eight times, and prints one line: per frame the pass count, the
   GPU time in render passes and before them, and the wall time of the fastest run. `VK_DRIVER_FILES` names another build of the driver, so
   a change is measured from an incremental build in seconds. A render pass has a fixed cost on
-  the Mac's GPU of about 60 µs, so the pass count is the first thing to read. The capture's
-  frames include its state's load. Baseline, KosmicKrisp of 4a75b49 on an M3 Pro, 2026-12-03:
-  962 passes, 7 ms in passes + 71 ms before passes, wall 60 ms, a frame; with patches 0017 and
-  0018: 360 passes, 7 + 14 ms, wall 19 ms.
+  the Mac's GPU, 25 to 29 µs in a Metal program whose 288 passes each draw one small quad,
+  whatever the target's size and load action, so the pass count is the first thing to read. The
+  capture's frames include its state's load. The times rise with the Mac's load: the wall time
+  doubles between load 9 and 17. Baseline, KosmicKrisp of 4a75b49 on an M3 Pro, 2026-12-03: 962
+  passes, 7 ms in passes + 71 ms before passes, wall 60 ms, a frame; with `nix/kosmickrisp/`:
+  283 passes, 7 + 12 ms, wall 18 ms at load 9.
 - `nix run .#gpu-check`, on the Mac with no guest: `nix/gpu-check/unroll.c` draws three
   flat-shaded triangles with last-vertex provoking from one index range, across a copy into the
   index buffer and a change of vertex offset, reads the target back and exits 0 when each has its

@@ -1,0 +1,231 @@
+From 11c8d5f67fed0d609b9ffee1a2e83d71e5d5ee5e Mon Sep 17 00:00:00 2001
+From: Something in Reality <dylanphillips0000@gmail.com>
+Date: Thu, 3 Dec 2026 19:50:18 +1100
+Subject: [PATCH 7/8] kk: Unroll for the provoking vertex only where it can
+ change a flat input
+
+Metal's provoking vertex is the first. With the last one provoking, a draw
+whose fragment shader has a flat input is unrolled: its indices are
+rewritten by a compute dispatch, outside the render encoder, so that the
+first vertex of each primitive is the one Vulkan names.
+
+The order of a primitive's vertices changes a flat input only if the
+vertex shader can write different values at them. A value computed from
+instance-rate attributes, the instance index and resources read at such
+values is the same at every vertex of a primitive, whichever provokes:
+that is every flat varying of a renderer that draws instanced quads.
+
+When a pipeline's vertex shader feeds its fragment shader, the vertex
+divergence of each output the fragment shader reads flat is computed after
+the attributes are lowered to loads at the vertex or the instance index,
+and kept with the vertex shader. A draw is unrolled for the provoking
+vertex only if one of them diverges.
+
+Guarantees: a draw whose flat inputs cannot differ between the vertices of
+a primitive is not unrolled for the provoking vertex mode; any other draw
+is unrolled as before. A store of such an output inside control flow, an
+output slot past 63 and anything the divergence analysis does not know
+count as differing.
+---
+ src/kosmickrisp/vulkan/kk_cmd_draw.c |  9 +--
+ src/kosmickrisp/vulkan/kk_shader.c   | 89 +++++++++++++++++++++++-----
+ src/kosmickrisp/vulkan/kk_shader.h   |  8 +--
+ 3 files changed, 83 insertions(+), 23 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 552cbc20f..730a3c63a 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2122,11 +2122,12 @@ static bool
+ requires_unroll_flatshade(struct kk_cmd_buffer *cmd,
+                           struct kk_draw_command *data)
+ {
+-   struct kk_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+ 
+-   /* If the last vertex is provoking and the fragment shader uses flat inputs,
+-    * we need to unroll to correct the vertex order */
+-   return !data->flatshade_first && fs && fs->info.fs.uses_flat_varyings;
++   /* If the last vertex is provoking and a flat input of the fragment shader
++    * can differ between a primitive's vertices, we need to unroll to correct
++    * the vertex order */
++   return !data->flatshade_first && vs && vs->info.vs.flat_outputs_vary;
+ }
+ 
+ static bool
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 3731959b1..59923c206 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -915,20 +915,69 @@ gather_vs_inputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    return false;
+ }
+ 
++static uint64_t
++varying_slots(nir_intrinsic_instr *intr)
++{
++   struct nir_io_semantics io = nir_intrinsic_io_semantics(intr);
++   if (io.location + io.num_slots > 64)
++      return UINT64_MAX;
++
++   return BITFIELD64_RANGE(io.location, io.num_slots);
++}
++
+ static bool
+-fs_uses_flat_varying(nir_shader *nir)
++gather_fs_flat_inputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+-   nir_foreach_function_impl(impl, nir) {
+-      nir_foreach_block_safe(block, impl) {
+-         nir_foreach_instr_safe(instr, block) {
+-            if (instr->type == nir_instr_type_intrinsic) {
+-               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+-               if (intr->intrinsic == nir_intrinsic_load_input)
+-                  return true;
+-            }
+-         }
++   if (intr->intrinsic == nir_intrinsic_load_input)
++      *(uint64_t *)data |= varying_slots(intr);
++
++   return false;
++}
++
++/* The varyings a fragment shader reads flat: a primitive has its provoking
++ * vertex's value of each. */
++static uint64_t
++kk_fs_flat_inputs(nir_shader *nir)
++{
++   uint64_t flat = 0;
++   nir_shader_intrinsics_pass(nir, gather_fs_flat_inputs, nir_metadata_all,
++                              &flat);
++   return flat;
++}
++
++/* Whether one of the varyings in flat can differ between the vertices of a
++ * primitive, which is when the primitive's provoking vertex matters. What a
++ * vertex shader computes from instance-rate attributes, the instance index
++ * and resources read at such values is the same at each of them. Run after
++ * kk_lower_vs_vbo, which turns each attribute into a load at the vertex or
++ * the instance index. */
++static bool
++kk_vs_flat_outputs_vary(nir_shader *nir, uint64_t flat)
++{
++   if (!flat)
++      return false;
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_custom_divergence_analysis(nir, nir_divergence_vertex);
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_store_output ||
++             !(varying_slots(intr) & flat))
++            continue;
++
++         /* Whether a store inside control flow runs may depend on the vertex */
++         if (block->cf_node.parent != &impl->cf_node ||
++             nir_src_is_divergent(&intr->src[0]) ||
++             nir_src_is_divergent(&intr->src[1]))
++            return true;
+       }
+    }
++
+    return false;
+ }
+ 
+@@ -948,7 +997,6 @@ gather_shader_info(struct kk_shader *shader, nir_shader *nir,
+        * which is not a valid Metal layout */
+       if (nir->info.fs.depth_layout == FRAG_DEPTH_LAYOUT_NONE)
+          nir->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_ANY;
+-      shader->info.fs.uses_flat_varyings = fs_uses_flat_varying(nir);
+    } else if (nir->info.stage == MESA_SHADER_COMPUTE) {
+       shader->info.cs.local_size.x = nir->info.workgroup_size[0];
+       shader->info.cs.local_size.y = nir->info.workgroup_size[1];
+@@ -1076,7 +1124,8 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+                   const struct vk_pipeline_robustness_state *robustness,
+                   const struct vk_graphics_pipeline_state *state,
+                   const VkAllocationCallbacks *pAllocator,
+-                  struct kk_shader **shader_out, bool apply_wa19)
++                  struct kk_shader **shader_out, bool apply_wa19,
++                  uint64_t fs_flat_inputs)
+ {
+    assert(nir->info.io_lowered && "nir must have lowered io");
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+@@ -1122,11 +1171,15 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+          memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+          nir->xfb_info = NULL;
+          NIR_PASS(_, nir, poly_nir_lower_sw_vs);
+-      } else
++      } else {
++         shader->info.vs.flat_outputs_vary =
++            kk_vs_flat_outputs_vary(nir, fs_flat_inputs);
++
+          /* Metal's instance_id contains base_instance. When the emulation path
+           * is taken, since we launch compute, they correctly get translated.
+           * For the non-emulated path we need to subtract base_instance... */
+          NIR_PASS(_, nir, msl_nir_lower_instance_id);
++      }
+    } else if (stage == MESA_SHADER_TESS_CTRL) {
+       /* TODO_KOSMICKRISP: Poly lowering breaks with vectorized I/O less than
+        * 32-bit, which we support. Lower TCS inputs & outputs to scalar. */
+@@ -1244,7 +1297,7 @@ kk_compile_nir_shader(struct kk_device *dev, nir_shader *nir,
+    struct kk_shader *shader = NULL;
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    VkResult result =
+-      kk_compile_shader(dev, nir, NULL, &rs_none, NULL, alloc, &shader, false);
++      kk_compile_shader(dev, nir, NULL, &rs_none, NULL, alloc, &shader, false, 0);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -2034,6 +2087,11 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+    nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
+                          UINT32_MAX, nir_opts, NULL, NULL);
+ 
++   /* Compiling a shader consumes it, and the vertex shader comes first */
++   nir_shader *last = nir_shaders[total_shaders - 1u];
++   uint64_t fs_flat_inputs =
++      last->info.stage == MESA_SHADER_FRAGMENT ? kk_fs_flat_inputs(last) : 0;
++
+    for (uint32_t i = 0; i < total_shaders; i++) {
+       struct kk_shader *prev_stage = i > 0 ? shaders[i - 1] : NULL;
+       nir_shader *nir = nir_shaders[i];
+@@ -2047,7 +2105,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+          adjacency = kk_xfb_passthrough_gs_adjacency(nir);
+ 
+       result = kk_compile_shader(dev, nir, prev_stage, vertex_robustness,
+-                                 state, pAllocator, &shaders[i], apply_wa19);
++                                 state, pAllocator, &shaders[i], apply_wa19,
++                                 fs_flat_inputs);
+ 
+       if (result == VK_SUCCESS && adjacency) {
+          kk_compile_gs_adjacency(pdev, adjacency, vertex_robustness, state,
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 7a2661591..521ba0887 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -97,6 +97,10 @@ struct kk_shader_info {
+ 
+          /* The passthrough GS has a variant for adjacency topologies */
+          bool gs_adjacency;
++
++         /* A varying the fragment shader reads flat can differ between the
++          * vertices of a primitive: its provoking vertex matters */
++         bool flat_outputs_vary;
+       } vs;
+ 
+       struct {
+@@ -110,10 +114,6 @@ struct kk_shader_info {
+ 
+       struct poly_gs_info gs;
+ 
+-      struct {
+-         bool uses_flat_varyings;
+-      } fs;
+-
+       struct {
+          struct mtl_size local_size;
+       } cs;

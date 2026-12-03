@@ -1,7 +1,7 @@
-From 8c6d6f182fb205721c792f57f1aa7ac771f11a43 Mon Sep 17 00:00:00 2001
+From 14ff1c35789ba0bdbe512938241f73b2869695c9 Mon Sep 17 00:00:00 2001
 From: Something in Reality <dylanphillips0000@gmail.com>
 Date: Wed, 2 Dec 2026 16:05:46 +1100
-Subject: [PATCH 14/16] kk: Read R32G32B32 uniform texel buffers as three R32
+Subject: [PATCH 2/8] kk: Read R32G32B32 uniform texel buffers as three R32
  texels
 
 GPUs before Apple family 11 have no 96-bit texel buffer formats, so
@@ -22,7 +22,7 @@ divides by three. Other texel buffers read their one texel as before.
  6 files changed, 112 insertions(+), 2 deletions(-)
 
 diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.c b/src/kosmickrisp/vulkan/kk_buffer_view.c
-index a25e703f2c2..dd7d470462f 100644
+index a25e703f2..dd7d47046 100644
 --- a/src/kosmickrisp/vulkan/kk_buffer_view.c
 +++ b/src/kosmickrisp/vulkan/kk_buffer_view.c
 @@ -20,6 +20,29 @@
@@ -94,7 +94,7 @@ index a25e703f2c2..dd7d470462f 100644
        .depth_px = 1u,
        .layers = 1u,
 diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.h b/src/kosmickrisp/vulkan/kk_buffer_view.h
-index 8a995ea5f86..877c3e6a1fd 100644
+index 8a995ea5f..877c3e6a1 100644
 --- a/src/kosmickrisp/vulkan/kk_buffer_view.h
 +++ b/src/kosmickrisp/vulkan/kk_buffer_view.h
 @@ -23,6 +23,8 @@ struct kk_buffer_view {
@@ -107,10 +107,10 @@ index 8a995ea5f86..877c3e6a1fd 100644
  
  VK_DEFINE_NONDISP_HANDLE_CASTS(kk_buffer_view, vk.base, VkBufferView,
 diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
-index 731ae81f78a..8cbf37d6768 100644
+index 821decd4d..077084736 100644
 --- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
 +++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
-@@ -232,7 +232,7 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
+@@ -229,7 +229,7 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
                         const VkBufferView bufferView, uint32_t binding,
                         uint32_t elem)
  {
@@ -119,7 +119,7 @@ index 731ae81f78a..8cbf37d6768 100644
     if (bufferView != VK_NULL_HANDLE) {
        VK_FROM_HANDLE(kk_buffer_view, view, bufferView);
  
-@@ -240,6 +240,7 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
+@@ -237,6 +237,7 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
        assert(view->texel_buffer_gpu_id);
  
        desc.image_gpu_resource_id = view->texel_buffer_gpu_id;
@@ -128,7 +128,7 @@ index 731ae81f78a..8cbf37d6768 100644
     write_desc(set, binding, elem, &desc, sizeof(desc));
  }
 diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
-index 74f9d5edfa4..552b2d2314b 100644
+index 74f9d5edf..552b2d231 100644
 --- a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
 +++ b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
 @@ -44,6 +44,9 @@ kk_descriptor_stride_align_for_type(
@@ -142,10 +142,10 @@ index 74f9d5edfa4..552b2d2314b 100644
        *stride = *alignment = sizeof(struct kk_storage_image_descriptor);
        break;
 diff --git a/src/kosmickrisp/vulkan/kk_descriptor_types.h b/src/kosmickrisp/vulkan/kk_descriptor_types.h
-index f4ac79c2f43..7422a3eebbf 100644
+index 3c0f8b8b7..e02a4ab9f 100644
 --- a/src/kosmickrisp/vulkan/kk_descriptor_types.h
 +++ b/src/kosmickrisp/vulkan/kk_descriptor_types.h
-@@ -48,6 +48,19 @@ struct kk_storage_image_descriptor {
+@@ -41,6 +41,19 @@ struct kk_storage_image_descriptor {
  static_assert(sizeof(struct kk_storage_image_descriptor) == 8,
                "kk_storage_image_descriptor has no holes");
  
@@ -166,10 +166,10 @@ index f4ac79c2f43..7422a3eebbf 100644
  struct kk_buffer_address {
     uint64_t base_addr;
 diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
-index 6a916d591e3..13760a013dd 100644
+index 3b54ffddd..1138141e5 100644
 --- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
 +++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
-@@ -469,6 +469,61 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
+@@ -468,6 +468,61 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
     }
  }
  
@@ -231,7 +231,7 @@ index 6a916d591e3..13760a013dd 100644
  static bool
  lower_tex(nir_builder *b, nir_tex_instr *tex,
            const struct lower_descriptors_ctx *ctx)
-@@ -608,6 +663,10 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
+@@ -603,6 +658,10 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
        nir_tex_instr_add_src(tex, nir_tex_src_max_lod_kk, lod_max);
     }
  
@@ -242,6 +242,3 @@ index 6a916d591e3..13760a013dd 100644
     return true;
  }
  
--- 
-2.56.1
-
