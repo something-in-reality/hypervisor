@@ -67,7 +67,7 @@ pub struct Replay {
     /// GPU milliseconds a frame in render passes, and before them.
     pub inside: f64,
     pub before: f64,
-    /// Wall milliseconds a frame.
+    /// Wall milliseconds a frame of the fastest run.
     pub wall: f64,
 }
 

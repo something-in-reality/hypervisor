@@ -389,7 +389,7 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   `nix/gpu-replay/heavy.gfxr.zst`, a gfxreconstruct capture of four frames of Firefox's zink on a
   page of backdrop filters, shadows and gradients, on KosmicKrisp with a pass timer
   (`nix/gpu-replay/pass-time.patch`), eight times, and prints one line: per frame the pass count, the
-  GPU time in render passes and before them, and the wall time. `VK_DRIVER_FILES` names another build of the driver, so
+  GPU time in render passes and before them, and the wall time of the fastest run. `VK_DRIVER_FILES` names another build of the driver, so
   a change is measured from an incremental build in seconds. A render pass has a fixed cost on
   the Mac's GPU of about 60 µs, so the pass count is the first thing to read. The capture's
   frames include its state's load. Baseline, KosmicKrisp of 4a75b49 on an M3 Pro, 2026-12-03:

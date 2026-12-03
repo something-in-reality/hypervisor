@@ -12,12 +12,14 @@ for run in $(seq "${RUNS:-8}"); do
 done
 
 # One line on stdout, then the classes of passes on stderr. The replay tool reports its frames
-# and their time, and the driver at its exit the passes of the process: each
+# and their time, of which the line has the fastest run's: the Mac's other load only adds to a
+# run's. The driver reports at its exit the passes of the process: each
 # class as `<width>x<height>/<load action>[/same] n<passes> <ms in>+<ms before>;`, `/same` where
 # the pass before had the same target.
 awk '
   match($0, /[0-9.]+ seconds, [0-9]+ frames, [0-9]+ loop/) {
-    split(substr($0, RSTART), f, " "); wall += f[1]; frames += f[3]
+    split(substr($0, RSTART), f, " "); frames += f[3]
+    if (!wall || f[1] / f[3] < wall) wall = f[1] / f[3]
   }
   match($0, /KKPASS pid [0-9]+ in passes .*/) {
     n = split(substr($0, RSTART), w, " ")
@@ -31,7 +33,7 @@ awk '
   END {
     if (!frames || !passes) { print "no frames or no pass times in the replay output" > "/dev/stderr"; exit 1 }
     printf "%d frames: %.0f passes, GPU %.1f ms in passes + %.1f ms before passes, a frame; wall %.1f ms a frame\n",
-      frames, passes / frames, inside / frames, before / frames, wall / frames * 1000
+      frames, passes / frames, inside / frames, before / frames, wall * 1000
     for (k in class_passes)
       printf "%8.2f + %-8.2f %5.0f passes  %s\n", class_in[k] / frames, class_before[k] / frames,
         class_passes[k] / frames, k | "sort -k3,3 -rn | head -n 12 >&2"
