@@ -200,8 +200,9 @@ rm -rf g home snap.png; mkdir -p g home
 cp -c {image} g/disk.raw
 echo "{image} {app}" > what
 printf 'name = "gputest"\ndirectory = "{MAC}/g"\nmemory = "8GiB"\ndisk_size = "16GiB"\ndisplays = 1\n' > g.toml
-HOME={MAC}/home HYPERVISOR_TEST_SCREEN=offscreen HYPERVISOR_SNAPSHOT={MAC}/snap.png \
-  nohup /usr/bin/lockf -k -t 0 /tmp/hypervisor-mac.lock sh -c 'echo $$ > {MAC}/pid; exec {app}/Contents/MacOS/hypervisor run {MAC}/g.toml' > hv.log 2>&1 &
+# The hypervisor outlives this session: SIGHUP ignored, which `exec` keeps.
+(trap '' HUP; export HOME={MAC}/home HYPERVISOR_TEST_SCREEN=offscreen HYPERVISOR_SNAPSHOT={MAC}/snap.png
+  exec /usr/bin/lockf -k -t 0 /tmp/hypervisor-mac.lock sh -c 'echo $$ > {MAC}/pid; exec {app}/Contents/MacOS/hypervisor run {MAC}/g.toml') < /dev/null > hv.log 2>&1 &
 n=0; until [ -s pid ]; do sleep 0.1; n=$((n + 1)); [ $n -gt 50 ] && {{ cat hv.log >&2; exit 1; }}; done
 echo started
 "#

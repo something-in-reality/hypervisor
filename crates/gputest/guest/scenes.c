@@ -325,14 +325,15 @@ static void blit(void) {
 }
 
 // A 3600x2338 texture, the panel's size, uploaded from a pixel buffer with a row length and then
-// a strip of it from memory, shown by a blit at a quarter of its size.
+// a strip of it from memory, shown at a quarter of its size by fetching texel (4x+1, 4y+1).
 static void large(void) {
   int w = 3600, h = 2338, rowlen = 3616;
   size_t len = (size_t)rowlen * h * 4;
   unsigned char *img = malloc(len);
   for (int y = 0; y < h; y++) for (int x = 0; x < rowlen; x++) for (int c = 0; c < 4; c++)
     img[((size_t)y * rowlen + x) * 4 + c] = c == 3 ? 255 : px(x, y, c);
-  GLuint t; GLuint f = target(w, h, GL_RGBA8, &t);
+  GLuint t; glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t);
+  glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
   GLuint buf; glGenBuffers(1, &buf); glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buf);
   glBufferData(GL_PIXEL_UNPACK_BUFFER, (GLsizeiptr)len, img, GL_STREAM_DRAW);
   glPixelStorei(GL_UNPACK_ALIGNMENT, 4); glPixelStorei(GL_UNPACK_ROW_LENGTH, rowlen);
@@ -342,10 +343,11 @@ static void large(void) {
   glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 1000, w, 300, GL_RGBA, GL_UNSIGNED_BYTE, img);
   glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
   free(img);
-  GLuint out = target(900, 584, GL_RGBA8, NULL);
-  glBindFramebuffer(GL_READ_FRAMEBUFFER, f);
-  glBlitFramebuffer(0, 0, 3600, 2336, 0, 0, 900, 584, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-  glBindFramebuffer(GL_FRAMEBUFFER, out);
+  target(900, 584, GL_RGBA8, NULL);
+  glBindTexture(GL_TEXTURE_2D, t);
+  fill(program("#version 300 es\nprecision highp float; uniform highp sampler2D t; out vec4 o;\n"
+               "void main() { o = texelFetch(t, ivec2(gl_FragCoord.xy) * 4 + 1, 0); }\n"),
+       900, 584, 0, 0, 900, 584);
   readback("large", 900, 584);
 }
 
