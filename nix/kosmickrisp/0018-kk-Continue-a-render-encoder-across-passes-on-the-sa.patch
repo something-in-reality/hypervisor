@@ -1,0 +1,277 @@
+From b013a0f4265f3d526605cbd1dfc4013c0455cab5 Mon Sep 17 00:00:00 2001
+From: Something in Reality <dylanphillips0000@gmail.com>
+Date: Thu, 3 Dec 2026 14:56:05 +1100
+Subject: [PATCH 18/18] kk: Continue a render encoder across passes on the same
+ attachments
+
+A render pass has a fixed cost on the GPU of tens of microseconds. Zink ends
+and begins a render pass around a layout barrier for a texture it is about
+to sample, so the same target is rendered in many short passes. When a pass
+ends storing all its attachments, keep its render encoder open, and continue
+in it when the next pass loads the same attachments over the same area. The
+encoder ends before any other encoder starts, at the end of the command
+buffer, and at a barrier for memory it wrote other than its attachments or
+for an attachment that is next read as something else.
+
+Firefox (WebRender through Zink on Venus), a page of backdrop filters, four
+captured frames replayed on an M3 Pro, a frame, after the unrolled index
+ranges: 436 -> 360 render passes, GPU time before passes 15 -> 14 ms.
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c | 144 +++++++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h |   8 ++
+ src/kosmickrisp/vulkan/kk_cmd_draw.c   |  28 ++---
+ 3 files changed, 167 insertions(+), 13 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index fd0d41915fb..8ce7afdd141 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -396,6 +396,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+    }
+ 
+    if (cmd->metal.compute == NULL) {
++      kk_cmd_close_open_render(cmd);
+       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
+       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
+       kk_encoder_update_debug(cmd, cmd->metal.compute);
+@@ -436,6 +437,143 @@ end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+    util_dynarray_clear(&cmd->ts_resolves);
+ }
+ 
++static bool
++kk_attachment_stays_in_memory(const struct kk_attachment *att)
++{
++   return att->iview == NULL || (att->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
++                                 att->resolve_mode == VK_RESOLVE_MODE_NONE);
++}
++
++/* Keeps the render encoder open past the end of its render pass when the pass
++ * stores every attachment, so that a next pass loading the same attachments
++ * continues in it: a render pass has a fixed cost on the GPU. Returns false
++ * when the pass has to end its encoder. */
++bool
++kk_cmd_keep_render_open(struct kk_cmd_buffer *cmd)
++{
++   const struct kk_rendering_state *render = &cmd->state.gfx.render;
++
++   if (cmd->metal.render == NULL || render->flags != 0 || render->samples > 1 ||
++       render->fsr_att.iview != NULL || render->force_attachment_store ||
++       util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0u ||
++       cmd->post_render_writes.size > 0u || cmd->ts_stage_map.size > 0u)
++      return false;
++
++   if (!kk_attachment_stays_in_memory(&render->depth_att) ||
++       !kk_attachment_stays_in_memory(&render->stencil_att))
++      return false;
++   for (uint32_t i = 0; i < render->color_att_count; i++) {
++      if (!kk_attachment_stays_in_memory(&render->color_att[i]))
++         return false;
++   }
++
++   cmd->metal.open_render = cmd->metal.render;
++   cmd->metal.open_state = *render;
++   cmd->metal.render = NULL;
++   return true;
++}
++
++/* Ends the render encoder kept open by kk_cmd_keep_render_open. */
++void
++kk_cmd_close_open_render(struct kk_cmd_buffer *cmd)
++{
++   mtl_render_encoder *encoder = cmd->metal.open_render;
++   if (encoder == NULL)
++      return;
++
++   const struct kk_rendering_state *render = &cmd->metal.open_state;
++   for (uint32_t i = 0; i < render->color_att_count; i++) {
++      if (render->color_att[i].iview &&
++          render->color_map[i] != MESA_VK_ATTACHMENT_UNUSED)
++         mtl_render_set_color_store_action(encoder, MTL_STORE_ACTION_STORE,
++                                           render->color_map[i]);
++   }
++   if (render->depth_att.iview)
++      mtl_render_set_depth_store_action(encoder, MTL_STORE_ACTION_STORE);
++   if (render->stencil_att.iview)
++      mtl_render_set_stencil_store_action(encoder, MTL_STORE_ACTION_STORE);
++
++   cmd->metal.open_render = NULL;
++   end_encoder(cmd, encoder);
++}
++
++static bool
++kk_attachment_continues(const struct kk_attachment *open,
++                        const struct kk_attachment *next)
++{
++   return open->iview == next->iview &&
++          (next->iview == NULL || next->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR);
++}
++
++/* Makes the open render encoder the encoder of the render pass that begins,
++ * when that pass loads the attachments the encoder renders to. */
++bool
++kk_cmd_resume_open_render(struct kk_cmd_buffer *cmd)
++{
++   const struct kk_rendering_state *open = &cmd->metal.open_state;
++   struct kk_rendering_state *render = &cmd->state.gfx.render;
++
++   if (cmd->metal.open_render == NULL || render->flags != 0 ||
++       render->fsr_att.iview != NULL || render->samples != open->samples ||
++       render->color_att_count != open->color_att_count ||
++       render->layer_count != open->layer_count ||
++       render->view_mask != open->view_mask ||
++       memcmp(&render->area, &open->area, sizeof(render->area)) != 0 ||
++       memcmp(render->color_map, open->color_map, sizeof(render->color_map)) != 0 ||
++       !kk_attachment_continues(&open->depth_att, &render->depth_att) ||
++       !kk_attachment_continues(&open->stencil_att, &render->stencil_att))
++      return false;
++   for (uint32_t i = 0; i < render->color_att_count; i++) {
++      if (!kk_attachment_continues(&open->color_att[i], &render->color_att[i]))
++         return false;
++   }
++
++   cmd->metal.render = cmd->metal.open_render;
++   cmd->metal.open_render = NULL;
++   kk_cmd_flush_pending_barriers(cmd, cmd->metal.render);
++   kk_cmd_buffer_dirty_all_gfx(cmd);
++   return true;
++}
++
++/* Whether a barrier between render passes is for what the open render encoder
++ * wrote: memory other than its attachments, or an attachment that is next
++ * read as something else and so has to be stored. */
++static bool
++kk_barrier_names_open_render(const struct kk_cmd_buffer *cmd,
++                             const VkDependencyInfo *dep)
++{
++   const struct kk_rendering_state *open = &cmd->metal.open_state;
++   const VkAccessFlags2 writes =
++      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
++      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
++      VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
++      VK_ACCESS_2_MEMORY_WRITE_BIT;
++   const VkAccessFlags2 attachment_access =
++      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
++      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
++      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
++      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
++
++   for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
++      if (dep->pMemoryBarriers[i].srcAccessMask & writes)
++         return true;
++   }
++   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
++      const VkImageMemoryBarrier2 *barrier = &dep->pImageMemoryBarriers[i];
++      VK_FROM_HANDLE(vk_image, image, barrier->image);
++      bool attachment =
++         (open->depth_att.iview && open->depth_att.iview->vk.image == image) ||
++         (open->stencil_att.iview && open->stencil_att.iview->vk.image == image);
++      for (uint32_t c = 0; c < open->color_att_count; c++)
++         attachment |= open->color_att[c].iview &&
++                       open->color_att[c].iview->vk.image == image;
++      if (attachment && (barrier->dstAccessMask == 0 ||
++                         (barrier->dstAccessMask & ~attachment_access)))
++         return true;
++   }
++   return false;
++}
++
+ void
+ kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
+                enum mtl_stages before_stages)
+@@ -570,6 +708,8 @@ cs_end(struct kk_cmd_buffer *cmd)
+ {
+    assert(cmd);
+ 
++   kk_cmd_close_open_render(cmd);
++
+    /* Render first as it may open a compute encoder for post render writes. */
+    if (cmd->metal.render) {
+       end_encoder(cmd, cmd->metal.render);
+@@ -664,6 +804,10 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
++   if (cmd->metal.open_render != NULL &&
++       kk_barrier_names_open_render(cmd, pDependencyInfo))
++      kk_cmd_close_open_render(cmd);
++
+    enum mtl_stages after_stages = 0u;
+    enum mtl_stages before_stages = 0u;
+    vk_dependency_info_to_mtl(pDependencyInfo, &after_stages, &before_stages,
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index c1c5a1570d8..acd334d4478 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -257,6 +257,11 @@ struct kk_cmd_buffer {
+       mtl_command_buffer *cmd_buf;
+       mtl_render_encoder *render;
+       mtl_compute_encoder *compute;
++      /* The render encoder of a render pass that ended storing all its
++       * attachments, kept open for a next pass that loads the same
++       * attachments, and the pass's state. */
++      mtl_render_encoder *open_render;
++      struct kk_rendering_state open_state;
+    } metal;
+    /* Pending timestamp resolves (struct kk_ts_resolve), flushed at cs_end. */
+    struct util_dynarray ts_resolves;
+@@ -351,6 +356,9 @@ void cs_start_render(struct kk_cmd_buffer *cmd);
+ mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
+ mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
+ void cs_end(struct kk_cmd_buffer *cmd);
++bool kk_cmd_keep_render_open(struct kk_cmd_buffer *cmd);
++bool kk_cmd_resume_open_render(struct kk_cmd_buffer *cmd);
++void kk_cmd_close_open_render(struct kk_cmd_buffer *cmd);
+ void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
+                                         uint64_t addr);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 02404573381..158893d4138 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -450,7 +450,7 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+    /* Rendering with no attachments requires pushing the start of the render
+     * pass to first pipeline binding to know sample count. */
+    cmd->state.gfx.render_pass_descriptor = pass_descriptor;
+-   if (!no_framebuffer)
++   if (!no_framebuffer && !kk_cmd_resume_open_render(cmd))
+       cs_start_render(cmd);
+ 
+    /* Store descriptor in case we need to restart the pass at pipeline barrier,
+@@ -638,20 +638,22 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
+       .pStencilAttachment = &vk_stencil_att,
+    };
+ 
+-   kk_apply_attachment_store_ops(cmd, false);
++   if (need_meta_resolve || !kk_cmd_keep_render_open(cmd)) {
++      kk_apply_attachment_store_ops(cmd, false);
+ 
+-   if (render->flags & VK_RENDERING_SUSPENDING_BIT) {
+-      /* We assume suspending render passes are at the end of the command buffer
+-       * so avoid adding pending stages which would force us to create a compute
+-       * encoder. Hopefully we'll be able to properly support suspend+resume at
+-       * some point which will make this barrier obsolete. */
+-      mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
+-                               MTL_STAGE_FRAGMENT,
+-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+-   }
++      if (render->flags & VK_RENDERING_SUSPENDING_BIT) {
++         /* We assume suspending render passes are at the end of the command buffer
++          * so avoid adding pending stages which would force us to create a compute
++          * encoder. Hopefully we'll be able to properly support suspend+resume at
++          * some point which will make this barrier obsolete. */
++         mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
++                                  MTL_STAGE_FRAGMENT,
++                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++      }
+ 
+-   /* Clean up previous encoder */
+-   cs_end(cmd);
++      /* Clean up previous encoder */
++      cs_end(cmd);
++   }
+    mtl_release(cmd->state.gfx.render_pass_descriptor);
+    cmd->state.gfx.render_pass_descriptor = NULL;
+ 
+-- 
+2.56.1
+
