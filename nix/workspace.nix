@@ -76,6 +76,9 @@ let
     inherit lib pkgs;
     hypervisor = binary "hypervisor";
   };
+  # The Mac's native GPU checks without a guest, which gputest builds and then runs.
+  gpu-check = pkgs.callPackage ./gpu-check.nix { };
+  gpu-replay = pkgs.callPackage ./gpu-replay.nix { };
 in
 {
   packages =
@@ -83,6 +86,7 @@ in
       default = app.package;
       hypervisor = app.package;
       hypervisor-install = app.install;
+      inherit gpu-check gpu-replay;
     }
     // lib.optionalAttrs hostPlatform.isLinux {
       hypervisor-agent = binary "hypervisor-agent";
@@ -98,11 +102,11 @@ in
     };
     gpu-check = {
       type = "app";
-      program = lib.getExe (pkgs.callPackage ./gpu-check.nix { });
+      program = lib.getExe gpu-check;
     };
     gpu-replay = {
       type = "app";
-      program = lib.getExe (pkgs.callPackage ./gpu-replay.nix { });
+      program = lib.getExe gpu-replay;
     };
   };
 
