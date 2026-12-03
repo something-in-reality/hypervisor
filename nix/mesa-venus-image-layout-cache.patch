@@ -1,0 +1,245 @@
+From b9e14f469742ee86484bebc140cf7c86238e7bb3 Mon Sep 17 00:00:00 2001
+From: Something in Reality <dylanphillips0000@gmail.com>
+Date: Thu, 3 Dec 2026 22:23:40 +1100
+Subject: [PATCH] venus: Answer an image's modifier and layouts from the
+ requirements cache
+
+vkGetImageDrmFormatModifierPropertiesEXT and vkGetImageSubresourceLayout each
+wait for the renderer's reply, behind every command queued before them. Zink
+asks both of each image it creates with a DRM format modifier, so a client that
+creates or imports a dma-buf image a frame waits for the renderer several times
+a frame.
+
+The renderer's answers about an image are taken to depend on its creation
+parameters alone, as its memory requirements already are. The requirements
+cache entry of those parameters keeps the modifier and the layouts of the
+first four subresources asked for, and an image with the same parameters is
+answered from it without a call. An image whose parameters have no key, and a
+subresource past the fourth, are asked of the renderer as before.
+---
+ src/virtio/vulkan/vn_image.c | 142 ++++++++++++++++++++++++++++++++++-
+ src/virtio/vulkan/vn_image.h |  19 +++++
+ 2 files changed, 158 insertions(+), 3 deletions(-)
+
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+index 43d4d8b2e..093e01391 100644
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -315,6 +315,8 @@ vn_image_store_reqs_in_cache(struct vn_device *dev,
+ 
+    memcpy(cache_entry->key, key, BLAKE3_KEY_LEN);
+    cache_entry->plane_count = plane_count;
++   cache_entry->modifier_valid = false;
++   cache_entry->layout_count = 0;
+ 
+    _mesa_hash_table_insert(dev->image_reqs_cache.ht, cache_entry->key,
+                            cache_entry);
+@@ -323,6 +325,124 @@ vn_image_store_reqs_in_cache(struct vn_device *dev,
+    simple_mtx_unlock(&cache->mutex);
+ }
+ 
++/* Returns the image's entry in the requirements cache, whose mutex the caller
++ * holds.
++ */
++static struct vn_image_reqs_cache_entry *
++vn_image_get_reqs_cache_entry(struct vn_device *dev,
++                              const struct vn_image *img)
++{
++   struct hash_entry *hash_entry =
++      _mesa_hash_table_search(dev->image_reqs_cache.ht, img->reqs_key);
++   return hash_entry ? hash_entry->data : NULL;
++}
++
++static bool
++vn_image_get_modifier_from_cache(struct vn_device *dev,
++                                 const struct vn_image *img,
++                                 uint64_t *out_modifier)
++{
++   struct vn_image_reqs_cache *cache = &dev->image_reqs_cache;
++   bool cache_hit = false;
++
++   if (!img->reqs_cacheable)
++      return false;
++
++   simple_mtx_lock(&cache->mutex);
++   const struct vn_image_reqs_cache_entry *cache_entry =
++      vn_image_get_reqs_cache_entry(dev, img);
++   if (cache_entry && cache_entry->modifier_valid) {
++      *out_modifier = cache_entry->modifier;
++      cache_hit = true;
++   }
++   simple_mtx_unlock(&cache->mutex);
++
++   return cache_hit;
++}
++
++static void
++vn_image_store_modifier_in_cache(struct vn_device *dev,
++                                 const struct vn_image *img,
++                                 uint64_t modifier)
++{
++   struct vn_image_reqs_cache *cache = &dev->image_reqs_cache;
++
++   if (!img->reqs_cacheable)
++      return;
++
++   simple_mtx_lock(&cache->mutex);
++   struct vn_image_reqs_cache_entry *cache_entry =
++      vn_image_get_reqs_cache_entry(dev, img);
++   if (cache_entry) {
++      cache_entry->modifier = modifier;
++      cache_entry->modifier_valid = true;
++   }
++   simple_mtx_unlock(&cache->mutex);
++}
++
++static const VkSubresourceLayout *
++vn_image_find_layout(const struct vn_image_reqs_cache_entry *cache_entry,
++                     const VkImageSubresource *subresource)
++{
++   for (uint32_t i = 0; i < cache_entry->layout_count; i++) {
++      const VkImageSubresource *cached = &cache_entry->layouts[i].subresource;
++      if (cached->aspectMask == subresource->aspectMask &&
++          cached->mipLevel == subresource->mipLevel &&
++          cached->arrayLayer == subresource->arrayLayer)
++         return &cache_entry->layouts[i].layout;
++   }
++   return NULL;
++}
++
++static bool
++vn_image_get_layout_from_cache(struct vn_device *dev,
++                               const struct vn_image *img,
++                               const VkImageSubresource *subresource,
++                               VkSubresourceLayout *out_layout)
++{
++   struct vn_image_reqs_cache *cache = &dev->image_reqs_cache;
++   const VkSubresourceLayout *layout = NULL;
++
++   if (!img->reqs_cacheable)
++      return false;
++
++   simple_mtx_lock(&cache->mutex);
++   const struct vn_image_reqs_cache_entry *cache_entry =
++      vn_image_get_reqs_cache_entry(dev, img);
++   if (cache_entry)
++      layout = vn_image_find_layout(cache_entry, subresource);
++   if (layout)
++      *out_layout = *layout;
++   simple_mtx_unlock(&cache->mutex);
++
++   return layout != NULL;
++}
++
++static void
++vn_image_store_layout_in_cache(struct vn_device *dev,
++                               const struct vn_image *img,
++                               const VkImageSubresource *subresource,
++                               const VkSubresourceLayout *layout)
++{
++   struct vn_image_reqs_cache *cache = &dev->image_reqs_cache;
++
++   if (!img->reqs_cacheable)
++      return;
++
++   simple_mtx_lock(&cache->mutex);
++   struct vn_image_reqs_cache_entry *cache_entry =
++      vn_image_get_reqs_cache_entry(dev, img);
++   if (cache_entry &&
++       cache_entry->layout_count < ARRAY_SIZE(cache_entry->layouts) &&
++       !vn_image_find_layout(cache_entry, subresource)) {
++      cache_entry->layouts[cache_entry->layout_count].subresource =
++         *subresource;
++      cache_entry->layouts[cache_entry->layout_count].layout = *layout;
++      cache_entry->layout_count++;
++   }
++   simple_mtx_unlock(&cache->mutex);
++}
++
+ static void
+ vn_image_init_memory_requirements(struct vn_image *img,
+                                   struct vn_device *dev,
+@@ -387,6 +507,9 @@ vn_image_init(struct vn_device *dev,
+    uint8_t key[BLAKE3_KEY_LEN] = { 0 };
+    const bool cacheable = vn_image_get_image_reqs_key(dev, create_info, key);
+ 
++   img->reqs_cacheable = cacheable;
++   memcpy(img->reqs_key, key, BLAKE3_KEY_LEN);
++
+    if (cacheable && vn_image_init_reqs_from_cache(dev, img, key)) {
+       vn_async_vkCreateImage(dev->primary_ring, device, create_info, NULL,
+                              &image);
+@@ -747,10 +870,20 @@ vn_GetImageDrmFormatModifierPropertiesEXT(
+    VkImageDrmFormatModifierPropertiesEXT *pProperties)
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
++   struct vn_image *img = vn_image_from_handle(image);
+ 
+-   /* TODO local cache */
+-   return vn_call_vkGetImageDrmFormatModifierPropertiesEXT(
++   if (vn_image_get_modifier_from_cache(dev, img,
++                                        &pProperties->drmFormatModifier))
++      return VK_SUCCESS;
++
++   const VkResult result = vn_call_vkGetImageDrmFormatModifierPropertiesEXT(
+       dev->primary_ring, device, image, pProperties);
++   if (result == VK_SUCCESS) {
++      vn_image_store_modifier_in_cache(dev, img,
++                                       pProperties->drmFormatModifier);
++   }
++
++   return result;
+ }
+ 
+ static VkImageAspectFlags
+@@ -794,9 +927,12 @@ vn_GetImageSubresourceLayout(VkDevice device,
+       pSubresource = &local_subresource;
+    }
+ 
+-   /* TODO local cache */
++   if (vn_image_get_layout_from_cache(dev, img, pSubresource, pLayout))
++      return;
++
+    vn_call_vkGetImageSubresourceLayout(dev->primary_ring, device, image,
+                                        pSubresource, pLayout);
++   vn_image_store_layout_in_cache(dev, img, pSubresource, pLayout);
+ }
+ 
+ /* image view commands */
+diff --git a/src/virtio/vulkan/vn_image.h b/src/virtio/vulkan/vn_image.h
+index 74bdeeda3..5a8679bdd 100644
+--- a/src/virtio/vulkan/vn_image.h
++++ b/src/virtio/vulkan/vn_image.h
+@@ -26,6 +26,19 @@ struct vn_image_memory_requirements {
+ struct vn_image_reqs_cache_entry {
+    struct vn_image_memory_requirements requirements[4];
+    uint8_t plane_count;
++
++   /* What the renderer answered about an image created with the entry's
++    * parameters: its DRM format modifier, and the layouts of the first four
++    * subresources asked for.
++    */
++   bool modifier_valid;
++   uint64_t modifier;
++   uint8_t layout_count;
++   struct {
++      VkImageSubresource subresource;
++      VkSubresourceLayout layout;
++   } layouts[4];
++
+    uint8_t key[BLAKE3_KEY_LEN];
+    struct list_head head;
+ };
+@@ -47,6 +60,12 @@ struct vn_image {
+ 
+    struct vn_image_memory_requirements requirements[4];
+ 
++   /* the image's key in the requirements cache, when its creation parameters
++    * have one
++    */
++   bool reqs_cacheable;
++   uint8_t reqs_key[BLAKE3_KEY_LEN];
++
+    /* track whether the image init has been deferred and whether the deferred
+     * init has succeeded (renderer side image created)
+     */

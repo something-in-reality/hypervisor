@@ -1,7 +1,9 @@
 # The guest's Mesa: the drivers the hypervisor's virtio-gpu device can use (Venus, zink on it,
 # and the software rasterizers), with the loader naming zink for a device that offers Venus
-# alone, so OpenGL reaches the GPU without an override, and zink uploading textures on Venus
-# through staging buffers, which the Mac's GPU copies from.
+# alone, so OpenGL reaches the GPU without an override, zink uploading textures on Venus
+# through staging buffers, which the Mac's GPU copies from, and Venus answering an image's DRM
+# format modifier and plane layouts from its cache of image requirements, without a wait for the
+# renderer.
 {
   lib,
   callPackage,
@@ -38,6 +40,7 @@
       ./mesa-loader-venus-zink.patch
       ./mesa-zink-venus-staging-upload.patch
       ./mesa-wsi-wayland-explicit-modifiers.patch
+      ./mesa-venus-image-layout-cache.patch
     ];
     # The cross tools are the Asahi and Panfrost compilers, whose drivers this build leaves out.
     mesonFlags = lib.filter (flag: !(lib.hasPrefix "-Dtools=" flag)) old.mesonFlags ++ [
