@@ -503,6 +503,7 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
             CMD_RESOURCE_CREATE_2D => {
                 let (c, _) = parse::<resource_create_2d>(body)?;
                 if c.resource_id == 0 || self.images.contains_key(&c.resource_id) {
+                    eprintln!("gpu: 2D resource {} is not new", c.resource_id);
                     return Err(RESP_ERR_INVALID_RESOURCE_ID);
                 }
                 let size = image_size(c.width, c.height).ok_or(RESP_ERR_INVALID_PARAMETER)?;
