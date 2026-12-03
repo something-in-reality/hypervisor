@@ -289,6 +289,12 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
 
 - `gputest change` is gate 1, for any change to the driver stack, the device or the presenter. Its
   checks, each a row of one table with its verdict and seconds:
+  - `gpu-check` and `replay`, on the Mac with no guest and before it starts (the guest holds the
+    Mac's lock): `nix run .#gpu-check` and `.#gpu-replay` (see "Build and test") of the commit
+    `--rev` (default this tree's HEAD, a commit on a branch of dev's repository), built on the Mac
+    at background priority. `gpu-check` passes when it exits 0; `replay` when it replays frames
+    with their passes timed, and its speed is its line: GPU ms a frame in and before passes,
+    passes, wall ms a frame;
   - `upload`: `guest/upload.c`, 900 GL texture uploads (row length, skipped pixels and rows,
     alignment, from memory and a pixel buffer, whole and sub-rectangles; widths 61 and 3600, whose
     rows are not a multiple of 16 and of 256 bytes), read back and compared, on zink and Venus; a
@@ -307,7 +313,26 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
     exactly (`pattern::find`). niri offers a full-screen window its scanout tranche first, whose
     formats carry no modifier: without Mesa MR 43621 its swapchain takes Venus's prime blit,
     whose row pitch is not the one niri imports (see "Display"); a windowed one has modifier 0
-    and the linear path. Full screen at 3600 pixels is the case the prime blit broke.
+    and the linear path. Full screen at 3600 pixels is the case the prime blit broke;
+  - `rate-<work>`: a workload full screen, Firefox in kiosk mode on `guest/pages/<work>.html`
+    (`text`, a long article scrolled; `webgl`, 20,000 instanced triangles; `heavy`, cards of
+    backdrop filters, shadows, gradients and canvases under a blurred header, scrolled) or foot
+    printing numbers (`terminal`). Its speed is the frames the presenter showed (`shown` events
+    of `HYPERVISOR_RECORD`) in 5 s of the Mac's clock, begun once the page's title says it has
+    drawn 60 frames (2 s after the terminal's window opens), with the frames the guest flushed
+    and the longest gap between two shown. Its verdict is its still picture (`#still`, the same
+    page held at one frame) on zink and Venus against llvmpipe's, under its bound in
+    `guest/rates.list`.
+  A row's speed is printed only when every check of the gate ran in the run and passed:
+  otherwise it says `speed withheld`.
+- The rates are of the offscreen display, which shows at most one frame each refresh of a fixed
+  120 Hz clock of its own (`core::display::offscreen`): a frame copied by a time takes the first
+  refresh after it that no frame took. On a screen the presenter waits for a `CAMetalLayer`'s
+  drawable instead, the built-in panel is adaptive (a burst after stillness waits for its slow
+  refresh unless the `CADisplayLink` hold runs) and WindowServer composites the window. So
+  offscreen counts what the guest and the GPU path deliver at 120 Hz without the window server's
+  pacing: for a steady animation it is what the panel shows; a burst after stillness and the
+  wait for a drawable are not in it.
 - `--env VAR=value` runs the guest's programs with a driver variant. `--only <prefix>` runs some
   checks; `--keep` leaves the guest up for the next run.
 - `gputest accept` is the gate's own acceptance, in one boot: the Firefox checks with nixpkgs'
@@ -328,6 +353,8 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
 - The Mac's GPU also draws the owner's screens: the pattern page draws for 5 s after each layout
   and then rests, deqp-runner runs two tests at a time, and runs on the Mac go through the
   coordinator, each under 30 s with two minutes between; long suites only while the owner is away.
+  The rate pages draw only while their rate is measured: a still picture repaints one pixel a
+  channel apart for 5 s, so the display has frames to snapshot, then rests.
 
 ## Build and test
 
