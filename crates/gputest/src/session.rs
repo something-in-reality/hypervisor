@@ -36,6 +36,8 @@ pub enum Error {
     NoSnapshot,
     #[error("the guest that is up runs {0}: `gputest stop` first")]
     OtherGuest(String),
+    #[error("the Mac measured no window: {0}")]
+    NoWindow(String),
     #[error("{0} is not a store path")]
     NotStorePath(String),
     #[error("{0} gave no output path on build")]
@@ -175,9 +177,62 @@ impl Guest {
         Ok(png)
     }
 
+    /// What the presenter recorded (`HYPERVISOR_RECORD`, a line an event) over `seconds` of the
+    /// Mac's clock: the seconds measured between the two reads of the record, and the lines written
+    /// between them.
+    pub fn window(&self, seconds: f64) -> Result<(f64, String), Error> {
+        let lines = mac(&format!(
+            "f={MAC}/record; now() {{ perl -MTime::HiRes=time -e 'printf \"%.6f\", time'; }}; a=$(wc -l < $f); t0=$(now); sleep {seconds}; b=$(wc -l < $f); t1=$(now); echo \"$t0 $t1\"; sed -n \"$((a + 1)),${{b}}p\" $f"
+        ))?;
+        let lines = String::from_utf8_lossy(&lines).into_owned();
+        let (times, record) = lines.split_once('\n').unwrap_or((&lines, ""));
+        let measured = times
+            .split_once(' ')
+            .and_then(|(t0, t1)| Some(t1.parse::<f64>().ok()? - t0.parse::<f64>().ok()?))
+            .ok_or_else(|| Error::NoWindow(times.to_owned()))?;
+        Ok((measured, record.to_owned()))
+    }
+
     /// Stops the guest, unless it is to be kept for the next run.
     pub fn end(self, keep: bool) -> Result<(), Error> {
         if keep { Ok(()) } else { stop() }
+    }
+}
+
+/// A native program of the tree at `rev` (`package`, a flake output of the Mac's), a commit on a
+/// branch of dev's repository: built on the Mac at background priority, then run once under the Mac's lock at its
+/// own priority, killed after `limit` seconds; its standard output, and whether it exited 0.
+pub fn native(rev: &str, package: &str, limit: u64) -> Result<(String, bool), Error> {
+    let built = mac(&format!(
+        "set -e; git -C /Users/dyl/code/hypervisor fetch -q /Users/dyl/dev/code/hypervisor '+refs/heads/*:refs/remotes/dev/*'; /usr/bin/lockf -k -t 0 /tmp/hypervisor-mac.lock /usr/sbin/taskpolicy -b nice -n 19 nix build --no-link --print-out-paths --max-jobs 1 --cores 4 'git+file:///Users/dyl/code/hypervisor?rev={rev}#{package}' 2>/dev/null | tail -1"
+    ))?;
+    let built = String::from_utf8_lossy(&built).trim().to_owned();
+    if !built.starts_with("/nix/store/") {
+        return Err(Error::NotBuilt(format!("{package} at {rev}")));
+    }
+    let output = run(
+        "belmont",
+        &[
+            "ssh",
+            "laptop",
+            "--",
+            "/usr/bin/lockf",
+            "-k",
+            "-t",
+            "0",
+            "/tmp/hypervisor-mac.lock",
+            "perl",
+            "-e",
+            "alarm shift; exec @ARGV",
+            &limit.to_string(),
+            &format!("{built}/bin/{package}"),
+        ],
+        b"",
+    );
+    match output {
+        Ok(output) => Ok((String::from_utf8_lossy(&output.stdout).into_owned(), true)),
+        Err(Error::Failed { output, .. }) => Ok((output, false)),
+        Err(error) => Err(error),
     }
 }
 
@@ -205,12 +260,12 @@ free=$(memory_pressure | sed -n 's/.*free percentage: \([0-9]*\)%.*/\1/p')
 [ "${{free:-0}}" -gt 25 ] || {{ echo "only ${{free}}% of the Mac's memory is free" >&2; exit 1; }}
 [ -e {image} ] || {{ echo "no image {image}" >&2; exit 1; }}
 [ -x {app}/Contents/MacOS/hypervisor ] || {{ echo "no app {app}" >&2; exit 1; }}
-rm -rf g home snap.png; mkdir -p g home
+rm -rf g home snap.png record; mkdir -p g home
 cp -c {image} g/disk.raw
 echo "{image} {app}" > what
 printf 'name = "gputest"\ndirectory = "{MAC}/g"\nmemory = "8GiB"\ndisk_size = "16GiB"\ndisplays = 1\n' > g.toml
 # The hypervisor outlives this session: SIGHUP ignored, which `exec` keeps.
-(trap '' HUP; export HOME={MAC}/home HYPERVISOR_TEST_SCREEN=offscreen HYPERVISOR_SNAPSHOT={MAC}/snap.png
+(trap '' HUP; export HOME={MAC}/home HYPERVISOR_TEST_SCREEN=offscreen HYPERVISOR_SNAPSHOT={MAC}/snap.png HYPERVISOR_RECORD={MAC}/record
   exec /usr/bin/lockf -k -t 0 /tmp/hypervisor-mac.lock sh -c 'echo $$ > {MAC}/pid; exec {app}/Contents/MacOS/hypervisor run {MAC}/g.toml') < /dev/null > hv.log 2>&1 &
 n=0; until [ -s pid ]; do sleep 0.1; n=$((n + 1)); [ $n -le 50 ] || {{ cat hv.log >&2; exit 1; }}; done
 # The guest's limit, whatever becomes of the session: TERM at {LIMIT} s, KILL 50 s later, unless

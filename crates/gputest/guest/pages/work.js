@@ -11,9 +11,9 @@ function words(n) { let s = []; for (let i = 0; i < n; i++) s.push(WORDS[Math.fl
 // Calls `draw(frame)` every animation frame, or once at `frame` when still.
 function animate(draw, frame) {
   if (still) {
-    draw(frame);
     addEventListener('load', async () => {
       await document.fonts.ready;
+      draw(frame);
       requestAnimationFrame(() => requestAnimationFrame(() => {
         document.title = 'still';
         const d = document.createElement('div');

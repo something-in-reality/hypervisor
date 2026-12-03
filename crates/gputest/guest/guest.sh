@@ -4,6 +4,11 @@
 #   ready                    the session is up
 #   clear                    no windows, the output at scale 1 and powered on
 #   firefox                  Firefox on the pattern page, in a profile of its own
+#   work <name> [still] [software]
+#                            the workload <name> full screen, on llvmpipe with `software`: Firefox
+#                            in kiosk mode on $D/pages/<name>.html, or foot printing numbers for
+#                            `terminal`; returns once it animates, or with `still` once it shows
+#                            its still picture
 #   width <pixels>           the focused column that wide, windowed
 #   fullscreen               the focused window full screen
 #   title                    the focused window's title, once it has been the same for 0.6 s
@@ -18,35 +23,73 @@ set -eu
 D=/tmp/gputest
 niri() { runuser -u scratch -- env NIRI_SOCKET="$(ls /run/user/1000/niri.*.sock | head -1)" niri msg "$@"; }
 title() { niri focused-window 2>/dev/null | sed -n 's/^ *Title: "\(.*\)"$/\1/p'; }
+windows() { niri -j windows | grep -o '"id":[0-9]*' | cut -d: -f2; }
+# Waits up to 30 s for the focused window's title to begin with $1.
+await() {
+  n=0
+  until title | grep -q "^$1"; do sleep 0.2; n=$((n + 1)); [ $n -le 150 ] || { echo "no window titled $1, the focused one is \"$(title)\""; exit 1; }; done
+}
+# Closes every window and waits up to 5 s for them, and for a Firefox on gputest's profile, which
+# writes the profile until it exits, to end.
+closeall() {
+  for id in $(windows); do niri action close-window --id "$id"; done
+  pkill -f -- "--profile $D/ff" || true
+  n=0
+  while { [ -n "$(windows)" ] || pgrep -f -- "--profile $D/ff" >/dev/null; } && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+}
+# A new Firefox profile: no first-run pages, no colour management of the canvas, WebRender on the
+# GPU, no rounded corners over the page.
+profile() {
+  rm -rf $D/ff && mkdir -p $D/ff && chown scratch $D/ff
+  printf 'user_pref("%s", %s);\n' \
+    browser.aboutwelcome.enabled false \
+    browser.startup.homepage_override.mstone '"ignore"' \
+    browser.shell.checkDefaultBrowser false \
+    browser.sessionstore.resume_from_crash false \
+    datareporting.policy.dataSubmissionEnabled false \
+    toolkit.telemetry.reportingpolicy.firstRun false \
+    gfx.color_management.mode 0 \
+    gfx.webrender.all true \
+    gfx.webrender.software false \
+    widget.gtk.rounded-bottom-corners.enabled false >$D/ff/user.js
+  chown scratch $D/ff/user.js
+}
 case $1 in
   ready) ls /run/user/1000/niri.*.sock >/dev/null 2>&1 ;;
   clear)
-    for id in $(niri -j windows | grep -o '"id":[0-9]*' | cut -d: -f2); do niri action close-window --id "$id"; done
+    closeall
     output=$(niri -j outputs | grep -o '"name":"[^"]*"' | head -1 | cut -d'"' -f4)
     niri action power-on-monitors
-    niri output "$output" scale 1
-    n=0; while [ -n "$(niri -j windows | grep -o '"id":[0-9]*')" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done ;;
+    niri output "$output" scale 1 ;;
   firefox)
-    # A Firefox of an earlier run on this profile ends first: it writes the profile until it exits.
-    pkill -f -- "--profile $D/ff" || true
-    n=0; while pgrep -f -- "--profile $D/ff" >/dev/null && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
-    rm -rf $D/ff && mkdir -p $D/ff && chown scratch $D/ff
-    # No first-run pages, no colour management of the canvas, WebRender on the GPU.
-    cat > $D/ff/user.js <<'EOF'
-user_pref("browser.aboutwelcome.enabled", false);
-user_pref("browser.startup.homepage_override.mstone", "ignore");
-user_pref("browser.shell.checkDefaultBrowser", false);
-user_pref("browser.sessionstore.resume_from_crash", false);
-user_pref("datareporting.policy.dataSubmissionEnabled", false);
-user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
-user_pref("gfx.color_management.mode", 0);
-user_pref("gfx.webrender.all", true);
-user_pref("gfx.webrender.software", false);
-user_pref("widget.gtk.rounded-bottom-corners.enabled", false);
-EOF
-    chown scratch $D/ff/user.js
+    closeall
+    profile
     niri action spawn -- env ${GPUTEST_ENV:-} firefox --new-instance --profile $D/ff "file://$D/pattern.html"
-    n=0; until title | grep -q '^pattern'; do sleep 0.2; n=$((n + 1)); [ $n -le 150 ] || { echo "no Firefox window"; exit 1; }; done ;;
+    await pattern ;;
+  work)
+    closeall
+    still=${3:-}; [ "$still" = still ] || still=
+    software=; [ "${3:-}" = software ] || [ "${4:-}" = software ] && software=LIBGL_ALWAYS_SOFTWARE=1
+    case $2 in
+      terminal)
+        # Animating, it prints numbers without end. Still, 60 rows of ten numbers without a cursor,
+        # under them one cell whose background turns between two colours a channel apart for 5 s,
+        # so the display keeps receiving frames, then rests.
+        if [ -n "$still" ]; then
+          awk 'BEGIN { for (i = 1; i <= 60; i++) { s = ""; for (j = 0; j < 10; j++) s = s sprintf("%08d ", (i * 7919 + j * 104729) % 100000000); print s } }' >$D/terminal.txt
+          command="printf '\\033[?25l\\033[H'; cat $D/terminal.txt; i=0; while [ \$i -lt 100 ]; do printf '\\033[62;1H\\033[48;2;%d;128;128m \\033[0m' \$((128 + i % 2)); sleep 0.05; i=\$((i + 1)); done; sleep 1000"
+        else
+          command="seq 1 1000000000"
+        fi
+        niri action spawn -- env ${GPUTEST_ENV:-} $software foot --fullscreen --font=monospace:size=13 sh -c "$command"
+        n=0; until [ -n "$(windows)" ]; do sleep 0.2; n=$((n + 1)); [ $n -le 150 ] || { echo "no foot window"; exit 1; }; done
+        # A terminal tells no one it animates: its first two seconds are the start.
+        sleep 2 ;;
+      *)
+        profile
+        niri action spawn -- env ${GPUTEST_ENV:-} $software firefox --new-instance --profile $D/ff --kiosk "file://$D/pages/$2.html${still:+#still}"
+        if [ -n "$still" ]; then await still; else await animating; fi ;;
+    esac ;;
   width) niri action set-column-width "$2" ;;
   fullscreen) niri action fullscreen-window ;;
   title)
