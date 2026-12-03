@@ -217,6 +217,21 @@ in
       # Vulkan through Venus, and OpenGL through zink on it.
       hardware.graphics.package = pkgs.callPackage ./mesa.nix { };
 
+      # Venus gives out a sync file without first waiting on the CPU for the GPU work it stands
+      # for. The guest's kernel signals the file when the Mac's GPU has finished that work, and a
+      # reader of the buffer it is attached to waits on it, so a client records its next frame
+      # while the Mac draws the last.
+      environment.etc."drirc".text = ''
+        <?xml version="1.0" standalone="yes"?>
+        <driconf>
+          <device driver="venus">
+            <application name="Default">
+              <option name="venus_implicit_fencing" value="true" />
+            </application>
+          </device>
+        </driconf>
+      '';
+
       # The window's keyboard and pointer on vsock port 1025: one `hypervisor-agent input` per
       # connection, whose uinput keyboard and pointer last as long as the connection.
       systemd.sockets.hypervisor-input = {
