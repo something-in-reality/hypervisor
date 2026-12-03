@@ -3,6 +3,8 @@
 // out. `#still` holds the page at one picture; it still repaints one pixel between two colours a
 // channel apart for 5 s, so the display keeps receiving frames to snapshot, then rests.
 const still = location.hash == '#still';
+// No scrollbar: one appears at a scroll and fades at its own pace, across the still's snapshot.
+document.documentElement.style.scrollbarWidth = 'none';
 // The same words, pages and pictures at every load: a linear congruential generator.
 let seed = 1;
 function random() { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; }
