@@ -1,0 +1,34 @@
+<!doctype html><meta charset=utf-8><title>webgl</title>
+<body style="margin:0;overflow:hidden;background:#000"><canvas></canvas>
+<script src=work.js></script>
+<script>
+// 20,000 instanced triangles in WebGL2 over the whole window, turned each frame by the frame's
+// number, not the clock, so a frame's picture is the same on every driver.
+const canvas = document.querySelector('canvas');
+canvas.width = innerWidth * devicePixelRatio; canvas.height = innerHeight * devicePixelRatio;
+canvas.style = 'width:100vw;height:100vh;display:block';
+const gl = canvas.getContext('webgl2', {antialias: false, preserveDrawingBuffer: false});
+const shader = (type, source) => { const s = gl.createShader(type); gl.shaderSource(s, source); gl.compileShader(s); return s; };
+const program = gl.createProgram();
+gl.attachShader(program, shader(gl.VERTEX_SHADER, `#version 300 es
+uniform float frame; in vec2 corner; out vec3 colour;
+void main() {
+  float i = float(gl_InstanceID), a = frame * 0.01 + i * 0.37;
+  vec2 centre = vec2(fract(i * 0.6180339) * 2.0 - 1.0, fract(i * 0.7548776) * 2.0 - 1.0);
+  mat2 turn = mat2(cos(a), sin(a), -sin(a), cos(a));
+  gl_Position = vec4(centre + turn * corner * 0.03, 0.0, 1.0);
+  colour = vec3(fract(i * 0.13), fract(i * 0.29), fract(i * 0.47));
+}`));
+gl.attachShader(program, shader(gl.FRAGMENT_SHADER, `#version 300 es
+precision highp float; in vec3 colour; out vec4 o; void main() { o = vec4(colour, 1.0); }`));
+gl.linkProgram(program); gl.useProgram(program);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 1, -0.87, -0.5, 0.87, -0.5]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+const frameAt = gl.getUniformLocation(program, 'frame');
+animate(frame => {
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(0.05, 0.05, 0.08, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.uniform1f(frameAt, frame); gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, 20000);
+}, 300);
+</script>

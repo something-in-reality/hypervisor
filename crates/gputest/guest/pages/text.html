@@ -1,0 +1,11 @@
+<!doctype html><meta charset=utf-8><title>text</title>
+<body style="font:16px sans-serif;max-width:60em;margin:auto;background:#fff;color:#111">
+<script src=work.js></script>
+<script>
+// A long article: 60 sections of headings and paragraphs, scrolled.
+for (let s = 0; s < 60; s++) {
+  document.write(`<h2>Section ${s}</h2>`);
+  for (let p = 0; p < 6; p++) document.write(`<p>${words(120)}</p>`);
+}
+animate(scroller, 250);
+</script>

@@ -1,0 +1,33 @@
+<!doctype html><meta charset=utf-8><title>heavy</title>
+<style>
+body{margin:0;background:#123;font:14px sans-serif}
+.g{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;padding:64px 16px 16px}
+.c{border-radius:16px;padding:12px;box-shadow:0 8px 24px rgba(0,0,0,.6);color:#fff;backdrop-filter:blur(4px)}
+.c canvas{width:100%;border-radius:8px;filter:saturate(1.4)}
+header{position:fixed;top:0;left:0;right:0;height:48px;background:rgba(20,20,40,.6);backdrop-filter:blur(12px);z-index:2}
+</style>
+<header></header><div class=g></div>
+<script src=work.js></script>
+<script>
+// Cards of gradients, shadows and backdrop filters under a blurred header, each with a canvas
+// drawn every frame, scrolled.
+const grid = document.querySelector('.g'), canvases = [];
+for (let i = 0; i < 64; i++) {
+  const c = document.createElement('div'); c.className = 'c';
+  const h = Math.floor(random() * 360);
+  c.style.background = `linear-gradient(${i * 37 % 360}deg,hsl(${h} 70% 60%),hsl(${(h + 90) % 360} 70% 30%))`;
+  c.innerHTML = `<canvas width=320 height=180></canvas><h3>Card ${i}</h3><p>${words(40)}</p>`;
+  grid.appendChild(c); canvases.push(c.querySelector('canvas').getContext('2d'));
+}
+animate(frame => {
+  canvases.forEach((g, i) => {
+    g.fillStyle = `hsl(${(i * 23 + frame) % 360} 60% 20%)`; g.fillRect(0, 0, 320, 180);
+    for (let k = 0; k < 12; k++) {
+      const a = (frame + k * 30 + i * 7) / 40;
+      g.fillStyle = `hsla(${(k * 30 + i * 11) % 360} 80% 60% / .7)`;
+      g.beginPath(); g.arc(160 + 120 * Math.cos(a + k), 90 + 70 * Math.sin(a * 1.3 + k), 14 + k, 0, 2 * Math.PI); g.fill();
+    }
+  });
+  scroller(frame);
+}, 250);
+</script>
