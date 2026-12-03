@@ -17,6 +17,7 @@ use hypervisor_core::memory;
 use hypervisor_core::plan::{self, Running, Stamp};
 use hypervisor_core::protocol::{self, ToGuest, ToHost};
 use rustix::net::sockopt::{Timeout, set_socket_timeout};
+use rustix::process::{Resource, getrlimit, setrlimit};
 use vz::{Connection, Machine, Screens, Serial, Start, Stopped};
 
 use crate::agent::{self, Agent};
@@ -39,6 +40,9 @@ const WATCH: Duration = Duration::from_millis(250);
 /// machine or the guest: longer than a connection waits for the guest (5 s), and than the
 /// agent's three answers at `TICK` each.
 const ENDS: Duration = Duration::from_secs(6);
+
+/// The most open descriptors macOS grants a process: `OPEN_MAX`, as setrlimit(2) has it.
+const DESCRIPTORS: u64 = 10240;
 
 /// What a stop spends before `stop::stop`, on the tick and the home, leaves the save its time.
 const _: () = assert!(
@@ -176,10 +180,28 @@ pub fn run(path: &Path) -> Result<ExitCode, Error> {
     if config.displays == 0 {
         return guest(path, config, home, None);
     }
+    raise_descriptors();
     let (path, name, displays) = (path.to_owned(), config.name.clone(), config.displays);
     vz::display(&name, displays, move |screens| {
         guest(&path, config, home, Some(screens))
     })?
+}
+
+/// Raises the limit on open descriptors, 256 for a launchd job, to what macOS grants. The GPU
+/// device holds a descriptor for each blob of memory a guest's Vulkan driver maps or shares, and
+/// so does the render server's worker for the guest's program, which inherits the limit: a page
+/// of Firefox's reaches 256.
+fn raise_descriptors() {
+    let mut limit = getrlimit(Resource::Nofile);
+    let most = limit
+        .maximum
+        .map_or(DESCRIPTORS, |maximum| maximum.min(DESCRIPTORS));
+    if limit.current.is_some_and(|current| current < most) {
+        limit.current = Some(most);
+        if let Err(error) = setrlimit(Resource::Nofile, limit) {
+            eprintln!("gpu: no more than the default open descriptors: {error}");
+        }
+    }
 }
 
 /// Creates the guest's directory and each share's, and grows the disk to its declared size.
