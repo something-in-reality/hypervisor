@@ -4,6 +4,7 @@
 # through staging buffers, which the Mac's GPU copies from.
 {
   lib,
+  callPackage,
   fetchFromGitLab,
   mesa,
 }:
@@ -30,15 +31,7 @@
     };
     # Venus's protocol headers, which Mesa takes as a Meson subproject from this release on.
     postPatch = old.postPatch + ''
-      cp -r ${
-        fetchFromGitLab {
-          domain = "gitlab.freedesktop.org";
-          owner = "virgl";
-          repo = "venus-protocol";
-          rev = "v1.1.3";
-          hash = "sha256-epSb26uLAbHYBDr+ju6rzFu4ozD/LUpRuou6hA/BFRM=";
-        }
-      } subprojects/venus-protocol-1.1.3
+      cp -r ${callPackage ./venus-protocol.nix { }} subprojects/venus-protocol-1.1.3
       chmod -R u+w subprojects/venus-protocol-1.1.3
     '';
     patches = old.patches ++ [
