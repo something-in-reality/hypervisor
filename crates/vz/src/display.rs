@@ -13,6 +13,7 @@
 mod input;
 mod presenter;
 mod record;
+mod snapshot;
 mod window;
 
 use std::sync::{Arc, Mutex, mpsc};

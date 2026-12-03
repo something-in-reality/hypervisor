@@ -5,6 +5,7 @@ use std::fmt;
 
 #[cfg(test)]
 mod replay;
+pub mod snapshot;
 
 /// The guest's mode on a Mac screen, in pixels: the grid that reaches the panel resampled at most
 /// once.

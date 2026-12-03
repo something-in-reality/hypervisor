@@ -236,6 +236,9 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
 - `HYPERVISOR_RECORD=<file>` records what the presenters see (input, flushes, waits for a
   drawable, frames on the screen) a line an event; `core::display::replay` replays a recording
   against a model of the display in tests, on Linux.
+- `HYPERVISOR_SNAPSHOT=<file>` writes the frame a presenter is about to show to that file as a
+  PNG whenever the file is not there (`core::display::snapshot`): removing the file asks for the
+  next frame. It is the guest's picture as the device handed it over, before the layer scales it.
 - A guest client that renders without waiting for the compositor (glmark2, 1,700 frames/s) fills
   the GPU's queue: the copy waits 27 to 35 ms for the GPU behind the client's frames, as the
   guest compositor's pass does before it, and the layer's drawables at that latency bound the rate.

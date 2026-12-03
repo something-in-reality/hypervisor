@@ -343,6 +343,7 @@ impl Presenter {
             flushed,
         } = staged;
         let index = self.index;
+        super::snapshot::offer(&buffer[offset..], stride, width, height);
         let Some(commands) = self.queue.commandBuffer() else {
             return false;
         };
