@@ -6,7 +6,7 @@
 //! ([`session`]); see CLAUDE.md, "GPU tests".
 
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use hypervisor_core::chain;
@@ -128,6 +128,10 @@ const VERSIONS: [&str; 2] = ["OpenGL ES 3.2", "OpenGL 4.6"];
 
 /// The seconds of a rate's window of presented frames.
 const WINDOW: f64 = 5.0;
+
+/// Seconds between a workload's first frames and its window: a program's start (its fonts, its
+/// shaders, its first layouts) is not its rate.
+const START: Duration = Duration::from_secs(2);
 
 /// nixpkgs' Venus driver, whose WSI is without the image's patch.
 const STOCK_WSI: &str =
@@ -699,6 +703,7 @@ fn rate(
     };
     let software = still(&[work, "still", "software"])?;
     shell(&[work])?;
+    std::thread::sleep(START);
     let (seconds, record) = guest.window(WINDOW)?;
     let window = rate::window(seconds, &record);
     let (Some(device), Some(software)) = (still(&[work, "still"])?, software) else {

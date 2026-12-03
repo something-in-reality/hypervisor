@@ -354,9 +354,9 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
     (`text`, a long article scrolled; `webgl`, 20,000 instanced triangles; `heavy`, cards of
     backdrop filters, shadows, gradients and canvases under a blurred header, scrolled) or foot
     printing numbers (`terminal`). Its speed is the frames the presenter showed (`shown` events
-    of `HYPERVISOR_RECORD`) in 5 s of the Mac's clock, begun once the page's title says it has
-    drawn 60 frames (2 s after the terminal's window opens), with the frames the guest flushed
-    and the longest gap between two shown. Its verdict is its still picture (`#still`, the same
+    of `HYPERVISOR_RECORD`) in 5 s of the Mac's clock, begun 2 s after the page's title says it
+    has drawn 60 frames (2 s after the terminal's window opens), with the frames the guest
+    flushed and the longest gap between two shown. Its verdict is its still picture (`#still`, the same
     page held at one frame) on zink and Venus against the same picture drawn on the CPU, taken
     first (WebRender's software renderer presenting shared memory, WebGL on llvmpipe; foot draws
     on the CPU either way), under its bound in `guest/rates.list`: glyph edges for `text`, edge
