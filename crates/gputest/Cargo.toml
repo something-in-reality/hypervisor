@@ -12,3 +12,6 @@ clap.workspace = true
 thiserror.workspace = true
 png = "0.18"
 hypervisor-core.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

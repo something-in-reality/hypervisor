@@ -624,6 +624,7 @@ dependencies = [
  "clap",
  "hypervisor-core",
  "png",
+ "proptest",
  "thiserror 2.0.21",
 ]
 

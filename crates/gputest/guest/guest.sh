@@ -7,7 +7,9 @@
 #   width <pixels>           the focused column that wide, windowed
 #   fullscreen               the focused window full screen
 #   title                    the focused window's title, once it has been the same for 0.6 s
-#   upload                   the GL upload test
+#   upload [software]        the GL upload test, on llvmpipe with `software`
+#   scenes                   the scenes on the device and on llvmpipe, into $D/scenes/{device,llvmpipe};
+#                            the two renderer lines
 #   deqp <suite>             deqp-runner's suite <suite>.toml, two at a time (the Mac's GPU is
 #                            also its screen's); its unexpected results
 #
@@ -47,7 +49,15 @@ EOF
     last=; same=0
     while [ $same -lt 3 ]; do now=$(title); [ "$now" = "$last" ] && same=$((same + 1)) || same=0; last=$now; sleep 0.2; done
     echo "$last" ;;
-  upload) env ${GPUTEST_ENV:-} gputest-upload ;;
+  upload) env ${GPUTEST_ENV:-} ${2:+LIBGL_ALWAYS_SOFTWARE=1} gputest-upload ;;
+  scenes)
+    rm -rf $D/scenes
+    for driver in device llvmpipe; do
+      mkdir -p $D/scenes/$driver
+      software=; [ $driver = llvmpipe ] && software=LIBGL_ALWAYS_SOFTWARE=1
+      env ${GPUTEST_ENV:-} $software gputest-scenes $D/scenes/$driver >$D/scenes/$driver.log 2>&1 || { cat $D/scenes/$driver.log; exit 1; }
+      head -1 $D/scenes/$driver.log
+    done ;;
   deqp)
     rm -rf $D/deqp
     env ${GPUTEST_ENV:-} deqp-runner suite --suite "$D/$2.toml" --output $D/deqp --jobs 2 >$D/deqp.log 2>&1 || true

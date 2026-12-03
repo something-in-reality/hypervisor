@@ -1,0 +1,13 @@
+# The scenes of `scenes.c` and how far their rendering on the device may differ from llvmpipe's:
+# fuzzy(<largest channel difference>,<pixels that differ>) <scene>. Exact where the scene's every
+# pixel is a texel copied or a colour written without interpolation.
+fuzzy(0,0) glyphs
+fuzzy(1,65536) blend
+fuzzy(0,0) scissor
+fuzzy(1,32768) srgb
+fuzzy(255,2000) msaa
+fuzzy(0,0) pack
+fuzzy(8,32768) mipmap
+fuzzy(2,65536) blur
+fuzzy(0,0) blit
+fuzzy(0,0) large

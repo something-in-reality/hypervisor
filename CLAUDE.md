@@ -291,7 +291,15 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   checks, each a row of one table with its verdict and seconds:
   - `upload`: `guest/upload.c`, 900 GL texture uploads (row length, skipped pixels and rows,
     alignment, from memory and a pixel buffer, whole and sub-rectangles; widths 61 and 3600, whose
-    rows are not a multiple of 16 and of 256 bytes), read back and compared, on zink and Venus;
+    rows are not a multiple of 16 and of 256 bytes), read back and compared, on zink and Venus; a
+    failure is run again on llvmpipe, whose result the row adds;
+  - `scene-<name>`: `guest/scenes.c`, still scenes rendered offscreen and read back (glyphs
+    uploaded into an atlas and drawn as text, blending, scissors and viewports, sRGB, a 4x
+    resolve, a readback into a pixel buffer with a row length, mipmaps, a blur at 2/3 scale,
+    blits, a 3600x2338 upload with a row length), on zink and Venus and on llvmpipe in the same
+    guest, the two compared under the scene's bound in `guest/scenes.list` (WebRender's reftest
+    `fuzzy(<channel>,<pixels>)`; exact where every pixel is a copied texel or an uninterpolated
+    colour). A scene beyond its bound keeps both renderings and their difference as PNGs;
   - `vk-copy`: dEQP-VK's copies between buffers and images under deqp-runner, against
     `guest/venus-kk-fails.txt` (Mesa CI's baseline form; an improvement is a line to remove);
   - `firefox-windowed-<width>`, `firefox-fullscreen`: Firefox draws `guest/pattern.html`, a
@@ -300,14 +308,21 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
     tranche has only the implicit modifier, so its swapchain takes Venus's prime blit; a windowed
     one has modifier 0 and the linear path. Full screen at 3600 pixels is the case the prime
     blit's row pitch broke.
-- `--env VAR=value` runs the guest's programs with a driver variant: with nixpkgs' stock Venus
-  WSI (`VK_DRIVER_FILES=/etc/mesa-stock/share/vulkan/icd.d/virtio_icd.aarch64.json`)
-  `firefox-fullscreen` fails, which is what shows the check sees that fault. `--only <prefix>`
-  runs some checks; `--keep` leaves the guest up for the next run.
-- The Mac's `/tmp/gt` holds the scratch app built from the branch under test and `disk.raw` of
-  `.#gputest-image`; each run starts the guest from a clone of it, offscreen
-  (`HYPERVISOR_TEST_SCREEN`), under the Mac's lock, and stops it by its own pid. Firefox's frames
-  are kept on dev in `$TMPDIR/gputest-frames/`.
+- `--env VAR=value` runs the guest's programs with a driver variant. `--only <prefix>` runs some
+  checks; `--keep` leaves the guest up for the next run.
+- `gputest accept` is the gate's own acceptance, in one boot: the Firefox checks with nixpkgs'
+  stock Venus WSI (`VK_DRIVER_FILES=/etc/mesa-stock/share/vulkan/icd.d/virtio_icd.aarch64.json`),
+  where `firefox-fullscreen` must fail, then with the image's, where all must pass.
+- What runs the checks is a guest image and a scratch app. `--image` is a flake output (default
+  this tree's `#gputest-image`) or an image's store path on `build`: it is built there with a root
+  in `build:~/gputest-images` (the newest four kept) and copied once per store path to the Mac's
+  `/tmp/gt/image/<hash>.raw` at background priority (the two used last kept). `--app` is a
+  Hypervisor.app on the Mac (default `/tmp/gt/Hypervisor.app`, the scratch app built from this
+  branch). A branch is judged by its own tree's image and app: the image follows the guest's code
+  alone, as the agent builds from `agent` and `core` over crane's dummy workspace.
+- Each run starts the guest from a clone of the image, offscreen (`HYPERVISOR_TEST_SCREEN`), under
+  the Mac's lock, and stops it by its own pid. Frames and scenes are kept on dev in
+  `$TMPDIR/gputest-frames/`.
 - The Mac's GPU also draws the owner's screens: the pattern page draws for 5 s after each layout
   and then rests, deqp-runner runs two tests at a time, and runs on the Mac go through the
   coordinator, each under 30 s with two minutes between; long suites only while the owner is away.
