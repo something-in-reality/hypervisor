@@ -177,20 +177,20 @@ fn start(
 /// thread and the guest on another.
 pub fn run(path: &Path) -> Result<ExitCode, Error> {
     let (config, home) = read(path)?;
+    raise_descriptors();
     if config.displays == 0 {
         return guest(path, config, home, None);
     }
-    raise_descriptors();
     let (path, name, displays) = (path.to_owned(), config.name.clone(), config.displays);
     vz::display(&name, displays, move |screens| {
         guest(&path, config, home, Some(screens))
     })?
 }
 
-/// Raises the limit on open descriptors, 256 for a launchd job, to what macOS grants. The GPU
-/// device holds a descriptor for each blob of memory a guest's Vulkan driver maps or shares, and
-/// so does the render server's worker for the guest's program, which inherits the limit: a page
-/// of Firefox's reaches 256.
+/// Raises the limit on open descriptors, 256 for a launchd job, to what macOS grants. A forward
+/// holds two for each connection it carries. The GPU device holds one for each blob of memory a
+/// guest's Vulkan driver maps or shares, and so does the render server's worker for the guest's
+/// program, which inherits the limit: a page of Firefox's reaches 256.
 fn raise_descriptors() {
     let mut limit = getrlimit(Resource::Nofile);
     let most = limit
@@ -199,7 +199,7 @@ fn raise_descriptors() {
     if limit.current.is_some_and(|current| current < most) {
         limit.current = Some(most);
         if let Err(error) = setrlimit(Resource::Nofile, limit) {
-            eprintln!("gpu: no more than the default open descriptors: {error}");
+            eprintln!("no more than the default open descriptors: {error}");
         }
     }
 }
