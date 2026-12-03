@@ -33,7 +33,7 @@ impl Venus {
             .set_use_render_server(true)
             .build()
             .map(Venus)
-        .map_err(|error| Error::Gpu(format!("rutabaga: {error}")))
+            .map_err(|error| Error::Gpu(format!("rutabaga: {error}")))
     }
 }
 

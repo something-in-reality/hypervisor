@@ -106,10 +106,7 @@ impl Guest {
             return Err(Error::OtherGuest(other.to_owned()));
         }
         let started = answer == "started";
-        let mut guest = Guest {
-            config,
-            boot: None,
-        };
+        let mut guest = Guest { config, boot: None };
         let limit = 120;
         while guest.shell(&[], "ready", &[]).is_err() {
             if began.elapsed() > Duration::from_secs(limit) {
