@@ -388,22 +388,28 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
     -c sh -c 'cargo fetch --locked && hyperfine --runs 3 --prepare "cargo clean" "cargo build --release --locked --offline"'
   ```
 - The GPU driver's benchmark, on the Mac with no guest: `nix run .#gpu-replay` replays
-  `nix/gpu-replay/heavy.gfxr.zst`, a gfxreconstruct capture of four frames of Firefox's zink on a
-  page of backdrop filters, shadows and gradients, on KosmicKrisp, eight times, then once more
-  with a pass timer (`nix/gpu-replay/pass-time.patch`, `KK_PASS_TIME=1`), and prints one line: a
-  frame's wall time in the fastest of the eight, which the replay tool measures after it has
-  loaded the capture's state, and the timed run's passes and GPU time a frame. A pass's time runs
-  from the end of the pass before it, so it is the pass's own only while the GPU is never idle;
-  the timer also prints each second, as `KKGPU`, the process's commits and the GPU time Metal
-  reports for them, which holds for a guest's worker too
-  (`--host-env VK_DRIVER_FILES=<the timer build's ICD file> --host-env KK_PASS_TIME=1`).
-  `VK_DRIVER_FILES` names another build of the driver, so a
-  change is measured from an incremental build in seconds. A render pass has a fixed cost on
-  the Mac's GPU, 25 to 29 µs in a Metal program whose 288 passes each draw one small quad,
-  whatever the target's size and load action, so the pass count is the first thing to read: this
-  capture's 283 passes cost 8 ms a frame before they draw. The times rise with the Mac's load:
-  on an M3 Pro at load 6, 2026-12-03, GPU 11.9 ms and wall 12.9 ms a frame.
-  Upstream KosmicKrisp (4a75b49, 2026-12-03) drew 962 passes a frame of it.
+  `nix/gpu-replay/heavy.gfxr.zst`, a gfxreconstruct capture of forty frames of Firefox's zink on
+  gputest's heavy page, on KosmicKrisp, twice, then once more with a timer
+  (`nix/gpu-replay/pass-time.patch`, `KK_PASS_TIME=1`), and prints one line: a frame's wall time
+  in the faster of the two, which the replay tool measures after it has loaded the capture's
+  state, and the timed run's passes and GPU time a frame. The GPU time is the commits': the timer
+  prints each second, as `KKGPU`, the process's commits and the GPU time Metal reports for them,
+  by class of commit (the size of its first pass's target and its count of passes), which holds
+  for a guest's worker too
+  (`--host-env VK_DRIVER_FILES=<the timer build's ICD file> --host-env KK_PASS_TIME=1`). Its
+  `KKPASS` lines class the passes by target and load action; a pass's time runs from the end of
+  the pass before it, so it is the pass's own only while the GPU is never idle. The wall time
+  holds a wait wherever the client polled a submission and found it done, about nineteen a frame,
+  so it is the stream's time on one thread, not a frame rate. `VK_DRIVER_FILES` names another
+  build of the driver, so a change is measured from an incremental build in seconds. A render
+  pass has a fixed cost on the Mac's GPU, 25 to 29 µs in a Metal program whose 288 passes each
+  draw one small quad, whatever the target's size and load action, so the pass count is the
+  first thing to read: this capture's 281 passes cost 7 ms a frame before they draw. The times
+  follow the Mac's load and the GPU's clock, which falls when the CPU cannot keep the GPU busy:
+  on an M3 Pro, 2026-12-03, GPU 11.8 ms (the frame's own commit 8.8 ms) and wall 14.5 ms a frame
+  at load 5 with the GPU at its highest clock, and GPU 18 to 35 ms and wall 45 to 100 ms a frame
+  at load 8 to 13. A capture is taken in the test guest with the layer as `nix/gpu-replay.nix`
+  says, so it follows the guest's Mesa.
 - `nix run .#gpu-check`, on the Mac with no guest: `nix/gpu-check/unroll.c` draws three
   flat-shaded triangles with last-vertex provoking from one index range, across a copy into the
   index buffer and a change of vertex offset, reads the target back and exits 0 when each has its
