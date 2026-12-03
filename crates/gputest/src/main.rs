@@ -42,9 +42,10 @@ enum Command {
         #[command(flatten)]
         target: Target,
     },
-    /// The gate's own acceptance, in one boot: the Firefox checks with nixpkgs' stock Venus WSI,
-    /// whose prime blit lays rows out at Mesa's 256-byte pitch, where `firefox-fullscreen` must
-    /// fail, then with the image's, where every check must pass.
+    /// The gate's own acceptance, in one boot: the Firefox checks with nixpkgs' stock Venus
+    /// driver, whose WSI presents a full-screen window through a prime blit niri reads at another
+    /// row pitch, where `firefox-fullscreen` must fail, then with the image's, where every check
+    /// must pass.
     Accept {
         #[command(flatten)]
         target: Target,
@@ -100,7 +101,7 @@ const CHANGE: [&str; 6] = [
 /// The Firefox checks, which the acceptance runs.
 const FIREFOX: [&str; 3] = [CHANGE[3], CHANGE[4], CHANGE[5]];
 
-/// nixpkgs' Venus driver, whose WSI is without the image's row pitch fix.
+/// nixpkgs' Venus driver, whose WSI is without the image's fix (Mesa MR 43621).
 const STOCK_WSI: &str =
     "VK_DRIVER_FILES=/etc/mesa-stock/share/vulkan/icd.d/virtio_icd.aarch64.json";
 

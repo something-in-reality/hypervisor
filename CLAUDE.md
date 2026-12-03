@@ -304,15 +304,16 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
     `guest/venus-kk-fails.txt` (Mesa CI's baseline form; an improvement is a line to remove);
   - `firefox-windowed-<width>`, `firefox-fullscreen`: Firefox draws `guest/pattern.html`, a
     pattern whose every pixel names its own place, and the display's snapshot must hold it
-    exactly (`pattern::find`). niri gives a full-screen window dma-buf feedback whose scanout
-    tranche has only the implicit modifier, so its swapchain takes Venus's prime blit; a windowed
-    one has modifier 0 and the linear path. Full screen at 3600 pixels is the case the prime
-    blit's row pitch broke.
+    exactly (`pattern::find`). niri offers a full-screen window its scanout tranche first, whose
+    formats carry no modifier: without Mesa MR 43621 its swapchain takes Venus's prime blit,
+    whose row pitch is not the one niri imports (see "Display"); a windowed one has modifier 0
+    and the linear path. Full screen at 3600 pixels is the case the prime blit broke.
 - `--env VAR=value` runs the guest's programs with a driver variant. `--only <prefix>` runs some
   checks; `--keep` leaves the guest up for the next run.
 - `gputest accept` is the gate's own acceptance, in one boot: the Firefox checks with nixpkgs'
-  stock Venus WSI (`VK_DRIVER_FILES=/etc/mesa-stock/share/vulkan/icd.d/virtio_icd.aarch64.json`),
-  where `firefox-fullscreen` must fail, then with the image's, where all must pass.
+  stock Venus driver, without MR 43621
+  (`VK_DRIVER_FILES=/etc/mesa-stock/share/vulkan/icd.d/virtio_icd.aarch64.json`), where
+  `firefox-fullscreen` must fail, then with the image's, where all must pass.
 - What runs the checks is a guest image and a scratch app. `--image` is a flake output (default
   this tree's `#gputest-image`) or an image's store path on `build`: it is built there with a root
   in `build:~/gputest-images` (the newest four kept) and copied once per store path to the Mac's
