@@ -245,6 +245,9 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   pointer is touched, and runs go on with the Mac's screen locked. The presenter copies frames
   into textures as into a layer's drawables, one frame a refresh of its own clock
   (`core::display::offscreen`), records them, answers flushes and offers snapshots the same way.
+  A guest on a test screen, offscreen or `built-in`, is a scratch guest (`core::display::scratch`):
+  it takes nothing of the owner's login session, so it has no clipboard and its notifications are
+  logged, not shown.
   Input reaches such a guest through `hypervisor connect <file> 1025`.
 - A guest client that renders without waiting for the compositor (glmark2, 1,700 frames/s) fills
   the GPU's queue: the copy waits 27 to 35 ms for the GPU behind the client's frames, as the
@@ -355,9 +358,16 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   branch). A branch is judged by its own tree's image and app: the image follows the guest's code
   alone, as the agent builds from `agent` and `core` over crane's dummy workspace.
 - Each run starts the guest from a clone of the image, offscreen (`HYPERVISOR_TEST_SCREEN`), under
-  the Mac's lock taken once without waiting, and stops it by its own pid; the Mac stops a guest
-  300 s after its start whatever became of the run (`session::LIMIT`). Frames and scenes are kept on dev in
+  the Mac's lock, and stops it by its own pid; the Mac stops a guest 300 s after its start
+  whatever became of the run (`session::LIMIT`). Frames and scenes are kept on dev in
   `$TMPDIR/gputest-frames/`.
+- The hypervisor and the native rows' programs run as launchd jobs of the owner's login session
+  (`session::job`: `launchctl bootstrap gui/<uid>` of a file in `/tmp/gt`, `ProcessType =
+  Interactive` as the installed agent has, removed with `launchctl bootout` when the guest stops
+  or the program exits), so their threads are scheduled as the installed hypervisor's: 31 to 46.
+  What `locket ssh laptop` starts inherits its daemon's priority, 20 on every thread, below the
+  guest's own vCPUs at 31, and `taskpolicy` and `nice` cannot raise it; a rate measured that way
+  is not the product's.
 - The Mac's GPU also draws the owner's screens: the pattern page draws for 5 s after each layout
   and then rests, deqp-runner runs two tests at a time, and runs on the Mac go through the
   coordinator, each under 30 s with two minutes between; long suites only while the owner is away.

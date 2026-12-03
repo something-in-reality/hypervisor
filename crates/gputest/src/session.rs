@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 /// The Mac's directory of the test guest: the default scratch app, the images in `image/`, the
 /// guest's directory `g`, its home, file, log, pid, what runs it (`what`: image and app) and
-/// snapshot. Short, as a Unix socket's path within it is at most 104 bytes.
+/// snapshot, and each launchd job's file, output and exit status. Short, as a Unix socket's path
+/// within it is at most 104 bytes.
 pub const MAC: &str = "/tmp/gt";
 
 /// Seconds a test guest lives at most from its start: the Mac stops it then, also when the
@@ -19,6 +20,12 @@ pub const LIMIT: u64 = 300;
 
 /// Seconds one attempt at the Mac's lock waits for another run to release it.
 const LOCK_WAIT: &str = "120";
+
+/// The label of the test guest's hypervisor among the launchd jobs of the Mac user's login session.
+const GUEST: &str = "local.hypervisor.gputest";
+
+/// The label of a native program's run among them.
+const NATIVE: &str = "local.hypervisor.gputest.native";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -123,7 +130,13 @@ impl Guest {
             source,
         })?;
         let began = Instant::now();
-        let answer = mac(&start(image, app, env))?;
+        let answer = match mac(&start(image, app, env)) {
+            // lockf's EX_TEMPFAIL: another run held the lock for all of the wait.
+            Err(Error::Failed { status, .. }) if status.code() == Some(75) => {
+                return Err(Error::Locked);
+            }
+            answer => answer?,
+        };
         let answer = String::from_utf8_lossy(&answer).trim().to_owned();
         if let Some(other) = answer.strip_prefix("other ") {
             return Err(Error::OtherGuest(other.to_owned()));
@@ -207,8 +220,9 @@ impl Guest {
 }
 
 /// A native program of the tree at `rev` (`package`, a flake output of the Mac's), a commit on a
-/// branch of dev's repository: built on the Mac at background priority, then run once under the Mac's lock at its
-/// own priority, killed after `limit` seconds; its standard output, and whether it exited 0.
+/// branch of dev's repository: built on the Mac at background priority, then run once under the
+/// Mac's lock as a launchd job ([`job`]), killed after `limit` seconds; its standard output, and
+/// whether it exited 0.
 pub fn native(rev: &str, package: &str, limit: u64) -> Result<(String, bool), Error> {
     let built = mac(&format!(
         "set -e; git -C /Users/dyl/code/hypervisor fetch -q /Users/dyl/dev/code/hypervisor '+refs/heads/*:refs/remotes/dev/*'; /usr/sbin/taskpolicy -b nice -n 19 nix build --no-link --print-out-paths --max-jobs 1 --cores 4 'git+file:///Users/dyl/code/hypervisor?rev={rev}#{package}'"
@@ -218,24 +232,20 @@ pub fn native(rev: &str, package: &str, limit: u64) -> Result<(String, bool), Er
     if !built.starts_with("/nix/store/") {
         return Err(Error::NotBuilt(format!("{package} at {rev}")));
     }
-    let output = on(
-        "laptop",
-        &[
-            "/usr/bin/lockf",
-            "-k",
-            "-t",
-            LOCK_WAIT,
-            "/tmp/hypervisor-mac.lock",
-            "perl",
-            "-e",
-            "alarm shift; exec @ARGV",
-            &limit.to_string(),
-            &format!("{built}/bin/{package}"),
-        ],
-        b"",
-    );
+    let run = format!("/usr/bin/perl -e 'alarm shift; exec @ARGV' {limit} {built}/bin/{package}");
+    let job = job(NATIVE, &run, &[], "native.out", "native.err");
+    let output = mac(&format!(
+        r#"set -e
+mkdir -p {MAC}; cd {MAC}
+{job}
+n=0; until [ -s {NATIVE}.status ] || [ $n -ge $((({LOCK_WAIT} + {limit} + 10) * 5)) ]; do sleep 0.2; n=$((n + 1)); done
+launchctl bootout gui/$(id -u)/{NATIVE} 2>/dev/null || true; rm -f {NATIVE}.plist
+cat native.out; cat native.err >&2
+exit "$(cat {NATIVE}.status 2>/dev/null || echo 1)"
+"#
+    ));
     match output {
-        Ok(output) => Ok((String::from_utf8_lossy(&output.stdout).into_owned(), true)),
+        Ok(output) => Ok((String::from_utf8_lossy(&output).into_owned(), true)),
         // lockf's EX_TEMPFAIL: another run held the lock for all of the wait.
         Err(Error::Failed { status, .. }) if status.code() == Some(75) => Err(Error::Locked),
         Err(Error::Failed { output, .. }) => Ok((output, false)),
@@ -243,12 +253,59 @@ pub fn native(rev: &str, package: &str, limit: u64) -> Result<(String, bool), Er
     }
 }
 
-/// Stops the test guest that is up, by its pid, waiting up to 50 s for its stop.
+/// Stops the test guest that is up, by its pid, waiting up to 50 s for its stop, and removes its
+/// job from launchd.
 pub fn stop() -> Result<(), Error> {
     mac(&format!(
-        "p=$(cat {MAC}/pid 2>/dev/null) || exit 0; kill -TERM $p 2>/dev/null; n=0; while kill -0 $p 2>/dev/null && [ $n -lt 500 ]; do sleep 0.1; n=$((n + 1)); done; rm -f {MAC}/pid"
+        "if p=$(cat {MAC}/pid 2>/dev/null); then kill -TERM $p 2>/dev/null; n=0; while kill -0 $p 2>/dev/null && [ $n -lt 500 ]; do sleep 0.1; n=$((n + 1)); done; rm -f {MAC}/pid; fi; launchctl bootout gui/$(id -u)/{GUEST} 2>/dev/null; rm -f {MAC}/{GUEST}.plist"
     ))
     .map(drop)
+}
+
+/// `text` as XML character data.
+fn xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// A shell fragment that starts the shell command `command` under the Mac's lock as the launchd
+/// job `label`, with the variables `env` (`VAR=value` each) beside launchd's own, its standard
+/// output in `out` and its standard error in `err` (files of [`MAC`], emptied first). When the
+/// command has ended, or lockf's wait for the lock has run out (EX_TEMPFAIL, 75), the exit status
+/// is in `<label>.status`, which is not there before.
+///
+/// launchd starts the program as it starts the installed hypervisor: a job of the owner's login
+/// session with the installed agent's process type, so that its threads and its children's are
+/// scheduled as the installed one's are, whatever limits the session that asks runs under. The
+/// job is in no directory launchd reads; whoever starts it removes it (`launchctl bootout`).
+fn job(label: &str, command: &str, env: &[String], out: &str, err: &str) -> String {
+    let variables: String = env
+        .iter()
+        .filter_map(|var| var.split_once('='))
+        .map(|(name, value)| format!("<key>{}</key><string>{}</string>", xml(name), xml(value)))
+        .collect();
+    let command = xml(command);
+    let under_lock = xml(&format!(
+        r#"/usr/bin/lockf -k -t {LOCK_WAIT} /tmp/hypervisor-mac.lock /bin/sh -c "$0"; echo $? > {MAC}/{label}.status"#
+    ));
+    format!(
+        r#"cat > {MAC}/{label}.plist <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>{label}</string>
+<key>ProcessType</key><string>Interactive</string>
+<key>RunAtLoad</key><true/>
+<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>{under_lock}</string><string>{command}</string></array>
+<key>EnvironmentVariables</key><dict>{variables}</dict>
+<key>StandardOutPath</key><string>{MAC}/{out}</string>
+<key>StandardErrorPath</key><string>{MAC}/{err}</string>
+</dict></plist>
+PLIST
+launchctl bootout gui/$(id -u)/{label} 2>/dev/null || true
+rm -f {MAC}/{label}.status; : > {MAC}/{out}; : > {MAC}/{err}
+launchctl bootstrap gui/$(id -u) {MAC}/{label}.plist"#
+    )
 }
 
 /// The Mac's script that starts the test guest from `image` with `app` under `env` unless it is
@@ -259,7 +316,23 @@ fn start(image: &str, app: &str, env: &[String]) -> String {
     let what = [&[image.to_owned(), app.to_owned()], env]
         .concat()
         .join(" ");
-    let exports: String = env.iter().map(|var| format!(" '{var}'")).collect();
+    let env = [
+        &[
+            format!("HOME={MAC}/home"),
+            "HYPERVISOR_TEST_SCREEN=offscreen".to_owned(),
+            format!("HYPERVISOR_SNAPSHOT={MAC}/snap.png"),
+            format!("HYPERVISOR_RECORD={MAC}/record"),
+        ],
+        env,
+    ]
+    .concat();
+    let job = job(
+        GUEST,
+        &format!("echo $$ > {MAC}/pid; exec {app}/Contents/MacOS/hypervisor run {MAC}/g.toml"),
+        &env,
+        "hv.log",
+        "hv.log",
+    );
     format!(
         r#"set -e
 cd {MAC}
@@ -275,11 +348,15 @@ rm -rf g home snap.png record pid; mkdir -p g home
 cp -c {image} g/disk.raw
 echo "{what}" > what
 printf 'name = "gputest"\ndirectory = "{MAC}/g"\nmemory = "8GiB"\ndisk_size = "16GiB"\ndisplays = 1\n' > g.toml
-# The hypervisor outlives this session: SIGHUP ignored, which `exec` keeps.
-(trap '' HUP; export HOME={MAC}/home HYPERVISOR_TEST_SCREEN=offscreen HYPERVISOR_SNAPSHOT={MAC}/snap.png HYPERVISOR_RECORD={MAC}/record{exports}
-  exec /usr/bin/lockf -k -t {LOCK_WAIT} /tmp/hypervisor-mac.lock sh -c 'echo $$ > {MAC}/pid; exec {app}/Contents/MacOS/hypervisor run {MAC}/g.toml') < /dev/null > hv.log 2>&1 &
-# The pid file is written under the lock; lockf exits when its wait for the lock runs out.
-lock=$!; until [ -s pid ]; do kill -0 $lock 2>/dev/null || {{ cat hv.log >&2; exit 1; }}; sleep 0.1; done
+# The guest is on a test screen, so it takes nothing of the login session its job runs in.
+{job}
+# The pid file is written under the lock; the status is there instead when the wait for the lock
+# ran out or the hypervisor did not start.
+n=0; until [ -s pid ]; do
+  [ ! -s {GUEST}.status ] || {{ cat hv.log >&2; exit "$(cat {GUEST}.status)"; }}
+  [ $n -lt $((({LOCK_WAIT} + 10) * 10)) ] || {{ echo "launchd did not start {GUEST}" >&2; exit 1; }}
+  sleep 0.1; n=$((n + 1))
+done
 # The guest's limit, whatever becomes of the session: TERM at {LIMIT} s, KILL 50 s later, unless
 # the pid file names another guest by then.
 p=$(cat pid)
