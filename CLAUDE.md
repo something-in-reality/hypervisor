@@ -413,8 +413,10 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   `org.nixos.hypervisor-dev`, `~/Applications/Hypervisor.app`, the guests' directory
   (`/var/lib/locket/guests`; `/var/lib/belmont/guests` while the Mac has belmont's release), or
   dev's disk.
-- One build or scratch guest at a time, under `/usr/bin/lockf /tmp/hypervisor-mac.lock`, shared
-  with other agents; a scratch guest starts only above 25% free memory.
+- One scratch guest, replay or probe at a time, under
+  `/usr/bin/lockf -t 120 /tmp/hypervisor-mac.lock`, shared with other agents: one attempt, which
+  waits up to 120 s, and holds kept short. Builds run without the lock, at background priority
+  with at most 4 jobs. A scratch guest starts only above 25% free memory.
 - Windows on the owner's screens for seconds only; no `pkill`/`killall` by name; never change
   System Settings; ask for the owner's hands (permissions, sudo), never assume them.
 - Conventional commits on `main`, no attribution trailers.

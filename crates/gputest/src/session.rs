@@ -17,6 +17,9 @@ pub const MAC: &str = "/tmp/gt";
 /// session that started it is gone.
 pub const LIMIT: u64 = 300;
 
+/// Seconds one attempt at the Mac's lock waits for another run to release it.
+const LOCK_WAIT: &str = "120";
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("`{command}` did not start")]
@@ -36,7 +39,7 @@ pub enum Error {
     NoSnapshot,
     #[error("the guest that is up runs {0}: `gputest stop` first")]
     OtherGuest(String),
-    #[error("another run holds the Mac's lock")]
+    #[error("another run held the Mac's lock for {LOCK_WAIT} s")]
     Locked,
     #[error("the Mac measured no window: {0}")]
     NoWindow(String),
@@ -208,7 +211,7 @@ impl Guest {
 /// own priority, killed after `limit` seconds; its standard output, and whether it exited 0.
 pub fn native(rev: &str, package: &str, limit: u64) -> Result<(String, bool), Error> {
     let built = mac(&format!(
-        "set -e; git -C /Users/dyl/code/hypervisor fetch -q /Users/dyl/dev/code/hypervisor '+refs/heads/*:refs/remotes/dev/*'; /usr/bin/lockf -k -t 0 /tmp/hypervisor-mac.lock /usr/sbin/taskpolicy -b nice -n 19 nix build --no-link --print-out-paths --max-jobs 1 --cores 4 'git+file:///Users/dyl/code/hypervisor?rev={rev}#{package}'"
+        "set -e; git -C /Users/dyl/code/hypervisor fetch -q /Users/dyl/dev/code/hypervisor '+refs/heads/*:refs/remotes/dev/*'; /usr/sbin/taskpolicy -b nice -n 19 nix build --no-link --print-out-paths --max-jobs 1 --cores 4 'git+file:///Users/dyl/code/hypervisor?rev={rev}#{package}'"
     ))?;
     let built = String::from_utf8_lossy(&built);
     let built = built.lines().last().unwrap_or("").trim().to_owned();
@@ -221,7 +224,7 @@ pub fn native(rev: &str, package: &str, limit: u64) -> Result<(String, bool), Er
             "/usr/bin/lockf",
             "-k",
             "-t",
-            "0",
+            LOCK_WAIT,
             "/tmp/hypervisor-mac.lock",
             "perl",
             "-e",
@@ -233,7 +236,7 @@ pub fn native(rev: &str, package: &str, limit: u64) -> Result<(String, bool), Er
     );
     match output {
         Ok(output) => Ok((String::from_utf8_lossy(&output.stdout).into_owned(), true)),
-        // lockf's EX_TEMPFAIL: another run holds the lock.
+        // lockf's EX_TEMPFAIL: another run held the lock for all of the wait.
         Err(Error::Failed { status, .. }) if status.code() == Some(75) => Err(Error::Locked),
         Err(Error::Failed { output, .. }) => Ok((output, false)),
         Err(error) => Err(error),
@@ -268,14 +271,15 @@ free=$(memory_pressure | sed -n 's/.*free percentage: \([0-9]*\)%.*/\1/p')
 [ "${{free:-0}}" -gt 25 ] || {{ echo "only ${{free}}% of the Mac's memory is free" >&2; exit 1; }}
 [ -e {image} ] || {{ echo "no image {image}" >&2; exit 1; }}
 [ -x {app}/Contents/MacOS/hypervisor ] || {{ echo "no app {app}" >&2; exit 1; }}
-rm -rf g home snap.png record; mkdir -p g home
+rm -rf g home snap.png record pid; mkdir -p g home
 cp -c {image} g/disk.raw
 echo "{what}" > what
 printf 'name = "gputest"\ndirectory = "{MAC}/g"\nmemory = "8GiB"\ndisk_size = "16GiB"\ndisplays = 1\n' > g.toml
 # The hypervisor outlives this session: SIGHUP ignored, which `exec` keeps.
 (trap '' HUP; export HOME={MAC}/home HYPERVISOR_TEST_SCREEN=offscreen HYPERVISOR_SNAPSHOT={MAC}/snap.png HYPERVISOR_RECORD={MAC}/record{exports}
-  exec /usr/bin/lockf -k -t 0 /tmp/hypervisor-mac.lock sh -c 'echo $$ > {MAC}/pid; exec {app}/Contents/MacOS/hypervisor run {MAC}/g.toml') < /dev/null > hv.log 2>&1 &
-n=0; until [ -s pid ]; do sleep 0.1; n=$((n + 1)); [ $n -le 50 ] || {{ cat hv.log >&2; exit 1; }}; done
+  exec /usr/bin/lockf -k -t {LOCK_WAIT} /tmp/hypervisor-mac.lock sh -c 'echo $$ > {MAC}/pid; exec {app}/Contents/MacOS/hypervisor run {MAC}/g.toml') < /dev/null > hv.log 2>&1 &
+# The pid file is written under the lock; lockf exits when its wait for the lock runs out.
+lock=$!; until [ -s pid ]; do kill -0 $lock 2>/dev/null || {{ cat hv.log >&2; exit 1; }}; sleep 0.1; done
 # The guest's limit, whatever becomes of the session: TERM at {LIMIT} s, KILL 50 s later, unless
 # the pid file names another guest by then.
 p=$(cat pid)
