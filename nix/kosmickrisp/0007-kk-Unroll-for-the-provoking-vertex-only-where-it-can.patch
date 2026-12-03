@@ -1,4 +1,4 @@
-From 11c8d5f67fed0d609b9ffee1a2e83d71e5d5ee5e Mon Sep 17 00:00:00 2001
+From c0846fbc2c7267a346c6722247e6fcc4cfd03109 Mon Sep 17 00:00:00 2001
 From: Something in Reality <dylanphillips0000@gmail.com>
 Date: Thu, 3 Dec 2026 19:50:18 +1100
 Subject: [PATCH 7/8] kk: Unroll for the provoking vertex only where it can
