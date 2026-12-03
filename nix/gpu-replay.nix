@@ -2,6 +2,10 @@
 # Mac's KosmicKrisp, with no guest, and prints per frame the wall time, the render passes and
 # their GPU time, then the passes by colour target: the benchmark of the driver alone.
 #
+# The replayed frames are black: the replay has the page's passes, draws and submits and none of
+# its fragment work, so its times are the driver's cost of passes and submits, not the page's
+# cost on the GPU.
+#
 # The capture defaults to ./gpu-replay/heavy.gfxr.zst: frames 150 to 189 of Firefox's zink on
 # gputest's heavy page, a page of backdrop filters, shadows, gradients and 2D canvases, taken in
 # the test guest with the gfxreconstruct layer (`GFXRECON_CAPTURE_FRAMES=150-189`), whose

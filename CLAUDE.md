@@ -420,6 +420,12 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   at load 5 with the GPU at its highest clock, and GPU 18 to 35 ms and wall 45 to 100 ms a frame
   at load 8 to 13. A capture is taken in the test guest with the layer as `nix/gpu-replay.nix`
   says, so it follows the guest's Mesa.
+- The replay draws black frames (`gfxrecon-replay --screenshots`): it has the page's passes,
+  draws and submits, and none of its fragment work. Two replays at once run 147 frames/s in all
+  at 4 W of GPU power; the same page in a guest holds the GPU at 100% and 12 W for 46 frames/s.
+  The replay measures what the driver spends on passes and submits, on the CPU and as the GPU's
+  fixed cost of a pass. A page's cost on the GPU is measured in a guest, with the timer and
+  `macmon` (GPU frequency, use and power).
 - `nix run .#gpu-check`, on the Mac with no guest: `nix/gpu-check/unroll.c` draws three
   flat-shaded triangles with last-vertex provoking from one index range, across a copy into the
   index buffer and a change of vertex offset, reads the target back and exits 0 when each has its
