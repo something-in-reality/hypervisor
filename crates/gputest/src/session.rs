@@ -36,6 +36,8 @@ pub enum Error {
     NoSnapshot,
     #[error("the guest that is up runs {0}: `gputest stop` first")]
     OtherGuest(String),
+    #[error("another run holds the Mac's lock")]
+    Locked,
     #[error("the Mac measured no window: {0}")]
     NoWindow(String),
     #[error("{0} is not a store path")]
@@ -204,9 +206,10 @@ impl Guest {
 /// own priority, killed after `limit` seconds; its standard output, and whether it exited 0.
 pub fn native(rev: &str, package: &str, limit: u64) -> Result<(String, bool), Error> {
     let built = mac(&format!(
-        "set -e; git -C /Users/dyl/code/hypervisor fetch -q /Users/dyl/dev/code/hypervisor '+refs/heads/*:refs/remotes/dev/*'; /usr/bin/lockf -k -t 0 /tmp/hypervisor-mac.lock /usr/sbin/taskpolicy -b nice -n 19 nix build --no-link --print-out-paths --max-jobs 1 --cores 4 'git+file:///Users/dyl/code/hypervisor?rev={rev}#{package}' 2>/dev/null | tail -1"
+        "set -e; git -C /Users/dyl/code/hypervisor fetch -q /Users/dyl/dev/code/hypervisor '+refs/heads/*:refs/remotes/dev/*'; /usr/bin/lockf -k -t 0 /tmp/hypervisor-mac.lock /usr/sbin/taskpolicy -b nice -n 19 nix build --no-link --print-out-paths --max-jobs 1 --cores 4 'git+file:///Users/dyl/code/hypervisor?rev={rev}#{package}'"
     ))?;
-    let built = String::from_utf8_lossy(&built).trim().to_owned();
+    let built = String::from_utf8_lossy(&built);
+    let built = built.lines().last().unwrap_or("").trim().to_owned();
     if !built.starts_with("/nix/store/") {
         return Err(Error::NotBuilt(format!("{package} at {rev}")));
     }
@@ -231,6 +234,8 @@ pub fn native(rev: &str, package: &str, limit: u64) -> Result<(String, bool), Er
     );
     match output {
         Ok(output) => Ok((String::from_utf8_lossy(&output.stdout).into_owned(), true)),
+        // lockf's EX_TEMPFAIL: another run holds the lock.
+        Err(Error::Failed { status, .. }) if status.code() == Some(75) => Err(Error::Locked),
         Err(Error::Failed { output, .. }) => Ok((output, false)),
         Err(error) => Err(error),
     }

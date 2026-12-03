@@ -301,12 +301,12 @@ fn natively(check: &str, rev: &str) -> Row {
     let (verdict, detail, speed) = match session::native(rev, package, 120) {
         Err(error) => (Verdict::Error, chain(&error), None),
         Ok((output, exited)) => {
-            let last = output
-                .lines()
-                .last()
-                .unwrap_or("no output")
-                .trim()
-                .to_owned();
+            let lines: Vec<&str> = output.lines().map(str::trim).collect();
+            let said = if lines.is_empty() {
+                "no output".to_owned()
+            } else {
+                lines.join("; ")
+            };
             match (check, exited) {
                 ("replay", true) => match rate::replay(&output) {
                     Some(replay) => (
@@ -316,12 +316,12 @@ fn natively(check: &str, rev: &str) -> Row {
                     ),
                     None => (
                         Verdict::Error,
-                        format!("not the replay's line: {last}"),
+                        format!("not the replay's line: {said}"),
                         None,
                     ),
                 },
-                (_, true) => (Verdict::Pass, format!("{last} at {at}"), None),
-                (_, false) => (Verdict::Fail, format!("{last} at {at}"), None),
+                (_, true) => (Verdict::Pass, format!("{said}; at {at}"), None),
+                (_, false) => (Verdict::Fail, format!("{said}; at {at}"), None),
             }
         }
     };
