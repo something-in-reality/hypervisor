@@ -295,8 +295,7 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
     Mac's lock): `nix run .#gpu-check` and `.#gpu-replay` (see "Build and test") of the commit
     `--rev` (default this tree's HEAD, a commit on a branch of dev's repository), built on the Mac
     at background priority. `gpu-check` passes when it exits 0; `replay` when it replays frames
-    with their passes timed, and its speed is its line: GPU ms a frame in and before passes,
-    passes, wall ms a frame;
+    with their passes timed, and its speed is its line: passes, GPU ms and wall ms a frame;
   - `upload`: `guest/upload.c`, 900 GL texture uploads (row length, skipped pixels and rows,
     alignment, from memory and a pixel buffer, whole and sub-rectangles; widths 61 and 3600, whose
     rows are not a multiple of 16 and of 256 bytes), read back and compared, on zink and Venus,
@@ -390,16 +389,16 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   ```
 - The GPU driver's benchmark, on the Mac with no guest: `nix run .#gpu-replay` replays
   `nix/gpu-replay/heavy.gfxr.zst`, a gfxreconstruct capture of four frames of Firefox's zink on a
-  page of backdrop filters, shadows and gradients, on KosmicKrisp with a pass timer
-  (`nix/gpu-replay/pass-time.patch`), eight times, and prints one line: per frame the pass count, the
-  GPU time in render passes and before them, and the wall time of the fastest run. `VK_DRIVER_FILES` names another build of the driver, so
-  a change is measured from an incremental build in seconds. A render pass has a fixed cost on
+  page of backdrop filters, shadows and gradients, on KosmicKrisp, eight times, then once more
+  with a pass timer (`nix/gpu-replay/pass-time.patch`, `KK_PASS_TIME=1`), and prints one line: a
+  frame's wall time in the fastest of the eight, which the replay tool measures after it has
+  loaded the capture's state, and the timed run's passes and GPU time a frame. A pass's time runs
+  from the end of the pass before it. `VK_DRIVER_FILES` names another build of the driver, so a
+  change is measured from an incremental build in seconds. A render pass has a fixed cost on
   the Mac's GPU, 25 to 29 µs in a Metal program whose 288 passes each draw one small quad,
-  whatever the target's size and load action, so the pass count is the first thing to read. The
-  capture's frames include its state's load. The times rise with the Mac's load: the wall time
-  doubles between load 9 and 17. Baseline, KosmicKrisp of 4a75b49 on an M3 Pro, 2026-12-03: 962
-  passes, 7 ms in passes + 71 ms before passes, wall 60 ms, a frame; with `nix/kosmickrisp/`:
-  283 passes, 7 + 12 ms, wall 18 ms at load 9.
+  whatever the target's size and load action, so the pass count is the first thing to read: this
+  capture's 283 passes cost 8 ms a frame before they draw. The times rise with the Mac's load.
+  Upstream KosmicKrisp (4a75b49, 2026-12-03) drew 962 passes a frame of it.
 - `nix run .#gpu-check`, on the Mac with no guest: `nix/gpu-check/unroll.c` draws three
   flat-shaded triangles with last-vertex provoking from one index range, across a copy into the
   index buffer and a change of vertex offset, reads the target back and exits 0 when each has its

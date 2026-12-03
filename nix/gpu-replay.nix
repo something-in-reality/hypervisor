@@ -1,11 +1,12 @@
 # `gpu-replay [capture]`: replays a gfxreconstruct capture of a guest client's Vulkan calls on the
-# Mac's KosmicKrisp, with no guest, and prints per frame the GPU time in render passes, the GPU
-# time before them, and the pass count by colour target: the benchmark of the driver alone.
+# Mac's KosmicKrisp, with no guest, and prints per frame the wall time, the render passes and
+# their GPU time, then the passes by colour target: the benchmark of the driver alone.
 #
 # The capture defaults to ./gpu-replay/heavy.gfxr.zst: four frames of Firefox's zink on a page of
 # backdrop filters, shadows and gradients, taken in the guest with the gfxreconstruct layer. The
 # driver is ./kosmickrisp.nix with ./gpu-replay/pass-time.patch, which adds the timer;
-# `VK_DRIVER_FILES` names another build of it. `RUNS` is the number of replays (default 8).
+# `VK_DRIVER_FILES` names another build of it. `RUNS` is the number of untimed replays (default
+# 8), which one timed replay follows.
 {
   lib,
   callPackage,

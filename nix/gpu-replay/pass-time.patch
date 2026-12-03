@@ -1,17 +1,17 @@
-From 0520be514296bee5af2caa2a2dce792d39cfc0f5 Mon Sep 17 00:00:00 2001
+From b45c3d13349d3b0fe20ec5ff4642301e30672526 Mon Sep 17 00:00:00 2001
 From: Something in Reality <dylanphillips0000@gmail.com>
-Date: Thu, 3 Dec 2026 14:50:49 +1100
+Date: Thu, 3 Dec 2026 20:29:28 +1100
 Subject: [PATCH] kk: Report the GPU time of render passes (KK_PASS_TIME)
 
 ---
- src/kosmickrisp/bridge/mtl_encoder.m | 218 ++++++++++++++++++++++++++-
- 1 file changed, 217 insertions(+), 1 deletion(-)
+ src/kosmickrisp/bridge/mtl_encoder.m | 214 ++++++++++++++++++++++++++-
+ 1 file changed, 213 insertions(+), 1 deletion(-)
 
 diff --git a/src/kosmickrisp/bridge/mtl_encoder.m b/src/kosmickrisp/bridge/mtl_encoder.m
-index 82a51084da6..77b10634d32 100644
+index 82a51084d..1fab8dd6e 100644
 --- a/src/kosmickrisp/bridge/mtl_encoder.m
 +++ b/src/kosmickrisp/bridge/mtl_encoder.m
-@@ -11,6 +11,211 @@
+@@ -11,6 +11,207 @@
  #include <Metal/MTL4Counters.h>
  #include <Metal/MTL4RenderCommandEncoder.h>
  #include <Metal/MTLRenderPass.h>
@@ -26,16 +26,16 @@ index 82a51084da6..77b10634d32 100644
 +
 +/* KK_PASS_TIME=1 prints, about once a second and at exit, the GPU time of the process's render
 + * passes summed by colour target size, load action and whether the pass before it had the same
-+ * target: the time in each pass, from a timestamp the command buffer writes before its encoder
-+ * to one the encoder writes after its fragment stage, and the time before it, since the pass
-+ * before ended.
++ * target. A pass's time runs from the end of the pass before it to its own end, each a timestamp
++ * the pass's encoder writes after its fragment stage: it holds whatever the GPU did between the
++ * two. A time over 4 ms is the GPU's idle time, not a pass's.
 + */
-+/* A counter heap holds 4096 entries, two a pass. */
-+#define PT_HEAP_SLOTS 2048
-+#define PT_HEAPS 16
++/* A counter heap holds 4096 entries, one a pass. */
++#define PT_HEAP_SLOTS 4096
++#define PT_HEAPS 8
 +#define PT_SLOTS (PT_HEAP_SLOTS * PT_HEAPS)
 +#define PT_KEYS 64
-+struct pt_key { uint32_t w, h, load, split, passes; uint64_t ticks, gap; };
++struct pt_key { uint32_t w, h, load, split, passes; uint64_t ticks; };
 +static struct {
 +   os_unfair_lock lock;
 +   int enabled; /* 0 unread, 1 on, -1 off */
@@ -80,51 +80,49 @@ index 82a51084da6..77b10634d32 100644
 +   if (to <= from)
 +      return;
 +   uint32_t first = from % PT_HEAP_SLOTS;
-+   NSData *data = [pt.heap[from / PT_HEAP_SLOTS] resolveCounterRange:NSMakeRange(first * 2, (to - from) * 2)];
++   NSData *data = [pt.heap[from / PT_HEAP_SLOTS] resolveCounterRange:NSMakeRange(first, to - from)];
 +   if (data == nil)
 +      return;
 +   const MTL4TimestampHeapEntry *e = data.bytes;
 +   for (uint32_t i = 0; i < to - from; i++) {
-+      uint64_t a = e[i * 2].timestamp, b = e[i * 2 + 1].timestamp;
++      uint64_t end = e[i].timestamp;
 +      struct pt_key *k = &pt.keys[pt.slot_key[from + i]];
 +      k->passes++;
-+      if (a != 0 && b > a)
-+         k->ticks += b - a;
-+      /* The time since the pass before ended, unless the GPU plainly sat idle. */
-+      if (pt.prev_end != 0 && a > pt.prev_end) {
-+         if ((a - pt.prev_end) * pt.tick_ms > 4.0)
-+            pt.idle += a - pt.prev_end;
++      if (end == 0)
++         continue;
++      if (pt.prev_end != 0 && end > pt.prev_end) {
++         if ((end - pt.prev_end) * pt.tick_ms > 4.0)
++            pt.idle += end - pt.prev_end;
 +         else
-+            k->gap += a - pt.prev_end;
++            k->ticks += end - pt.prev_end;
 +      }
-+      if (b != 0)
-+         pt.prev_end = b;
++      pt.prev_end = end;
 +   }
 +}
 +
 +static void
 +pt_print(void)
 +{
-+   double total = 0, gaps = 0;
-+   for (uint32_t i = 0; i < pt.key_count; i++) {
++   double total = 0;
++   for (uint32_t i = 0; i < pt.key_count; i++)
 +      total += pt.keys[i].ticks * pt.tick_ms;
-+      gaps += pt.keys[i].gap * pt.tick_ms;
-+   }
 +   if (total > 0) {
-+      fprintf(stderr, "KKPASS pid %d in passes %.1f ms, before passes %.1f ms, idle %.1f ms:", getpid(),
-+              total, gaps, pt.idle * pt.tick_ms);
++      /* One write a line: other threads write to standard error too. */
++      char line[64 + PT_KEYS * 48];
++      int n = snprintf(line, sizeof(line), "KKPASS pid %d passes %.1f ms, idle %.1f ms:", getpid(),
++                       total, pt.idle * pt.tick_ms);
 +      pt.idle = 0;
 +      for (uint32_t i = 0; i < pt.key_count; i++) {
 +         struct pt_key *k = &pt.keys[i];
-+         if (k->passes)
-+            fprintf(stderr, " %ux%u/%c%s n%u %.1f+%.1f;", k->w, k->h, "DLC?"[k->load & 3],
-+                    k->split ? "/same" : "", k->passes, k->ticks * pt.tick_ms,
-+                    k->gap * pt.tick_ms);
++         if (k->passes && n < (int)sizeof(line) - 48)
++            n += snprintf(line + n, sizeof(line) - n, " %ux%u/%c%s n%u %.1f;", k->w, k->h,
++                          "DLC?"[k->load & 3], k->split ? "/same" : "", k->passes,
++                          k->ticks * pt.tick_ms);
 +         k->passes = 0;
 +         k->ticks = 0;
-+         k->gap = 0;
 +      }
-+      fprintf(stderr, "\n");
++      line[n++] = '\n';
++      write(STDERR_FILENO, line, n);
 +   }
 +}
 +
@@ -163,7 +161,7 @@ index 82a51084da6..77b10634d32 100644
 +   os_unfair_lock_unlock(&pt.lock);
 +}
 +
-+/* Writes the pass's start timestamp and returns its slot, or -1 when timing is off. */
++/* Returns the slot of the pass's timestamp, or -1 when timing is off. */
 +static int
 +pt_begin(id<MTL4CommandBuffer> cmd, MTL4RenderPassDescriptor *desc)
 +{
@@ -175,7 +173,7 @@ index 82a51084da6..77b10634d32 100644
 +      if (pt.enabled == 1) {
 +         MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new];
 +         hd.type = MTL4CounterHeapTypeTimestamp;
-+         hd.count = PT_HEAP_SLOTS * 2;
++         hd.count = PT_HEAP_SLOTS;
 +         NSError *error = nil;
 +         for (uint32_t i = 0; i < PT_HEAPS; i++)
 +            pt.heap[i] = [cmd.device newCounterHeapWithDescriptor:hd error:&error];
@@ -185,9 +183,8 @@ index 82a51084da6..77b10634d32 100644
 +            pt.enabled = -1;
 +         else
 +            atexit(pt_exit);
-+         fprintf(stderr, "KKPASS pid %d heap %p frequency %llu error %s\n", getpid(), pt.heap[0],
-+                 (unsigned long long)[cmd.device queryTimestampFrequency],
-+                 error ? error.description.UTF8String : "none");
++         if (error)
++            fprintf(stderr, "KKPASS pid %d: %s\n", getpid(), error.description.UTF8String);
 +      }
 +   }
 +   int slot = -1;
@@ -209,8 +206,7 @@ index 82a51084da6..77b10634d32 100644
 +         slot = pt.next;
 +         pt.slot_key[slot] = key;
 +         pt.next = (pt.next + 1) % PT_SLOTS;
-+         [pt.heap[slot / PT_HEAP_SLOTS] invalidateCounterRange:NSMakeRange(slot % PT_HEAP_SLOTS * 2, 2)];
-+         [cmd writeTimestampIntoHeap:pt.heap[slot / PT_HEAP_SLOTS] atIndex:slot % PT_HEAP_SLOTS * 2];
++         [pt.heap[slot / PT_HEAP_SLOTS] invalidateCounterRange:NSMakeRange(slot % PT_HEAP_SLOTS, 1)];
 +      }
 +      if (pt_now() - pt.last_report >= 0.25) {
 +         pt.last_report = pt_now();
@@ -223,21 +219,21 @@ index 82a51084da6..77b10634d32 100644
  
  /* Common encoder utils */
  void
-@@ -18,6 +223,13 @@ mtl_end_encoding(void *encoder)
+@@ -18,6 +219,13 @@ mtl_end_encoding(void *encoder)
  {
     @autoreleasepool {
        id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
 +      NSNumber *slot = objc_getAssociatedObject(enc, &pt_tag);
 +      if (slot != nil)
 +         [(id<MTL4RenderCommandEncoder>)enc
-+            writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
++            writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
 +                               afterStage:MTLRenderStageFragment
 +                                 intoHeap:pt.heap[slot.unsignedIntValue / PT_HEAP_SLOTS]
-+                                  atIndex:slot.unsignedIntValue % PT_HEAP_SLOTS * 2 + 1];
++                                  atIndex:slot.unsignedIntValue % PT_HEAP_SLOTS];
        [enc endEncoding];
     }
  }
-@@ -306,7 +518,11 @@ mtl_new_render_command_encoder_with_descriptor(
+@@ -306,7 +514,11 @@ mtl_new_render_command_encoder_with_descriptor(
     @autoreleasepool {
        id<MTL4CommandBuffer> cmd = (id<MTL4CommandBuffer>)command_buffer;
        MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
@@ -250,6 +246,3 @@ index 82a51084da6..77b10634d32 100644
     }
  }
  
--- 
-2.56.1
-

@@ -1,40 +1,39 @@
 capture=${1:-$GPU_REPLAY_CAPTURE}
 export VK_DRIVER_FILES=${VK_DRIVER_FILES:-$GPU_REPLAY_DRIVER}
-export KK_PASS_TIME=1
 
-# The replay tool's lines and the driver's are kept apart: written to one file, the driver's line
-# at exit lands inside the replay tool's last.
-out=$(mktemp) err=$(mktemp)
-trap 'rm -f "$out" "$err"' EXIT
+# The frames' wall time is the fastest untimed run's: the Mac's other load only adds to a run's,
+# and so does the timer. One more run, timed, gives the passes and their GPU time, which the
+# driver reports at its exit, on standard error.
+out=$(mktemp) timed=$(mktemp) err=$(mktemp)
+trap 'rm -f "$out" "$timed" "$err"' EXIT
+replay() { gfxrecon-replay --swapchain offscreen --remove-unsupported "$capture"; }
 for run in $(seq "${RUNS:-8}"); do
-  gfxrecon-replay --swapchain offscreen --remove-unsupported "$capture" >>"$out" 2>>"$err" ||
-    echo "replay $run: exit $?" >&2
+  replay >>"$out" 2>/dev/null || echo "replay $run: exit $?" >&2
 done
+KK_PASS_TIME=1 replay >"$timed" 2>"$err" || echo "timed replay: exit $?" >&2
 
-# One line on stdout, then the classes of passes on stderr. The replay tool reports its frames
-# and their time, of which the line has the fastest run's: the Mac's other load only adds to a
-# run's. The driver reports at its exit the passes of the process: each
-# class as `<width>x<height>/<load action>[/same] n<passes> <ms in>+<ms before>;`, `/same` where
-# the pass before had the same target.
-awk '
+# One line on stdout, then the classes of passes on stderr. The driver's line has each class as
+# `<width>x<height>/<load action>[/same] n<passes> <ms>;`, `/same` where the pass before had the
+# same target; a pass's time runs from the end of the pass before it.
+awk -v timed="$timed" '
   match($0, /[0-9.]+ seconds, [0-9]+ frames, [0-9]+ loop/) {
-    split(substr($0, RSTART), f, " "); frames += f[3]
-    if (!wall || f[1] / f[3] < wall) wall = f[1] / f[3]
+    split(substr($0, RSTART), f, " ")
+    if (FILENAME == timed) timed_frames += f[3]
+    else { frames += f[3]; if (!wall || f[1] / f[3] < wall) wall = f[1] / f[3] }
   }
-  match($0, /KKPASS pid [0-9]+ in passes .*/) {
+  match($0, /KKPASS pid [0-9]+ passes .*/) {
     n = split(substr($0, RSTART), w, " ")
-    inside += w[6]; before += w[10]
-    for (i = 15; i + 2 <= n; i += 3) {
-      split(w[i + 2], t, /[+;]/)
-      class_in[w[i]] += t[1]; class_before[w[i]] += t[2]; class_passes[w[i]] += substr(w[i + 1], 2)
+    gpu += w[5]
+    for (i = 10; i + 2 <= n; i += 3) {
+      class_ms[w[i]] += w[i + 2]; class_passes[w[i]] += substr(w[i + 1], 2)
       passes += substr(w[i + 1], 2)
     }
   }
   END {
-    if (!frames || !passes) { print "no frames or no pass times in the replay output" > "/dev/stderr"; exit 1 }
-    printf "%d frames: %.0f passes, GPU %.1f ms in passes + %.1f ms before passes, a frame; wall %.1f ms a frame\n",
-      frames, passes / frames, inside / frames, before / frames, wall * 1000
+    if (!frames || !timed_frames || !passes) { print "no frames or no pass times in the replay output" > "/dev/stderr"; exit 1 }
+    printf "%d frames: %.0f passes, GPU %.1f ms a frame; wall %.1f ms a frame\n",
+      frames, passes / timed_frames, gpu / timed_frames, wall * 1000
     for (k in class_passes)
-      printf "%8.2f + %-8.2f %5.0f passes  %s\n", class_in[k] / frames, class_before[k] / frames,
-        class_passes[k] / frames, k | "sort -k3,3 -rn | head -n 12 >&2"
-  }' "$out" "$err"
+      printf "%8.2f ms %5.0f passes  %s\n", class_ms[k] / timed_frames,
+        class_passes[k] / timed_frames, k | "sort -k1,1 -rn | head -n 12 >&2"
+  }' "$out" "$timed" "$err"

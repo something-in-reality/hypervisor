@@ -58,30 +58,28 @@ impl fmt::Display for Window {
     }
 }
 
-/// `gpu-replay`'s line: `N frames: P passes, GPU X ms in passes + Y ms before passes, a frame;
-/// wall W ms a frame`.
+/// `gpu-replay`'s line: `N frames: P passes, GPU X ms a frame; wall W ms a frame`.
 #[derive(Debug, PartialEq)]
 pub struct Replay {
+    /// The frames of the untimed runs.
     pub frames: u32,
+    /// Render passes a frame, and the GPU milliseconds a frame from the first's start to the
+    /// last's end, of the timed run.
     pub passes: f64,
-    /// GPU milliseconds a frame in render passes, and before them.
-    pub inside: f64,
-    pub before: f64,
-    /// Wall milliseconds a frame of the fastest run.
+    pub gpu: f64,
+    /// Wall milliseconds a frame of the fastest untimed run.
     pub wall: f64,
 }
 
 pub fn replay(line: &str) -> Option<Replay> {
     let (frames, rest) = line.trim().split_once(" frames: ")?;
     let (passes, rest) = rest.split_once(" passes, GPU ")?;
-    let (inside, rest) = rest.split_once(" ms in passes + ")?;
-    let (before, rest) = rest.split_once(" ms before passes, a frame; wall ")?;
+    let (gpu, rest) = rest.split_once(" ms a frame; wall ")?;
     let wall = rest.strip_suffix(" ms a frame")?;
     Some(Replay {
         frames: frames.parse().ok()?,
         passes: passes.parse().ok()?,
-        inside: inside.parse().ok()?,
-        before: before.parse().ok()?,
+        gpu: gpu.parse().ok()?,
         wall: wall.parse().ok()?,
     })
 }
@@ -90,13 +88,8 @@ impl fmt::Display for Replay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "GPU {:.1} ms a frame ({:.1} in {:.0} passes + {:.1} before), wall {:.1} ms a frame, {} frames",
-            self.inside + self.before,
-            self.inside,
-            self.passes,
-            self.before,
-            self.wall,
-            self.frames
+            "{:.0} passes in GPU {:.1} ms a frame, wall {:.1} ms a frame, {} frames",
+            self.passes, self.gpu, self.wall, self.frames
         )
     }
 }
@@ -132,14 +125,13 @@ mod tests {
 
     #[test]
     fn the_replays_line_is_read() {
-        let line = "32 frames: 41 passes, GPU 6.2 ms in passes + 0.8 ms before passes, a frame; wall 9.5 ms a frame\n";
+        let line = "32 frames: 41 passes, GPU 7.0 ms a frame; wall 9.5 ms a frame\n";
         assert_eq!(
             replay(line),
             Some(Replay {
                 frames: 32,
                 passes: 41.0,
-                inside: 6.2,
-                before: 0.8,
+                gpu: 7.0,
                 wall: 9.5
             })
         );
