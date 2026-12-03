@@ -59,7 +59,8 @@ pub trait Renderer {
     /// Gives context `ctx_id` the resource.
     fn attach(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Refused>;
     fn detach(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Refused>;
-    /// The host address of a blob's memory, page-aligned and kept while the blob lives.
+    /// Maps a blob that is not mapped: the host address of its memory, page-aligned and kept
+    /// while the blob lives.
     fn map(&mut self, resource_id: u32) -> Result<u64, Refused>;
     /// How the guest may cache a blob's mapping (`VIRTIO_GPU_MAP_CACHE_*`).
     fn map_info(&mut self, resource_id: u32) -> Result<u32, Refused>;
@@ -250,12 +251,24 @@ impl Backing {
     }
 }
 
-/// A blob resource: its size, its offset in the host-visible region while mapped, and its host
-/// memory once a scanout shows it.
+/// A blob resource: its size, the host address of its memory once the renderer has mapped it, its
+/// offset in the host-visible region while the guest maps it, and its host memory as pixels once
+/// a scanout shows it.
 struct Blob<P> {
     size: u64,
+    address: Option<u64>,
     offset: Option<u64>,
     pixels: Option<P>,
+}
+
+impl<P> Blob<P> {
+    /// The host address of the blob's memory, which the renderer maps at the first use.
+    fn address(&mut self, renderer: &mut impl Renderer, resource_id: u32) -> Result<u64, Refused> {
+        if self.address.is_none() {
+            self.address = Some(renderer.map(resource_id)?);
+        }
+        self.address.ok_or(Refused)
+    }
 }
 
 /// What a scanout shows: nothing, a 2D resource, or a blob resource's
@@ -541,11 +554,13 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                 let scanout = if c.resource_id == 0 {
                     Scanout::None
                 } else {
-                    let address = self.renderer.map(c.resource_id).map_err(unspec)?;
                     let blob = self
                         .blobs
                         .get_mut(&c.resource_id)
                         .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
+                    let address = blob
+                        .address(&mut self.renderer, c.resource_id)
+                        .map_err(unspec)?;
                     let end = c.offsets[0] as u64 + c.strides[0] as u64 * c.height as u64;
                     if end > blob.size || c.strides[0] < c.width * 4 || !shown(c.format) {
                         return Err(RESP_ERR_INVALID_PARAMETER);
@@ -682,6 +697,7 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                     c.resource_id,
                     Blob {
                         size: c.size,
+                        address: None,
                         offset: None,
                         pixels: None,
                     },
@@ -690,14 +706,15 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
             }
             CMD_RESOURCE_MAP_BLOB => {
                 let (c, _) = parse::<resource_map_blob>(body)?;
-                let size = self
+                let blob = self
                     .blobs
-                    .get(&c.resource_id)
-                    .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?
-                    .size;
-                let address = self.renderer.map(c.resource_id).map_err(unspec)?;
+                    .get_mut(&c.resource_id)
+                    .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
+                let address = blob
+                    .address(&mut self.renderer, c.resource_id)
+                    .map_err(unspec)?;
                 let map_info = self.renderer.map_info(c.resource_id).map_err(unspec)?;
-                let size = size.next_multiple_of(PAGE);
+                let size = blob.size.next_multiple_of(PAGE);
                 if address % PAGE != 0 || c.offset % PAGE != 0 {
                     eprintln!(
                         "gpu: blob {} at {address:#x} or offset {:#x} is not 16 KiB aligned",
@@ -705,9 +722,7 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                     );
                     return Err(RESP_ERR_INVALID_PARAMETER);
                 }
-                if let Some(blob) = self.blobs.get_mut(&c.resource_id) {
-                    blob.offset = Some(c.offset);
-                }
+                blob.offset = Some(c.offset);
                 let info = resp_map_info {
                     hdr: reply(RESP_OK_MAP_INFO, hdr),
                     map_info: map_info & MAP_CACHE_MASK,
@@ -987,11 +1002,17 @@ mod tests {
         fn detach(&mut self, _: u32, _: u32) -> Result<(), Refused> {
             Err(Refused)
         }
-        fn map(&mut self, _: u32) -> Result<u64, Refused> {
-            Err(Refused)
+        /// As virglrenderer, which refuses to map a resource it has mapped.
+        fn map(&mut self, resource_id: u32) -> Result<u64, Refused> {
+            let call = format!("map {resource_id}");
+            if self.calls.contains(&call) {
+                return Err(Refused);
+            }
+            self.call(call)?;
+            Ok(resource_id as u64 * PAGE)
         }
         fn map_info(&mut self, _: u32) -> Result<u32, Refused> {
-            Err(Refused)
+            Ok(0)
         }
     }
 
@@ -1188,6 +1209,59 @@ mod tests {
             ..Default::default()
         });
         assert!(matches!(gpu.process(&request, &ram).wait, Wait::Now));
+    }
+
+    #[test]
+    fn a_blob_is_mapped_by_the_renderer_once() {
+        let (mut gpu, _) = device(Recorded::default());
+        let ram = Ram(vec![]);
+        let create = resource_create_blob {
+            resource_id: 3,
+            // VIRTIO_GPU_BLOB_MEM_HOST3D.
+            blob_mem: 2,
+            blob_flags: 0,
+            nr_entries: 0,
+            blob_id: 7,
+            size: 16,
+        };
+        let reply = gpu.process(
+            &request(CMD_RESOURCE_CREATE_BLOB, 0, 1, &[create.as_bytes()]),
+            &ram,
+        );
+        assert_eq!(answered(&reply), RESP_OK_NODATA);
+
+        let map = resource_map_blob {
+            resource_id: 3,
+            padding: 0,
+            offset: 2 * PAGE,
+        };
+        let unmap = resource_id {
+            resource_id: 3,
+            padding: 0,
+        };
+        for _ in 0..2 {
+            let reply = gpu.process(
+                &request(CMD_RESOURCE_MAP_BLOB, 0, 1, &[map.as_bytes()]),
+                &ram,
+            );
+            assert_eq!(answered(&reply), RESP_OK_MAP_INFO);
+            let Wait::Map {
+                address,
+                offset,
+                size,
+                ..
+            } = reply.wait
+            else {
+                panic!("a mapping is made before its answer");
+            };
+            assert_eq!((address as u64, offset, size), (3 * PAGE, 2 * PAGE, PAGE));
+            let reply = gpu.process(
+                &request(CMD_RESOURCE_UNMAP_BLOB, 0, 1, &[unmap.as_bytes()]),
+                &ram,
+            );
+            assert_eq!(answered(&reply), RESP_OK_NODATA);
+        }
+        assert_eq!(gpu.renderer.calls, ["blob 3 of 16", "map 3"]);
     }
 
     #[test]
