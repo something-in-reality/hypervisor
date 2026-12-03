@@ -27,7 +27,7 @@ case $1 in
     niri output "$output" scale 1
     n=0; while [ -n "$(niri -j windows | grep -o '"id":[0-9]*')" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done ;;
   firefox)
-    rm -rf $D/ff && runuser -u scratch -- mkdir -p $D/ff
+    rm -rf $D/ff && mkdir -p $D/ff && chown scratch $D/ff
     # No first-run pages, no colour management of the canvas, WebRender on the GPU.
     cat > $D/ff/user.js <<'EOF'
 user_pref("browser.aboutwelcome.enabled", false);
@@ -61,6 +61,6 @@ EOF
   deqp)
     rm -rf $D/deqp
     env ${GPUTEST_ENV:-} deqp-runner suite --suite "$D/$2.toml" --output $D/deqp --jobs 2 >$D/deqp.log 2>&1 || true
-    grep -E '^(Pass|Fail|Crash|Skip|Flake|Warn|Missing|ExpectedFail|UnexpectedPass|UnexpectedImprovement|Timeout)[a-zA-Z()]*:' $D/deqp.log | tr '\n' ' '; echo
+    grep -E '^(Pass|Fail|Crash|Skip|Flake|Warn|Missing|ExpectedFail|UnexpectedPass|UnexpectedImprovement|Timeout)[a-zA-Z()]*:' $D/deqp.log | tail -1
     cat $D/deqp/failures.csv 2>/dev/null || { tail -n 5 $D/deqp.log; exit 1; } ;;
 esac

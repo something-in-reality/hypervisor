@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 /// snapshot. Short, as a Unix socket's path within it is at most 104 bytes.
 pub const MAC: &str = "/tmp/gt";
 
+/// Seconds a test guest lives at most from its start: the Mac stops it then, also when the
+/// session that started it is gone.
+pub const LIMIT: u64 = 300;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("`{command}` did not start")]
@@ -90,7 +94,7 @@ impl Guest {
         std::fs::write(
             &config,
             format!(
-                "Host gputest\n  User root\n  ProxyCommand belmont ssh laptop -- env HOME={MAC}/home {app}/Contents/MacOS/hypervisor connect {MAC}/g.toml\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n  PreferredAuthentications none,password\n  ConnectTimeout 20\n  ControlMaster auto\n  ControlPath /tmp/gputest-ssh-%C\n  ControlPersist 600\n"
+                "Host gputest\n  User root\n  ProxyCommand belmont ssh laptop -- env HOME={MAC}/home {app}/Contents/MacOS/hypervisor connect {MAC}/g.toml\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n  PreferredAuthentications none,password\n  ConnectTimeout 20\n  ServerAliveInterval 5\n  ServerAliveCountMax 3\n  ControlMaster auto\n  ControlPath /tmp/gputest-ssh-%C\n  ControlPersist 600\n"
             ),
         )
         .map_err(|source| Error::Spawn {
@@ -204,6 +208,12 @@ printf 'name = "gputest"\ndirectory = "{MAC}/g"\nmemory = "8GiB"\ndisk_size = "1
 (trap '' HUP; export HOME={MAC}/home HYPERVISOR_TEST_SCREEN=offscreen HYPERVISOR_SNAPSHOT={MAC}/snap.png
   exec /usr/bin/lockf -k -t 0 /tmp/hypervisor-mac.lock sh -c 'echo $$ > {MAC}/pid; exec {app}/Contents/MacOS/hypervisor run {MAC}/g.toml') < /dev/null > hv.log 2>&1 &
 n=0; until [ -s pid ]; do sleep 0.1; n=$((n + 1)); [ $n -gt 50 ] && {{ cat hv.log >&2; exit 1; }}; done
+# The guest's limit, whatever becomes of the session: TERM at {LIMIT} s, KILL 50 s later, unless
+# the pid file names another guest by then.
+p=$(cat pid)
+(trap '' HUP; sleep {LIMIT}; [ "$(cat {MAC}/pid 2>/dev/null)" = "$p" ] || exit 0
+  echo "gputest: the guest's limit of {LIMIT} s" >> {MAC}/hv.log; kill -TERM $p; sleep 50
+  [ "$(cat {MAC}/pid 2>/dev/null)" = "$p" ] && kill -KILL $p) < /dev/null > /dev/null 2>&1 &
 echo started
 "#
     )
