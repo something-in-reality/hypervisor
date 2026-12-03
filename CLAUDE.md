@@ -337,8 +337,10 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   offscreen counts what the guest and the GPU path deliver at 120 Hz without the window server's
   pacing: for a steady animation it is what the panel shows; a burst after stillness and the
   wait for a drawable are not in it.
-- `--env VAR=value` runs the guest's programs with a driver variant. `--only <prefix>` runs some
-  checks; `--keep` leaves the guest up for the next run.
+- `--env VAR=value` runs the guest's programs with a driver variant; `--host-env VAR=value` runs
+  the hypervisor, and so the render server and its workers, with a variant of the Mac's driver
+  (`VK_DRIVER_FILES=<a KosmicKrisp build's ICD file>`), so a driver change is judged without a
+  new app. `--only <prefix>` runs some checks; `--keep` leaves the guest up for the next run.
 - `gputest accept` is the gate's own acceptance, in one boot: the Firefox checks with nixpkgs'
   stock Venus driver, without MR 43621
   (`VK_DRIVER_FILES=/etc/mesa-stock/share/vulkan/icd.d/virtio_icd.aarch64.json`), where

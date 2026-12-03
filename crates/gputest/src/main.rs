@@ -68,6 +68,10 @@ struct Target {
     /// The scratch app on the Mac that runs the guest.
     #[arg(long, default_value = "/tmp/gt/Hypervisor.app")]
     app: String,
+    /// `VAR=value` for the hypervisor on the Mac and the render server it starts: a variant of
+    /// the Mac's driver, such as `VK_DRIVER_FILES=<another KosmicKrisp's ICD file>`.
+    #[arg(long, value_parser = host_env)]
+    host_env: Vec<String>,
     /// Leave the test guest up for the next run.
     #[arg(long)]
     keep: bool,
@@ -206,6 +210,19 @@ fn main() -> ExitCode {
     }
 }
 
+/// A `--host-env` value: `VAR=value` of characters the Mac's shell takes as they are within
+/// single quotes, on one line.
+fn host_env(value: &str) -> Result<String, String> {
+    let named = value
+        .split_once('=')
+        .is_some_and(|(name, _)| !name.is_empty());
+    if named && !value.contains(['\'', '\n']) {
+        Ok(value.to_owned())
+    } else {
+        Err("not VAR=value on one line without a single quote".into())
+    }
+}
+
 fn status(success: bool) -> ExitCode {
     if success {
         ExitCode::SUCCESS
@@ -249,7 +266,7 @@ fn session(
         },
     };
     let up = Instant::now();
-    let guest = Guest::up(&image, &target.app)
+    let guest = Guest::up(&image, &target.app, &target.host_env)
         .map_err(|error| eprintln!("gputest: {}", chain(&error)))
         .ok()?;
     rows.extend(match prepare(&guest) {
@@ -782,7 +799,18 @@ fn print(rows: &[Row], withheld: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use super::page;
+    use super::{host_env, page};
+
+    #[test]
+    fn a_host_variable_is_named_and_quotable() {
+        assert_eq!(
+            host_env("VK_DRIVER_FILES=/nix/store/x/icd.json"),
+            Ok("VK_DRIVER_FILES=/nix/store/x/icd.json".into())
+        );
+        assert!(host_env("VK_DRIVER_FILES").is_err());
+        assert!(host_env("=value").is_err());
+        assert!(host_env("A=it's").is_err());
+    }
 
     #[test]
     fn a_page_counts_only_at_one_canvas_pixel_to_a_device_pixel() {

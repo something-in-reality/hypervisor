@@ -104,9 +104,10 @@ pub struct Guest {
 
 impl Guest {
     /// The test guest: the one up in [`MAC`] if it runs `image` (a Mac path) with `app` (a
-    /// Hypervisor.app on the Mac), or a new one started from a clone of `image`, offscreen, under
+    /// Hypervisor.app on the Mac) under `env` (`VAR=value` each, the hypervisor's environment and
+    /// so its render server's), or a new one started from a clone of `image`, offscreen, under
     /// the Mac's lock for scratch guests, which it holds while it runs.
-    pub fn up(image: &str, app: &str) -> Result<Guest, Error> {
+    pub fn up(image: &str, app: &str, env: &[String]) -> Result<Guest, Error> {
         let config = std::env::temp_dir().join("gputest-ssh");
         std::fs::write(
             &config,
@@ -119,7 +120,7 @@ impl Guest {
             source,
         })?;
         let began = Instant::now();
-        let answer = mac(&start(image, app))?;
+        let answer = mac(&start(image, app, env))?;
         let answer = String::from_utf8_lossy(&answer).trim().to_owned();
         if let Some(other) = answer.strip_prefix("other ") {
             return Err(Error::OtherGuest(other.to_owned()));
@@ -247,16 +248,20 @@ pub fn stop() -> Result<(), Error> {
     .map(drop)
 }
 
-/// The Mac's script that starts the test guest from `image` with `app` unless it is up, and says
-/// `started`, `up`, or `other <image> <app>` for a guest up from others. It refuses while another
+/// The Mac's script that starts the test guest from `image` with `app` under `env` unless it is
+/// up, and says `started`, `up`, or `other <image> <app> <env>` for a guest up from others. It refuses while another
 /// scratch guest runs (the lock, or the display agent's reused guest in /tmp/hv/q) or with a
 /// quarter of the Mac's memory or less free.
-fn start(image: &str, app: &str) -> String {
+fn start(image: &str, app: &str, env: &[String]) -> String {
+    let what = [&[image.to_owned(), app.to_owned()], env]
+        .concat()
+        .join(" ");
+    let exports: String = env.iter().map(|var| format!(" '{var}'")).collect();
     format!(
         r#"set -e
 cd {MAC}
 if [ -s pid ] && kill -0 "$(cat pid)" 2>/dev/null; then
-  [ "$(cat what)" = "{image} {app}" ] && echo up || echo "other $(cat what)"; exit 0
+  [ "$(cat what)" = "{what}" ] && echo up || echo "other $(cat what)"; exit 0
 fi
 if [ -s /tmp/hv/q/pid ] && kill -0 "$(cat /tmp/hv/q/pid)" 2>/dev/null; then echo "another scratch guest runs (/tmp/hv/q)" >&2; exit 1; fi
 free=$(memory_pressure | sed -n 's/.*free percentage: \([0-9]*\)%.*/\1/p')
@@ -265,10 +270,10 @@ free=$(memory_pressure | sed -n 's/.*free percentage: \([0-9]*\)%.*/\1/p')
 [ -x {app}/Contents/MacOS/hypervisor ] || {{ echo "no app {app}" >&2; exit 1; }}
 rm -rf g home snap.png record; mkdir -p g home
 cp -c {image} g/disk.raw
-echo "{image} {app}" > what
+echo "{what}" > what
 printf 'name = "gputest"\ndirectory = "{MAC}/g"\nmemory = "8GiB"\ndisk_size = "16GiB"\ndisplays = 1\n' > g.toml
 # The hypervisor outlives this session: SIGHUP ignored, which `exec` keeps.
-(trap '' HUP; export HOME={MAC}/home HYPERVISOR_TEST_SCREEN=offscreen HYPERVISOR_SNAPSHOT={MAC}/snap.png HYPERVISOR_RECORD={MAC}/record
+(trap '' HUP; export HOME={MAC}/home HYPERVISOR_TEST_SCREEN=offscreen HYPERVISOR_SNAPSHOT={MAC}/snap.png HYPERVISOR_RECORD={MAC}/record{exports}
   exec /usr/bin/lockf -k -t 0 /tmp/hypervisor-mac.lock sh -c 'echo $$ > {MAC}/pid; exec {app}/Contents/MacOS/hypervisor run {MAC}/g.toml') < /dev/null > hv.log 2>&1 &
 n=0; until [ -s pid ]; do sleep 0.1; n=$((n + 1)); [ $n -le 50 ] || {{ cat hv.log >&2; exit 1; }}; done
 # The guest's limit, whatever becomes of the session: TERM at {LIMIT} s, KILL 50 s later, unless
