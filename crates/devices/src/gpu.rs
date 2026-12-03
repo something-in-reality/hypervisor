@@ -91,6 +91,13 @@ fn image_size(width: u32, height: u32) -> Option<usize> {
         .then(|| width as usize * height as usize * 4)
 }
 
+/// Whether a display shows pixels of `format` as they are: blue, green, red and alpha or
+/// padding in byte order, the layout the presenter copies. Linux's virtio-gpu scans out
+/// `DRM_FORMAT_HOST_XRGB8888` alone, which is `B8G8R8X8` on a little-endian guest.
+fn shown(format: u32) -> bool {
+    matches!(format, FORMAT_B8G8R8A8_UNORM | FORMAT_B8G8R8X8_UNORM)
+}
+
 /// The fence a command asks for with `FLAG_FENCE` on a ring of its context: the command is
 /// answered when the renderer signals it, once the GPU has done the command's work. A fenced
 /// command that names no ring is the device's own work, done when it is answered.
@@ -261,7 +268,6 @@ enum Scanout {
         resource_id: u32,
         width: u32,
         height: u32,
-        format: u32,
         stride: u32,
         offset: u32,
     },
@@ -280,7 +286,8 @@ impl Scanout {
 struct Image<P> {
     width: u32,
     height: u32,
-    format: u32,
+    /// Whether a display can show it (`shown`).
+    shown: bool,
     pixels: P,
     backing: Backing,
 }
@@ -294,12 +301,11 @@ pub struct Display {
     pub refresh: u32,
 }
 
-/// A frame of the scanout: 4 bytes per pixel in the virtio-gpu `format` the guest chose, from
-/// byte `offset` of `pixels`, rows `stride` bytes apart.
+/// A frame of the scanout: 4 bytes per pixel, blue, green, red and alpha or padding, from byte
+/// `offset` of `pixels`, rows `stride` bytes apart.
 pub struct Frame<'a, P> {
     pub width: u32,
     pub height: u32,
-    pub format: u32,
     pub stride: u32,
     pub offset: u32,
     pub pixels: &'a P,
@@ -493,7 +499,7 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                     Image {
                         width: c.width,
                         height: c.height,
-                        format: c.format,
+                        shown: shown(c.format),
                         pixels,
                         backing: Backing::default(),
                     },
@@ -522,8 +528,11 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                     .get_mut(c.scanout_id as usize)
                     .ok_or(RESP_ERR_INVALID_SCANOUT_ID)? = match c.resource_id {
                     0 => Scanout::None,
-                    id if self.images.contains_key(&id) => Scanout::Image(id),
-                    _ => return Err(RESP_ERR_INVALID_RESOURCE_ID),
+                    id => match self.images.get(&id) {
+                        Some(image) if image.shown => Scanout::Image(id),
+                        Some(_) => return Err(RESP_ERR_INVALID_PARAMETER),
+                        None => return Err(RESP_ERR_INVALID_RESOURCE_ID),
+                    },
                 };
                 nodata()
             }
@@ -538,7 +547,7 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                         .get_mut(&c.resource_id)
                         .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
                     let end = c.offsets[0] as u64 + c.strides[0] as u64 * c.height as u64;
-                    if end > blob.size || c.strides[0] < c.width * 4 {
+                    if end > blob.size || c.strides[0] < c.width * 4 || !shown(c.format) {
                         return Err(RESP_ERR_INVALID_PARAMETER);
                     }
                     if blob.pixels.is_none() {
@@ -549,7 +558,6 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                         resource_id: c.resource_id,
                         width: c.width,
                         height: c.height,
-                        format: c.format,
                         stride: c.strides[0],
                         offset: c.offsets[0],
                     }
@@ -797,7 +805,6 @@ fn frame<'a, P: Pixels>(
         Scanout::Image(id) => images.get(&id).map(|image| Frame {
             width: image.width,
             height: image.height,
-            format: image.format,
             stride: image.width * 4,
             offset: 0,
             pixels: &image.pixels,
@@ -806,13 +813,11 @@ fn frame<'a, P: Pixels>(
             resource_id,
             width,
             height,
-            format,
             stride,
             offset,
         } => Some(Frame {
             width,
             height,
-            format,
             stride,
             offset,
             pixels: blobs.get(&resource_id)?.pixels.as_ref()?,
@@ -1110,6 +1115,49 @@ mod tests {
         assert_eq!(shown.borrow().len(), 1);
         // The renderer never saw the 2D resource.
         assert!(gpu.renderer.calls.is_empty());
+    }
+
+    #[test]
+    fn a_scanout_shows_only_pixels_in_the_presenters_byte_order() {
+        let formats = [
+            (FORMAT_B8G8R8A8_UNORM, RESP_OK_NODATA),
+            (FORMAT_B8G8R8X8_UNORM, RESP_OK_NODATA),
+            (FORMAT_A8R8G8B8_UNORM, RESP_ERR_INVALID_PARAMETER),
+            (FORMAT_X8R8G8B8_UNORM, RESP_ERR_INVALID_PARAMETER),
+            (FORMAT_R8G8B8A8_UNORM, RESP_ERR_INVALID_PARAMETER),
+            (FORMAT_X8B8G8R8_UNORM, RESP_ERR_INVALID_PARAMETER),
+            (FORMAT_A8B8G8R8_UNORM, RESP_ERR_INVALID_PARAMETER),
+            (FORMAT_R8G8B8X8_UNORM, RESP_ERR_INVALID_PARAMETER),
+        ];
+        let r = rect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        for (format, answer) in formats {
+            let (mut gpu, _) = device(Recorded::default());
+            let create = resource_create_2d {
+                resource_id: 1,
+                format,
+                width: 2,
+                height: 2,
+            };
+            let scanout = set_scanout {
+                r,
+                scanout_id: 0,
+                resource_id: 1,
+            };
+            let ram = Ram(Vec::new());
+            let create = request(CMD_RESOURCE_CREATE_2D, 0, 0, &[create.as_bytes()]);
+            assert_eq!(answered(&gpu.process(&create, &ram)), RESP_OK_NODATA);
+            let scanout = request(CMD_SET_SCANOUT, 0, 0, &[scanout.as_bytes()]);
+            assert_eq!(
+                answered(&gpu.process(&scanout, &ram)),
+                answer,
+                "format {format}"
+            );
+        }
     }
 
     #[test]
