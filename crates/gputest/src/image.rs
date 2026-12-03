@@ -20,10 +20,7 @@ pub fn place(installable: &str) -> Result<String, Error> {
     let hash = output
         .strip_prefix("/nix/store/")
         .and_then(|name| name.get(..32))
-        .ok_or_else(|| Error::Failed {
-            command: format!("place {installable}"),
-            output: format!("{output} is not a store path"),
-        })?;
+        .ok_or_else(|| Error::NotStorePath(output.clone()))?;
     let file = format!("{MAC}/image/{hash}.raw");
     let present = mac(&format!(
         "[ -e {file} ] && touch {file} && echo present || true"
@@ -57,10 +54,7 @@ fn realise(installable: &str) -> Result<String, Error> {
         .lines()
         .next()
         .map(str::to_owned)
-        .ok_or_else(|| Error::Failed {
-            command: format!("nix-store --realise {drv}"),
-            output: "no output path".into(),
-        })
+        .ok_or(Error::NotBuilt(drv))
 }
 
 /// Streams `output`'s `disk.raw` from `build` to `file` on the Mac, compressed on the way to dev
@@ -93,9 +87,9 @@ fn copy(output: &str, file: &str) -> Result<(), Error> {
     if status.success() {
         Ok(())
     } else {
-        Err(Error::Failed {
-            command: format!("copy {output} to the Mac"),
-            output: status.to_string(),
+        Err(Error::Copy {
+            image: output.to_owned(),
+            status,
         })
     }
 }

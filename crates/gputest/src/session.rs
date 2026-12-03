@@ -24,14 +24,27 @@ pub enum Error {
         command: String,
         source: std::io::Error,
     },
-    #[error("`{command}` failed: {output}")]
-    Failed { command: String, output: String },
+    #[error("`{command}` failed ({status}): {output}")]
+    Failed {
+        command: String,
+        status: std::process::ExitStatus,
+        output: String,
+    },
     #[error("the guest's session did not come up within {0} s")]
     NoSession(u64),
     #[error("no snapshot of the display within 5 s")]
     NoSnapshot,
     #[error("the guest that is up runs {0}: `gputest stop` first")]
     OtherGuest(String),
+    #[error("{0} is not a store path")]
+    NotStorePath(String),
+    #[error("{0} gave no output path on build")]
+    NotBuilt(String),
+    #[error("{image} was not copied to the Mac ({status})")]
+    Copy {
+        image: String,
+        status: std::process::ExitStatus,
+    },
 }
 
 /// Runs `program` with `args`, `input` on its standard input; its output, or what it said when it
@@ -60,6 +73,7 @@ pub fn run(program: &str, args: &[&str], input: &[u8]) -> Result<Output, Error> 
         let said = [&output.stdout[..], &output.stderr[..]].concat();
         Err(Error::Failed {
             command,
+            status: output.status,
             output: String::from_utf8_lossy(&said).trim().to_owned(),
         })
     }
@@ -198,7 +212,7 @@ printf 'name = "gputest"\ndirectory = "{MAC}/g"\nmemory = "8GiB"\ndisk_size = "1
 # The hypervisor outlives this session: SIGHUP ignored, which `exec` keeps.
 (trap '' HUP; export HOME={MAC}/home HYPERVISOR_TEST_SCREEN=offscreen HYPERVISOR_SNAPSHOT={MAC}/snap.png
   exec /usr/bin/lockf -k -t 0 /tmp/hypervisor-mac.lock sh -c 'echo $$ > {MAC}/pid; exec {app}/Contents/MacOS/hypervisor run {MAC}/g.toml') < /dev/null > hv.log 2>&1 &
-n=0; until [ -s pid ]; do sleep 0.1; n=$((n + 1)); [ $n -gt 50 ] && {{ cat hv.log >&2; exit 1; }}; done
+n=0; until [ -s pid ]; do sleep 0.1; n=$((n + 1)); [ $n -le 50 ] || {{ cat hv.log >&2; exit 1; }}; done
 # The guest's limit, whatever becomes of the session: TERM at {LIMIT} s, KILL 50 s later, unless
 # the pid file names another guest by then.
 p=$(cat pid)

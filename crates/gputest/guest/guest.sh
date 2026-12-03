@@ -27,6 +27,9 @@ case $1 in
     niri output "$output" scale 1
     n=0; while [ -n "$(niri -j windows | grep -o '"id":[0-9]*')" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done ;;
   firefox)
+    # A Firefox of an earlier run on this profile ends first: it writes the profile until it exits.
+    pkill -f -- "--profile $D/ff" || true
+    n=0; while pgrep -f -- "--profile $D/ff" >/dev/null && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
     rm -rf $D/ff && mkdir -p $D/ff && chown scratch $D/ff
     # No first-run pages, no colour management of the canvas, WebRender on the GPU.
     cat > $D/ff/user.js <<'EOF'
@@ -43,7 +46,7 @@ user_pref("widget.gtk.rounded-bottom-corners.enabled", false);
 EOF
     chown scratch $D/ff/user.js
     niri action spawn -- env ${GPUTEST_ENV:-} firefox --new-instance --profile $D/ff "file://$D/pattern.html"
-    n=0; until title | grep -q '^pattern'; do sleep 0.2; n=$((n + 1)); [ $n -gt 150 ] && { echo "no Firefox window"; exit 1; }; done ;;
+    n=0; until title | grep -q '^pattern'; do sleep 0.2; n=$((n + 1)); [ $n -le 150 ] || { echo "no Firefox window"; exit 1; }; done ;;
   width) niri action set-column-width "$2" ;;
   fullscreen) niri action fullscreen-window ;;
   title)
