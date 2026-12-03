@@ -397,7 +397,8 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   change is measured from an incremental build in seconds. A render pass has a fixed cost on
   the Mac's GPU, 25 to 29 µs in a Metal program whose 288 passes each draw one small quad,
   whatever the target's size and load action, so the pass count is the first thing to read: this
-  capture's 283 passes cost 8 ms a frame before they draw. The times rise with the Mac's load.
+  capture's 283 passes cost 8 ms a frame before they draw. The times rise with the Mac's load:
+  on an M3 Pro at load 6, 2026-12-03, GPU 11.9 ms and wall 12.9 ms a frame.
   Upstream KosmicKrisp (4a75b49, 2026-12-03) drew 962 passes a frame of it.
 - `nix run .#gpu-check`, on the Mac with no guest: `nix/gpu-check/unroll.c` draws three
   flat-shaded triangles with last-vertex provoking from one index range, across a copy into the
