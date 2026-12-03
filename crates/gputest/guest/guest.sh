@@ -39,6 +39,7 @@ user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
 user_pref("gfx.color_management.mode", 0);
 user_pref("gfx.webrender.all", true);
 user_pref("gfx.webrender.software", false);
+user_pref("widget.gtk.rounded-bottom-corners.enabled", false);
 EOF
     chown scratch $D/ff/user.js
     niri action spawn -- env ${GPUTEST_ENV:-} firefox --new-instance --profile $D/ff "file://$D/pattern.html"

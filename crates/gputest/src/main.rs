@@ -194,7 +194,7 @@ fn session(target: &Target, checks: impl FnOnce(&Guest) -> Vec<Row>) -> Option<V
         }],
     };
     let boot = guest.boot;
-    if let Err(error) = guest.end(!target.keep) {
+    if let Err(error) = guest.end(target.keep) {
         eprintln!("gputest: stop: {}", chain(&error));
     }
     print(&rows);

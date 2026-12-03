@@ -79,8 +79,6 @@ pub fn mac(script: &str) -> Result<Vec<u8>, Error> {
 pub struct Guest {
     /// The ssh configuration that reaches it.
     config: PathBuf,
-    /// Whether this session started it, so stops it at its end.
-    started: bool,
     /// Seconds from the start to the guest's session, when this session started it.
     pub boot: Option<f64>,
 }
@@ -110,7 +108,6 @@ impl Guest {
         let started = answer == "started";
         let mut guest = Guest {
             config,
-            started,
             boot: None,
         };
         let limit = 120;
@@ -167,12 +164,9 @@ impl Guest {
         Ok(png)
     }
 
-    /// Stops the guest if this session started it, or if `always`.
-    pub fn end(self, always: bool) -> Result<(), Error> {
-        if self.started || always {
-            stop()?;
-        }
-        Ok(())
+    /// Stops the guest, unless it is to be kept for the next run.
+    pub fn end(self, keep: bool) -> Result<(), Error> {
+        if keep { Ok(()) } else { stop() }
     }
 }
 
