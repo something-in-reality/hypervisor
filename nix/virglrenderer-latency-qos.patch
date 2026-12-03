@@ -69,14 +69,14 @@ diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
 index dc6b5789..b12370a0 100644
 --- a/src/venus/vkr_ring.c
 +++ b/src/venus/vkr_ring.c
-@@ -254,6 +254,7 @@ vkr_ring_thread(void *arg)
+@@ -258,6 +258,7 @@ vkr_ring_thread(void *arg)
  
     snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-ring-%d", ctx->ctx_id);
     u_thread_setname(thread_name);
 +   virgl_thread_set_latency_critical();
-    if (ring->prio_valid && setpriority(PRIO_PROCESS, 0, ring->prio)) {
- #ifdef DEBUG
-       /* Currently venus doesn't forward the CAP_SYS_NICE request upon forking, so
+    if (ring->prio_valid) {
+ #ifdef __APPLE__
+       /* On macOS setpriority(PRIO_PROCESS, 0, prio) renices the whole process, not
 diff --git a/src/virgl_util.h b/src/virgl_util.h
 index 3c502f8e..c1e2efa2 100644
 --- a/src/virgl_util.h

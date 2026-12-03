@@ -50,6 +50,7 @@ let
       ./virglrenderer.patch
       ./virglrenderer-venus-shm-import.patch
       ./virglrenderer-venus-host-import-type.patch
+      ./virglrenderer-ring-priority.patch
       ./virglrenderer-latency-qos.patch
     ];
 
