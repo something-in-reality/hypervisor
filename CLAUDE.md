@@ -361,6 +361,10 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   frames include its state's load. Baseline, KosmicKrisp of 4a75b49 on an M3 Pro, 2026-12-03:
   962 passes, 7 ms in passes + 71 ms before passes, wall 60 ms, a frame; with patches 0017 and
   0018: 360 passes, 7 + 14 ms, wall 19 ms.
+- `nix run .#gpu-check`, on the Mac with no guest: `nix/gpu-check/unroll.c` draws three
+  flat-shaded triangles with last-vertex provoking from one index range, across a copy into the
+  index buffer and a change of vertex offset, reads the target back and exits 0 when each has its
+  last vertex's colour.
 - Mac (aarch64-darwin), one clone: `/Users/dyl/code/hypervisor`, updated with
   `git pull /Users/dyl/dev/code/hypervisor <branch>` (dev's checkout over SMB). A scratch build:
   `nix run .#install -- --identity /tmp/hv/identity --destination /tmp/hv --identifier local.hypervisor.scratch`.

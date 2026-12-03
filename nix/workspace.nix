@@ -96,6 +96,10 @@ in
       type = "app";
       program = lib.getExe app.install;
     };
+    gpu-check = {
+      type = "app";
+      program = lib.getExe (pkgs.callPackage ./gpu-check.nix { });
+    };
     gpu-replay = {
       type = "app";
       program = lib.getExe (pkgs.callPackage ./gpu-replay.nix { });
