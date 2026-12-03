@@ -351,6 +351,16 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   nix shell --inputs-from $repo nixpkgs#hyperfine -c nix develop --inputs-from $repo nixpkgs#ripgrep \
     -c sh -c 'cargo fetch --locked && hyperfine --runs 3 --prepare "cargo clean" "cargo build --release --locked --offline"'
   ```
+- The GPU driver's benchmark, on the Mac with no guest: `nix run .#gpu-replay` replays
+  `nix/gpu-replay/heavy.gfxr.zst`, a gfxreconstruct capture of four frames of Firefox's zink on a
+  page of backdrop filters, shadows and gradients, on KosmicKrisp with a pass timer
+  (`nix/gpu-replay/pass-time.patch`), eight times, and prints one line: per frame the pass count, the
+  GPU time in render passes and before them, and the wall time. `VK_DRIVER_FILES` names another build of the driver, so
+  a change is measured from an incremental build in seconds. A render pass has a fixed cost on
+  the Mac's GPU of about 60 µs, so the pass count is the first thing to read. The capture's
+  frames include its state's load. Baseline, KosmicKrisp of 4a75b49 on an M3 Pro, 2026-12-03:
+  962 passes, 7 ms in passes + 71 ms before passes, wall 60 ms, a frame; with patches 0017 and
+  0018: 360 passes, 7 + 14 ms, wall 19 ms.
 - Mac (aarch64-darwin), one clone: `/Users/dyl/code/hypervisor`, updated with
   `git pull /Users/dyl/dev/code/hypervisor <branch>` (dev's checkout over SMB). A scratch build:
   `nix run .#install -- --identity /tmp/hv/identity --destination /tmp/hv --identifier local.hypervisor.scratch`.
