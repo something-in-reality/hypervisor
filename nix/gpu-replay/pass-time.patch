@@ -1,12 +1,80 @@
-From b45c3d13349d3b0fe20ec5ff4642301e30672526 Mon Sep 17 00:00:00 2001
+From 052cce64f7a6c568deb61eddca6e65ab4d988645 Mon Sep 17 00:00:00 2001
 From: Something in Reality <dylanphillips0000@gmail.com>
 Date: Thu, 3 Dec 2026 20:29:28 +1100
-Subject: [PATCH] kk: Report the GPU time of render passes (KK_PASS_TIME)
+Subject: [PATCH] kk: Report the GPU time of render passes and commits
+ (KK_PASS_TIME)
 
 ---
- src/kosmickrisp/bridge/mtl_encoder.m | 214 ++++++++++++++++++++++++++-
- 1 file changed, 213 insertions(+), 1 deletion(-)
+ src/kosmickrisp/bridge/mtl_command_queue.m |  48 +++++
+ src/kosmickrisp/bridge/mtl_encoder.m       | 214 ++++++++++++++++++++-
+ 2 files changed, 261 insertions(+), 1 deletion(-)
 
+diff --git a/src/kosmickrisp/bridge/mtl_command_queue.m b/src/kosmickrisp/bridge/mtl_command_queue.m
+index c8ed5bb10..8fea978a9 100644
+--- a/src/kosmickrisp/bridge/mtl_command_queue.m
++++ b/src/kosmickrisp/bridge/mtl_command_queue.m
+@@ -8,6 +8,53 @@
+ 
+ #include <Metal/MTLDevice.h>
+ #include <Metal/MTLCommandQueue.h>
++#include <os/lock.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++
++/* KK_PASS_TIME=1 prints, about once a second, the process's commits: their count, the GPU time
++ * each took from its start to its end, summed, and the time the GPU spent in any of them.
++ */
++static struct {
++   os_unfair_lock lock;
++   int enabled; /* 0 unread, 1 on, -1 off */
++   uint32_t commits;
++   double gpu, busy, last_end, last_report;
++} ct = { .lock = OS_UNFAIR_LOCK_INIT };
++
++static void
++ct_commit(double start, double end)
++{
++   if (ct.enabled < 0)
++      return;
++   os_unfair_lock_lock(&ct.lock);
++   if (ct.enabled == 0)
++      ct.enabled = getenv("KK_PASS_TIME") ? 1 : -1;
++   if (ct.enabled == 1 && end > start) {
++      ct.commits++;
++      ct.gpu += end - start;
++      if (end > ct.last_end) {
++         ct.busy += end - (start > ct.last_end ? start : ct.last_end);
++         ct.last_end = end;
++      }
++      double now = CFAbsoluteTimeGetCurrent();
++      if (ct.last_report == 0)
++         ct.last_report = now;
++      if (now - ct.last_report >= 1.0) {
++         char line[160];
++         int n = snprintf(line, sizeof(line),
++                          "KKGPU pid %d %u commits, GPU %.1f ms, busy %.1f ms of %.1f ms\n",
++                          getpid(), ct.commits, ct.gpu * 1e3, ct.busy * 1e3,
++                          (now - ct.last_report) * 1e3);
++         write(STDERR_FILENO, line, n);
++         ct.commits = 0;
++         ct.gpu = ct.busy = 0;
++         ct.last_report = now;
++      }
++   }
++   os_unfair_lock_unlock(&ct.lock);
++}
+ 
+ /* MTL4CommitOptions */
+ mtl_commit_options *
+@@ -28,6 +75,7 @@ mtl_commit_options_add_feedback_handler(mtl_commit_options *options,
+       [opt addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+          @autoreleasepool {
+             NSError *error = feedback.error;
++            ct_commit(feedback.GPUStartTime, feedback.GPUEndTime);
+             struct mtl_feedback_data feedback_data = (struct mtl_feedback_data){
+                .user_data = data,
+                .error_message =
 diff --git a/src/kosmickrisp/bridge/mtl_encoder.m b/src/kosmickrisp/bridge/mtl_encoder.m
 index 82a51084d..1fab8dd6e 100644
 --- a/src/kosmickrisp/bridge/mtl_encoder.m

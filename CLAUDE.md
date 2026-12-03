@@ -393,7 +393,11 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   with a pass timer (`nix/gpu-replay/pass-time.patch`, `KK_PASS_TIME=1`), and prints one line: a
   frame's wall time in the fastest of the eight, which the replay tool measures after it has
   loaded the capture's state, and the timed run's passes and GPU time a frame. A pass's time runs
-  from the end of the pass before it. `VK_DRIVER_FILES` names another build of the driver, so a
+  from the end of the pass before it, so it is the pass's own only while the GPU is never idle;
+  the timer also prints each second, as `KKGPU`, the process's commits and the GPU time Metal
+  reports for them, which holds for a guest's worker too
+  (`--host-env VK_DRIVER_FILES=<the timer build's ICD file> --host-env KK_PASS_TIME=1`).
+  `VK_DRIVER_FILES` names another build of the driver, so a
   change is measured from an incremental build in seconds. A render pass has a fixed cost on
   the Mac's GPU, 25 to 29 µs in a Metal program whose 288 passes each draw one small quad,
   whatever the target's size and load action, so the pass count is the first thing to read: this
