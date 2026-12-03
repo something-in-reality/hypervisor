@@ -40,9 +40,9 @@
       # The guest side: sshd, the home export and the agent, each on virtio-vsock.
       nixosModules.guest = import ./nix/guest.nix self;
 
-      # Scratch guests for short runs on the Mac, headless and with a desktop;
+      # Scratch guests for short runs on the Mac, headless, with a desktop and for GPU tests;
       # `config.system.build.image` is each one's raw disk image.
-      nixosConfigurations = lib.genAttrs [ "scratch" "scratch-display" ] (
+      nixosConfigurations = lib.genAttrs [ "scratch" "scratch-display" "gputest" ] (
         name:
         lib.nixosSystem {
           system = "aarch64-linux";
