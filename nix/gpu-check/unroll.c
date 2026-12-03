@@ -2,7 +2,8 @@
  * colour target, all drawn from the same range of one 16-bit index buffer:
  *
  *   1. indices 0 1 2;
- *   2. after a copy into the index buffer in the same command buffer, indices 3 4 5;
+ *   2. after a copy into the index buffer in the same command buffer, between barriers for the
+ *      first draw's read and the second's, indices 3 4 5;
  *   3. the same indices with a vertex offset of 3: vertices 6 7 8.
  *
  * Each triangle covers the centre of a third of the target, and each of the nine vertices has a
@@ -394,6 +395,15 @@ main(void)
 
    for (uint32_t n = 0; n < 3; n++) {
       if (n == 1) {
+         vkCmdPipelineBarrier(
+            cmd, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+            &(VkMemoryBarrier){
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+               .srcAccessMask = VK_ACCESS_INDEX_READ_BIT,
+               .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            },
+            0, NULL, 0, NULL);
          vkCmdCopyBuffer(cmd, next_indices, index_buffer, 1,
                          &(VkBufferCopy){.size = 6});
          vkCmdPipelineBarrier(
