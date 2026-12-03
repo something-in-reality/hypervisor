@@ -110,8 +110,23 @@ in
     };
   };
 
-  devShells.default = craneLib.devShell {
-    inherit (commonArgs) buildInputs nativeBuildInputs;
-    packages = lib.optionals hostPlatform.isDarwin [ pkgs.rcodesign ];
-  };
+  # On Linux the Mac's crates are type-checked for the darwin target, where rutabaga's build
+  # script asks pkg-config for virglrenderer's version and nothing is linked: the shell answers
+  # for that target with the version of ./gpu-host.nix's.
+  devShells.default = craneLib.devShell (
+    {
+      inherit (commonArgs) buildInputs;
+      packages = [ pkgs.pkg-config ] ++ lib.optionals hostPlatform.isDarwin [ pkgs.rcodesign ];
+    }
+    // lib.optionalAttrs hostPlatform.isLinux {
+      PKG_CONFIG_ALLOW_CROSS_aarch64_apple_darwin = "1";
+      PKG_CONFIG_PATH_aarch64_apple_darwin =
+        pkgs.writeTextDir "virglrenderer.pc" ''
+          Name: virglrenderer
+          Description: virglrenderer's version, for type-checking the Mac's crates
+          Version: ${gpu.virglrenderer.version}
+          Libs: -lvirglrenderer
+        '';
+    }
+  );
 }

@@ -366,7 +366,8 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   one worktree per branch (each has its own cargo build directory) and at most two builds at once.
 - A branch's gate: `cargo fmt --check`, `cargo clippy --workspace --all-targets`,
   `cargo clippy -p vz -p hypervisor --target aarch64-apple-darwin --features vz/gpu` (the Mac
-  code, type-checked on dev) and `cargo test --workspace`.
+  code, type-checked on dev: rutabaga's build script asks pkg-config for virglrenderer, which the
+  shell answers for that target with the version alone) and `cargo test --workspace`.
 - Tests are in-process Rust tests of logic, with property tests (proptest) where a law holds:
   configuration and its errors, plans, the memory limit, a stop's sequence and budget, the saved
   state, the agent's exchange and wire, reconcile, the control socket, forwards, the console, the
@@ -405,8 +406,7 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
 
 ## Mac rules
 
-- Reach the Mac with `locket ssh laptop -- sh -c '…'`; `belmont ssh` while dev has belmont's
-  release.
+- Reach the Mac with `locket ssh laptop -- sh -c '…'`.
 - The owner's guest `dev` is this machine: never stop, signal or reconfigure
   `org.nixos.hypervisor-dev`, `~/Applications/Hypervisor.app`, the guests' directory
   (`/var/lib/locket/guests`; `/var/lib/belmont/guests` while the Mac has belmont's release), or
