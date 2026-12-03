@@ -8,8 +8,7 @@ license.workspace = true
 workspace = true
 
 [features]
-# The virtio-gpu device for displays; needs virglrenderer and libepoxy through
-# pkg-config.
+# The virtio-gpu device for displays; needs virglrenderer through pkg-config.
 gpu = [
     "dep:log",
     "dep:hypervisor-devices",

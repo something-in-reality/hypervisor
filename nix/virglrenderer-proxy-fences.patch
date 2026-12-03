@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Something in Reality <dylanphillips0000@gmail.com>
+Date: Thu, 3 Dec 2026 19:37:06 +1100
+Subject: [PATCH] proxy: retire a dead worker's fences
+
+A fence submitted to a render worker that dies is never signaled. The
+proxy's sync thread is to notice the death through the context socket,
+which it polls with no event requested: the hangup wakes it, and after 100
+wakes without progress it asks proxy_socket_is_connected() and retires the
+timeline's fences.
+
+macOS reports a hangup only beside a requested event, so there the thread
+was never woken and the question was always answered "connected": the
+fences of a dead worker stayed pending for good, and a guest waiting on
+one hung.
+
+- proxy_socket_is_connected() requests POLLIN.
+- The sync thread retires every fence of the context as soon as it learns
+  of the death: from the hangup poll reports, or on macOS by asking the
+  socket whenever the worker has been quiet for 100 ms. It then stops
+  watching the socket, so the hangup no longer wakes it in a loop.
+- proxy_context_submit_fence() takes a fence back after a failed send only
+  if the sync thread has not retired it in between; a fence retired there
+  has been signaled, and the submission succeeds. The fence's sequence
+  number is read before the timeline lock is dropped.
+
+Guarantees: with VIRGL_RENDERER_ASYNC_FENCE_CB, every fence submitted to a
+worker is signaled exactly once, by the worker or by the sync thread, which
+does so at once on a hangup poll reports and within 100 ms of the worker's
+last signal on macOS; a submission after that fails and signals nothing.
+Without the flag, fences are retired by proxy_context_retire_fences() as
+before.
+
+After osy's fix in utmapp's virglrenderer, whose timeout this keeps.
+---
+ src/proxy/proxy_context.c | 75 ++++++++++++++++++++++++++++++---------
+ src/proxy/proxy_socket.c  |  2 ++
+ 2 files changed, 61 insertions(+), 16 deletions(-)
+
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+index f770b9ff..29ee839e 100644
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -104,15 +104,17 @@ proxy_context_load_timeline_seqno(struct proxy_context *ctx, uint32_t ring_idx)
+ static bool
+ proxy_context_retire_timeline_fences_locked(struct proxy_context *ctx,
+                                             uint32_t ring_idx,
+-                                            uint32_t cur_seqno)
++                                            uint32_t cur_seqno,
++                                            bool disconnected)
+ {
+    struct proxy_timeline *timeline = &ctx->timelines[ring_idx];
+-   bool force_retire_all = false;
++   bool force_retire_all = disconnected;
+ 
+    /* check if the socket has been disconnected (i.e., the other end has
+     * crashed) if no progress is made after a while
+     */
+-   if (timeline->cur_seqno == cur_seqno && !list_is_empty(&timeline->fences)) {
++   if (!disconnected && timeline->cur_seqno == cur_seqno &&
++       !list_is_empty(&timeline->fences)) {
+       timeline->cur_seqno_stall_count++;
+       if (timeline->cur_seqno_stall_count < 100 ||
+           proxy_socket_is_connected(&ctx->socket))
+@@ -139,7 +141,7 @@ proxy_context_retire_timeline_fences_locked(struct proxy_context *ctx,
+ }
+ 
+ static void
+-proxy_context_retire_fences_internal(struct proxy_context *ctx)
++proxy_context_retire_fences_internal(struct proxy_context *ctx, bool disconnected)
+ {
+    if (ctx->sync_thread.fence_eventfd.read_fd >= 0)
+       flush_eventfd(ctx->sync_thread.fence_eventfd.read_fd);
+@@ -152,7 +154,8 @@ proxy_context_retire_fences_internal(struct proxy_context *ctx)
+    while (old_busy_mask) {
+       const uint32_t ring_idx = u_bit_scan64(&old_busy_mask);
+       const uint32_t cur_seqno = proxy_context_load_timeline_seqno(ctx, ring_idx);
+-      if (!proxy_context_retire_timeline_fences_locked(ctx, ring_idx, cur_seqno))
++      if (!proxy_context_retire_timeline_fences_locked(ctx, ring_idx, cur_seqno,
++                                                       disconnected))
+          new_busy_mask |= 1ull << ring_idx;
+    }
+ 
+@@ -178,17 +181,41 @@ proxy_context_sync_thread(void *arg)
+ 
+    assert(proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB);
+ 
++   /* poll reports a hangup of poll_fds[1], which requests no event, when the
++    * worker dies.  macOS reports a hangup only beside a requested event, so
++    * there the socket is asked each time the worker has been quiet for the
++    * timeout.
++    */
++#ifdef __APPLE__
++   int timeout_ms = 100;
++#else
++   int timeout_ms = -1;
++#endif
++
+    while (!ctx->sync_thread.stop) {
+-      const int ret = poll(poll_fds, ARRAY_SIZE(poll_fds), -1);
+-      if (ret <= 0) {
+-         if (ret < 0 && (errno == EINTR || errno == EAGAIN))
++      const int ret = poll(poll_fds, ARRAY_SIZE(poll_fds), timeout_ms);
++      if (ret < 0) {
++         if (errno == EINTR || errno == EAGAIN)
+             continue;
+ 
+          proxy_log("failed to poll fence eventfd");
+          break;
+       }
+ 
+-      proxy_context_retire_fences_internal(ctx);
++      /* A dead worker signals no fence: all of them are retired now, the
++       * socket is watched no more, and proxy_context_submit_fence fails from
++       * here on.
++       */
++      const bool disconnected =
++         poll_fds[1].revents ||
++         (ret == 0 && !proxy_socket_is_connected(&ctx->socket));
++      if (disconnected) {
++         poll_fds[1].fd = -1;
++         poll_fds[1].revents = 0;
++         timeout_ms = -1;
++      }
++
++      proxy_context_retire_fences_internal(ctx, disconnected);
+    }
+ 
+    return 0;
+@@ -210,15 +237,15 @@ proxy_context_submit_fence(struct virgl_context *base,
+    if (!fence)
+       return -ENOMEM;
+ 
++   const uint32_t seqno = timeline->next_seqno++;
+    fence->flags = flags;
+-   fence->seqno = timeline->next_seqno++;
++   fence->seqno = seqno;
+    fence->fence_id = fence_id;
+ 
+    if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+       mtx_lock(&ctx->timeline_mutex);
+ 
+    list_addtail(&fence->head, &timeline->fences);
+-   const uint64_t old_busy_mask = ctx->timeline_busy_mask;
+    ctx->timeline_busy_mask |= 1ull << ring_idx;
+ 
+    if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+@@ -228,21 +255,37 @@ proxy_context_submit_fence(struct virgl_context *base,
+       .header.op = RENDER_CONTEXT_OP_SUBMIT_FENCE,
+       .flags = flags,
+       .ring_index = ring_idx,
+-      .seqno = fence->seqno,
++      .seqno = seqno,
+    };
+    if (proxy_socket_send_request(&ctx->socket, &req, sizeof(req)))
+       return 0;
+ 
+-   /* recover timeline fences and busy_mask on submit_fence request failure */
++   /* Take the fence back on submit_fence request failure, unless the sync
++    * thread has retired it since it was linked: then the fence has been
++    * signaled and is on the free list.
++    */
+    if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+       mtx_lock(&ctx->timeline_mutex);
+ 
+-   list_del(&fence->head);
+-   ctx->timeline_busy_mask = old_busy_mask;
++   bool linked = false;
++   list_for_each_entry (struct proxy_fence, iter, &timeline->fences, head) {
++      if (iter == fence) {
++         linked = true;
++         break;
++      }
++   }
++   if (linked) {
++      list_del(&fence->head);
++      if (list_is_empty(&timeline->fences))
++         ctx->timeline_busy_mask &= ~(1ull << ring_idx);
++   }
+ 
+    if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
+       mtx_unlock(&ctx->timeline_mutex);
+ 
++   if (!linked)
++      return 0;
++
+    proxy_context_free_fence(ctx, fence);
+    proxy_log("failed to submit fence");
+    return -1;
+@@ -254,7 +297,7 @@ proxy_context_retire_fences(struct virgl_context *base)
+    struct proxy_context *ctx = (struct proxy_context *)base;
+ 
+    assert(!(proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB));
+-   proxy_context_retire_fences_internal(ctx);
++   proxy_context_retire_fences_internal(ctx, false);
+ }
+ 
+ static int
+diff --git a/src/proxy/proxy_socket.c b/src/proxy/proxy_socket.c
+index 167d357c..ca3415eb 100644
+--- a/src/proxy/proxy_socket.c
++++ b/src/proxy/proxy_socket.c
+@@ -78,8 +78,10 @@ proxy_socket_shutdown(struct proxy_socket *socket)
+ bool
+ proxy_socket_is_connected(const struct proxy_socket *socket)
+ {
++   /* macOS reports a hangup only beside a requested event */
+    struct pollfd poll_fd = {
+       .fd = socket->fd,
++      .events = POLLIN,
+    };
+ 
+    while (true) {

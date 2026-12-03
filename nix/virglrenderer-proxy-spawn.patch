@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Something in Reality <dylanphillips0000@gmail.com>
+Date: Thu, 3 Dec 2026 19:37:06 +1100
+Subject: [PATCH] proxy: spawn the render server with posix_spawn on macOS
+
+fork() in a process with other threads leaves the child with every
+descriptor of the parent and only async-signal-safe functions to call
+before execv(). On macOS the render server is started with posix_spawn()
+instead; other platforms keep fork() and execv().
+
+Guarantees: the server runs in its own process group, as setpgid(0, 0)
+makes it on the fork() path; it holds its end of the socket pair and those
+of the standard streams that are open in the parent, and no other
+descriptor of the parent (POSIX_SPAWN_CLOEXEC_DEFAULT); a failure of any
+step is logged with its cause and fails proxy_server_create().
+
+After osy's port in utmapp's virglrenderer.
+---
+ src/proxy/proxy_server.c | 100 ++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 88 insertions(+), 12 deletions(-)
+
+diff --git a/src/proxy/proxy_server.c b/src/proxy/proxy_server.c
+index 0f24c365..1344efd1 100644
+--- a/src/proxy/proxy_server.c
++++ b/src/proxy/proxy_server.c
+@@ -9,6 +9,12 @@
+ #include <sys/wait.h>
+ #include <unistd.h>
+ 
++#ifdef __APPLE__
++#include <crt_externs.h>
++#include <fcntl.h>
++#include <spawn.h>
++#endif
++
+ #include "server/render_protocol.h"
+ 
+ #ifdef ENABLE_SAME_PROCESS_RENDER_SERVER
+@@ -46,6 +52,62 @@ proxy_server_destroy(struct proxy_server *srv)
+ }
+ 
+ #ifndef ENABLE_SAME_PROCESS_RENDER_SERVER
++
++#ifdef __APPLE__
++
++/* The render server as a child in its own process group, as the fork() path's
++ * setpgid(0, 0) makes it, which holds remote_fd and those of the standard
++ * streams that are open, and no other descriptor of this process.
++ */
++static pid_t
++proxy_server_spawn(const char *exec_path, char *const argv[], int remote_fd)
++{
++   posix_spawnattr_t attr;
++   int ret = posix_spawnattr_init(&attr);
++   if (ret) {
++      proxy_log("failed to posix_spawn %s: %s", exec_path, strerror(ret));
++      return -1;
++   }
++
++   posix_spawn_file_actions_t file_actions;
++   ret = posix_spawn_file_actions_init(&file_actions);
++   if (ret) {
++      posix_spawnattr_destroy(&attr);
++      proxy_log("failed to posix_spawn %s: %s", exec_path, strerror(ret));
++      return -1;
++   }
++
++   ret = posix_spawnattr_setflags(
++      &attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP);
++   if (!ret)
++      ret = posix_spawnattr_setpgroup(&attr, 0);
++
++   /* inheriting a closed descriptor fails the spawn */
++   const int fds[] = { STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO, remote_fd };
++   for (uint32_t i = 0; i < ARRAY_SIZE(fds) && !ret; i++) {
++      if (fds[i] == remote_fd || fcntl(fds[i], F_GETFD) >= 0)
++         ret = posix_spawn_file_actions_addinherit_np(&file_actions, fds[i]);
++   }
++
++   pid_t pid = -1;
++   if (!ret) {
++      ret = posix_spawn(&pid, exec_path, &file_actions, &attr, argv,
++                        *_NSGetEnviron());
++   }
++
++   posix_spawn_file_actions_destroy(&file_actions);
++   posix_spawnattr_destroy(&attr);
++
++   if (ret) {
++      proxy_log("failed to posix_spawn %s: %s", exec_path, strerror(ret));
++      return -1;
++   }
++
++   return pid;
++}
++
++#endif /* __APPLE__ */
++
+ static bool
+ proxy_server_fork(struct proxy_server *srv)
+ {
+@@ -55,7 +117,31 @@ proxy_server_fork(struct proxy_server *srv)
+    const int client_fd = socket_fds[0];
+    const int remote_fd = socket_fds[1];
+ 
+-   pid_t pid = fork();
++   char fd_str[16];
++   snprintf(fd_str, sizeof(fd_str), "%d", remote_fd);
++
++   /* for devenv without installing server */
++   char *const server_path = getenv("RENDER_SERVER_EXEC_PATH");
++   char *const argv[] = {
++      server_path ? server_path : RENDER_SERVER_EXEC_PATH,
++      "--socket-fd",
++      fd_str,
++      NULL,
++   };
++
++#ifdef __APPLE__
++   const pid_t pid = proxy_server_spawn(argv[0], argv, remote_fd);
++   if (pid < 0) {
++      close(client_fd);
++      close(remote_fd);
++      return false;
++   }
++
++   srv->pid = pid;
++   srv->client_fd = client_fd;
++   close(remote_fd);
++#else
++   const pid_t pid = fork();
+    if (pid < 0) {
+       proxy_log("failed to fork proxy server");
+       close(client_fd);
+@@ -73,23 +159,13 @@ proxy_server_fork(struct proxy_server *srv)
+       /* do not receive signals from terminal */
+       setpgid(0, 0);
+ 
+-      char fd_str[16];
+-      snprintf(fd_str, sizeof(fd_str), "%d", remote_fd);
+-
+-      /* for devenv without installing server */
+-      char *const server_path = getenv("RENDER_SERVER_EXEC_PATH");
+-      char *const argv[] = {
+-         server_path ? server_path : RENDER_SERVER_EXEC_PATH,
+-         "--socket-fd",
+-         fd_str,
+-         NULL,
+-      };
+       execv(argv[0], argv);
+ 
+       proxy_log("failed to exec %s: %s", argv[0], strerror(errno));
+       close(remote_fd);
+       exit(-1);
+    }
++#endif
+ 
+    return true;
+ }

@@ -7,15 +7,13 @@
 {
   lib,
   stdenv,
-  fetchFromGitHub,
+  fetchFromGitLab,
   buildPackages,
   meson,
   ninja,
   pkg-config,
-  vulkan-headers,
   vulkan-loader,
   vulkan-tools,
-  libepoxy,
   callPackage,
   makeWrapper,
   moltenvk,
@@ -30,29 +28,35 @@ let
     moltenvk = "${moltenvk}/share/vulkan/icd.d/MoltenVK_icd.json";
   };
 
-  # UTM's virglrenderer (its macOS port), built for Venus alone: no window system for virgl,
-  # whose sources still compile against libepoxy's headers.
+  # virglrenderer, built for Venus alone, on the Vulkan loader it loads at run time.
   virglrenderer = stdenv.mkDerivation {
     pname = "virglrenderer";
-    version = "1.3.0-utm-2026-11-10";
+    version = "1.3.0-unstable-2026-12-01";
 
-    src = fetchFromGitHub {
-      owner = "utmapp";
+    src = fetchFromGitLab {
+      domain = "gitlab.freedesktop.org";
+      owner = "virgl";
       repo = "virglrenderer";
-      rev = "dd0652b13e589c4c124ea79123a3adcd85173f4f";
-      hash = "sha256-aeG65V8KwSsy2dnxJ87f6dAXHBzmJNBXNoSEsumgpqg=";
+      rev = "7b0f9d6ad3a8aca067f086fd9999a37a167d3a6e";
+      hash = "sha256-HMfT9q/Ka4PsNnEF1FEHqaNZfZExeXWUeVw9vwLhxR4=";
     };
 
-    # Venus importing the shm blobs it shares as dma-bufs, on memory types host memory can
-    # back; and the threads a guest waits on at user-interactive QoS.
+    # The render server spawned without the VMM's descriptors, and a dead worker's fences
+    # retired, on macOS; the guest's dma-buf, DRM format modifier and foreign queue family
+    # extensions emulated on host memory; and the threads a guest waits on at user-interactive
+    # QoS.
     patches = [
-      ./virglrenderer-venus-shm-import.patch
-      ./virglrenderer-venus-host-import-type.patch
-      ./virglrenderer-ring-priority.patch
+      ./virglrenderer-proxy-fences.patch
+      ./virglrenderer-proxy-spawn.patch
+      ./virglrenderer-venus-emulation.patch
       ./virglrenderer-latency-qos.patch
     ];
 
+    # Venus's protocol as the Meson subproject its wrap names, and the Vulkan loader, which
+    # Venus loads at run time, by its store path.
     postPatch = ''
+      cp -r ${callPackage ./venus-protocol.nix { }} subprojects/venus-protocol-1.1.3
+      chmod -R u+w subprojects/venus-protocol-1.1.3
       substituteInPlace src/venus/vkr_library.c \
         --replace-fail '"libvulkan.dylib"' '"${lib.getLib vulkan-loader}/lib/libvulkan.dylib"'
     '';
@@ -67,17 +71,11 @@ let
         ps.mako
       ]))
     ];
-    buildInputs = [
-      libepoxy
-      vulkan-headers
-      vulkan-loader
-    ];
-
     # Optimised, without assertions.
     mesonBuildType = "release";
 
     mesonFlags = [
-      (lib.mesonOption "platforms" "")
+      (lib.mesonBool "vrend" false)
       (lib.mesonBool "venus" true)
     ];
 

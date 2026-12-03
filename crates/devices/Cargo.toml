@@ -9,7 +9,7 @@ workspace = true
 
 [features]
 # `gpu::Venus`, the device's renderer over rutabaga_gfx and virglrenderer; needs virglrenderer
-# and libepoxy through pkg-config.
+# through pkg-config.
 gpu = ["dep:rutabaga_gfx"]
 
 [dependencies]

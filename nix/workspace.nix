@@ -26,7 +26,6 @@ let
     buildInputs = lib.optionals hostPlatform.isDarwin [
       pkgs.apple-sdk_27
       gpu.virglrenderer
-      pkgs.libepoxy
     ];
   };
   args = commonArgs // {
