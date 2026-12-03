@@ -130,8 +130,9 @@ impl GpuDevice {
         let displays = (0..screens.count())
             .map(|index| screens.size(index))
             .collect();
+        // virglrenderer's proxy reports its failures, a dead worker's among them, at info.
         if log::set_logger(&RendererLog).is_ok() {
-            log::set_max_level(log::LevelFilter::Warn);
+            log::set_max_level(log::LevelFilter::Info);
         }
         // The device's queue runs at user-interactive quality of service: it carries each
         // request to the renderer and each answer back.
