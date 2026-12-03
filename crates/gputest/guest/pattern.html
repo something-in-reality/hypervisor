@@ -1,6 +1,7 @@
 <!doctype html>
 <!-- The test pattern (gputest's `pattern`) over the whole page, one canvas pixel to a device
-     pixel, drawn again every frame so the compositor keeps flushing frames. -->
+     pixel, drawn again every frame for 5 s after each layout, so the compositor flushes frames
+     for a snapshot, and then left still, so the GPU rests. -->
 <html>
 <body style="margin: 0; overflow: hidden; background: #000">
 <canvas id="c" style="display: block"></canvas>
@@ -19,10 +20,14 @@ function layout() {
     d[i] = x & 255; d[i + 1] = y & 255; d[i + 2] = ((x >> 8) & 15) | (((y >> 8) & 15) << 4); d[i + 3] = 255;
   }
   document.title = `pattern ${w}x${h} at ${devicePixelRatio}`;
+  const until = performance.now() + 5000;
+  (function frame(now) {
+    context.putImageData(image, 0, 0);
+    if (!(now > until)) requestAnimationFrame(frame);
+  })();
 }
 addEventListener("resize", layout);
 layout();
-(function frame() { context.putImageData(image, 0, 0); requestAnimationFrame(frame); })();
 </script>
 </body>
 </html>

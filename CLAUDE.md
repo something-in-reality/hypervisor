@@ -308,6 +308,9 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   `.#gputest-image`; each run starts the guest from a clone of it, offscreen
   (`HYPERVISOR_TEST_SCREEN`), under the Mac's lock, and stops it by its own pid. Firefox's frames
   are kept on dev in `$TMPDIR/gputest-frames/`.
+- The Mac's GPU also draws the owner's screens: the pattern page draws for 5 s after each layout
+  and then rests, deqp-runner runs two tests at a time, and runs on the Mac go through the
+  coordinator, each under 30 s with two minutes between; long suites only while the owner is away.
 
 ## Build and test
 

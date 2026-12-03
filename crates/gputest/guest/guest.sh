@@ -8,7 +8,8 @@
 #   fullscreen               the focused window full screen
 #   title                    the focused window's title, once it has been the same for 0.6 s
 #   upload                   the GL upload test
-#   deqp <suite>             deqp-runner's suite <suite>.toml; its unexpected results
+#   deqp <suite>             deqp-runner's suite <suite>.toml, two at a time (the Mac's GPU is
+#                            also its screen's); its unexpected results
 #
 # GPUTEST_ENV, `VAR=value` words, is the environment of every program the actions start.
 set -eu
@@ -49,7 +50,7 @@ EOF
   upload) env ${GPUTEST_ENV:-} gputest-upload ;;
   deqp)
     rm -rf $D/deqp
-    env ${GPUTEST_ENV:-} deqp-runner suite --suite "$D/$2.toml" --output $D/deqp --jobs "$(nproc)" >$D/deqp.log 2>&1 || true
+    env ${GPUTEST_ENV:-} deqp-runner suite --suite "$D/$2.toml" --output $D/deqp --jobs 2 >$D/deqp.log 2>&1 || true
     grep -E '^(Pass|Fail|Crash|Skip|Flake|Warn|Missing|ExpectedFail|UnexpectedPass|UnexpectedImprovement|Timeout)[a-zA-Z()]*:' $D/deqp.log | tr '\n' ' '; echo
     cat $D/deqp/failures.csv 2>/dev/null || { tail -n 5 $D/deqp.log; exit 1; } ;;
 esac
