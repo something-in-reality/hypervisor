@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Something in Reality <dylanphillips0000@gmail.com>
+Date: Thu, 3 Dec 2026 20:07:54 +1100
+Subject: [PATCH] wsi/wayland: Prefer a feedback tranche with explicit
+ modifiers over a blit
+
+A surface's dma-buf feedback may offer the swapchain's format first in a
+tranche with the implicit modifier alone: a compositor's scanout tranche on
+a KMS device without modifiers, such as virtio-gpu. The swapchain then has
+no modifiers and asks for legacy scanout images, which a driver that can't
+allocate them (Venus) presents through a blit of every frame into a linear
+buffer, although a later tranche or the display offers explicit modifiers
+it can render to directly.
+
+For such a driver, take the first tranche that offers the format with
+explicit modifiers, then the display's list as before. The check for a
+suboptimal swapchain picks its tranche the same way, so it compares the
+modifiers a new swapchain would get.
+
+The blit's buffer has a row pitch of the width rounded up to 256 bytes.
+A compositor on zink imports it as a linear image, whose row pitch is the
+host driver's; where the two differ (KosmicKrisp aligns to 16 bytes) each
+row is drawn further along than the last.
+---
+ src/vulkan/wsi/wsi_common_wayland.c | 17 ++++++++++++-----
+ 1 file changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_wayland.c
+index 8a1e86f..3bba901 100644
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -2357,20 +2357,27 @@ static struct wsi_wl_format *
+ pick_format_from_surface_dmabuf_feedback(struct wsi_wl_surface *wsi_wl_surface,
+                                          VkFormat vk_format)
+ {
+-   struct wsi_wl_format *f = NULL;
++   const struct wsi_device *wsi = wsi_wl_surface->display->wsi_wl->wsi;
+ 
+    /* If the main_device was not advertised, we don't have valid feedback */
+    if (wsi_wl_surface->dmabuf_feedback.main_device == 0)
+       return NULL;
+ 
++   /* A tranche may offer the format with the implicit modifier alone, as a
++    * scanout tranche does on a KMS device without modifiers. A driver that
++    * can't allocate scanout images presents those through a blit of every
++    * frame, so it takes the first tranche with explicit modifiers instead.
++    */
++   bool needs_modifiers = wsi->supports_modifiers && !wsi->supports_scanout;
++
+    util_dynarray_foreach(&wsi_wl_surface->dmabuf_feedback.tranches,
+                          struct dmabuf_feedback_tranche, tranche) {
+-      f = find_format(&tranche->formats, vk_format);
+-      if (f)
+-         break;
++      struct wsi_wl_format *f = find_format(&tranche->formats, vk_format);
++      if (f && (!needs_modifiers || u_vector_length(&f->modifiers) > 0))
++         return f;
+    }
+ 
+-   return f;
++   return NULL;
+ }
+ 
+ static void

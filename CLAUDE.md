@@ -277,13 +277,15 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   The guest's OpenGL is zink on it. The guest module's Mesa (`nix/mesa.nix`) names zink for such
   a device and turns off zink's host image copies there:
   under Venus they are a CPU copy on the worker's ring thread, and a staging buffer is memory the
-  Mac's GPU copies from. It is Mesa 26.3 with Mesa MR 43621: niri offers a fullscreen surface
-  its scanout formats first, which on virtio-gpu carry no modifier, and without the MR Mesa's
+  Mac's GPU copies from. It is Mesa 26.3 with a patch to its Wayland WSI
+  (`nix/mesa-wsi-wayland-explicit-modifiers.patch`): niri offers a fullscreen surface
+  its scanout formats first, which on virtio-gpu carry no modifier, and without the patch Mesa's
   WSI then presents a copy of each image in a buffer whose row pitch (the width rounded up to
   256 bytes) is not the one niri's zink imports it with (16 on Metal), so each row is drawn
-  further along than the last. With it the swapchain takes the next list, linear, and presents
-  its images themselves. The Mac's render server runs a worker process per context on KosmicKrisp
-  (`nix/kosmickrisp.nix`: Mesa main and `nix/kosmickrisp/`), so a driver fault ends one context.
+  further along than the last. With it a driver that presents such images by a copy takes the
+  first tranche with explicit modifiers, linear, and presents its images themselves. The Mac's
+  render server runs a worker process per context on KosmicKrisp (`nix/kosmickrisp.nix`: Mesa
+  main and `nix/kosmickrisp/`), so a driver fault ends one context.
 
 ## GPU tests
 
@@ -311,7 +313,7 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   - `firefox-windowed-<width>`, `firefox-fullscreen`: Firefox draws `guest/pattern.html`, a
     pattern whose every pixel names its own place, and the display's snapshot must hold it
     exactly (`pattern::find`). niri offers a full-screen window its scanout tranche first, whose
-    formats carry no modifier: without Mesa MR 43621 its swapchain takes Venus's prime blit,
+    formats carry no modifier: without the WSI patch its swapchain takes Venus's prime blit,
     whose row pitch is not the one niri imports (see "Display"); a windowed one has modifier 0
     and the linear path. Full screen at 3600 pixels is the case the prime blit broke;
   - `rate-<work>`: a workload full screen, Firefox in kiosk mode on `guest/pages/<work>.html`
@@ -342,7 +344,7 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   (`VK_DRIVER_FILES=<a KosmicKrisp build's ICD file>`), so a driver change is judged without a
   new app. `--only <prefix>` runs some checks; `--keep` leaves the guest up for the next run.
 - `gputest accept` is the gate's own acceptance, in one boot: the Firefox checks with nixpkgs'
-  stock Venus driver, without MR 43621
+  stock Venus driver, without the WSI patch
   (`VK_DRIVER_FILES=/etc/mesa-stock/share/vulkan/icd.d/virtio_icd.aarch64.json`), where
   `firefox-fullscreen` must fail, then with the image's, where all must pass.
 - What runs the checks is a guest image and a scratch app. `--image` is a flake output (default

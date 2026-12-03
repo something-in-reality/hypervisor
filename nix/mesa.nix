@@ -37,8 +37,7 @@
     patches = old.patches ++ [
       ./mesa-loader-venus-zink.patch
       ./mesa-zink-venus-staging-upload.patch
-      # Mesa MR 43621.
-      ./mesa-wsi-wayland-modifier-tranches.patch
+      ./mesa-wsi-wayland-explicit-modifiers.patch
     ];
     # The cross tools are the Asahi and Panfrost compilers, whose drivers this build leaves out.
     mesonFlags = lib.filter (flag: !(lib.hasPrefix "-Dtools=" flag)) old.mesonFlags ++ [

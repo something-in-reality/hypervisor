@@ -125,7 +125,7 @@ const FIREFOX: [&str; 3] = [CHANGE[3], CHANGE[4], CHANGE[5]];
 /// The seconds of a rate's window of presented frames.
 const WINDOW: f64 = 5.0;
 
-/// nixpkgs' Venus driver, whose WSI is without the image's fix (Mesa MR 43621).
+/// nixpkgs' Venus driver, whose WSI is without the image's patch.
 const STOCK_WSI: &str =
     "VK_DRIVER_FILES=/etc/mesa-stock/share/vulkan/icd.d/virtio_icd.aarch64.json";
 
