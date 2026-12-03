@@ -15,8 +15,4 @@ gpu = ["dep:rutabaga_gfx"]
 [dependencies]
 thiserror = { workspace = true }
 zerocopy = { version = "0.8", features = ["derive"] }
-# libkrun's rutabaga_gfx: blob resources on macOS as host pointers (`map_ptr`).
-rutabaga_gfx = { package = "krun-rutabaga-gfx", version = "=0.1.0-1.19.8", features = [
-    "virgl_renderer",
-    "virgl_renderer_next",
-], optional = true }
+rutabaga_gfx = { version = "0.1.90", features = ["virgl_renderer"], optional = true }

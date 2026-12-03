@@ -2,7 +2,7 @@
 
 use rutabaga_gfx::{
     RUTABAGA_CAPSET_VENUS, ResourceCreateBlob, Rutabaga, RutabagaBuilder, RutabagaComponentType,
-    RutabagaFence, RutabagaFenceHandler, RutabagaIovec, VirglRendererFlags,
+    RutabagaFence, RutabagaFenceHandler, RutabagaIovec,
 };
 
 use super::{CreateBlob, Fence, Refused, Region, Renderer, Ring};
@@ -26,19 +26,13 @@ impl Venus {
                 fence_id: f.fence_id,
             });
         });
-        let flags = VirglRendererFlags::new()
-            .use_virgl(false)
-            .use_venus(true)
-            .use_render_server(true)
-            .use_thread_sync(true)
-            .use_async_fence_cb(true);
-        RutabagaBuilder::new(
-            RutabagaComponentType::VirglRenderer,
-            i32::from(flags) as u32,
-            1 << RUTABAGA_CAPSET_VENUS,
-        )
-        .build(handler, None)
-        .map(Venus)
+        // The builder asks virglrenderer for its sync thread and for fences as they signal, and
+        // for Venus alone, as the one capset named.
+        RutabagaBuilder::new(1 << RUTABAGA_CAPSET_VENUS, handler)
+            .set_default_component(RutabagaComponentType::VirglRenderer)
+            .set_use_render_server(true)
+            .build()
+            .map(Venus)
         .map_err(|error| Error::Gpu(format!("rutabaga: {error}")))
     }
 }
@@ -141,7 +135,10 @@ impl Renderer for Venus {
     /// as descriptors, which this device does not map.
     #[cfg(target_os = "macos")]
     fn map(&mut self, resource_id: u32) -> Result<u64, Refused> {
-        self.0.map_ptr(resource_id).map_err(|_| Refused)
+        self.0
+            .map(resource_id)
+            .map(|mapping| mapping.ptr)
+            .map_err(|_| Refused)
     }
 
     #[cfg(not(target_os = "macos"))]
