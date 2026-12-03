@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use hypervisor_core::config::{self, Bytes, Config, Hardware, Host};
+use hypervisor_core::display;
 use hypervisor_core::memory;
 use hypervisor_core::plan::{self, Running, Stamp};
 use hypervisor_core::protocol::{self, ToGuest, ToHost};
@@ -122,7 +123,10 @@ struct Ticks {
     /// The configuration's USB disks, each attached or with why it is not.
     usb: Vec<(config::Usb, Result<vz::UsbDisk, String>)>,
     mount: home::Mount,
-    /// The guest session's clipboard; none outside the login session.
+    /// Whether the guest is on a test screen (`display::scratch`): it has no clipboard, and its
+    /// notifications are not shown.
+    scratch: bool,
+    /// The guest session's clipboard; none for a scratch guest or outside the login session.
     clipboard: Option<Clipboard>,
     /// The wall clock at the last exchange with the agent.
     exchanged: SystemTime,
@@ -368,11 +372,20 @@ fn guest(
         });
         link
     });
+    let scratch = display::scratch(&std::env::var("HYPERVISOR_TEST_SCREEN").unwrap_or_default());
+    if scratch {
+        eprintln!("a scratch guest: the clipboard is off and notifications are not shown");
+    }
     let ticks = Ticks {
-        clipboard: Clipboard::new(&guest.home).or_else(|| {
-            eprintln!("no pasteboard outside the login session: the clipboard is off");
+        scratch,
+        clipboard: if scratch {
             None
-        }),
+        } else {
+            Clipboard::new(&guest.home).or_else(|| {
+                eprintln!("no pasteboard outside the login session: the clipboard is off");
+                None
+            })
+        },
         machine: machine.clone(),
         agent: None,
         smb: smb.clone(),
@@ -542,8 +555,8 @@ impl Ticks {
     }
 
     /// Brings the guest's agent up to date (`Agent::exchange`) and returns whether it answered.
-    /// The guest's notifications are shown on the Mac. An agent that fails a request is
-    /// disconnected, and the next tick connects again.
+    /// The guest's notifications are shown on the Mac, a scratch guest's only logged. An agent
+    /// that fails a request is disconnected, and the next tick connects again.
     fn exchange(&mut self) -> bool {
         let now = SystemTime::now();
         let slept = agent::slept(self.exchanged, now, TICK);
@@ -555,7 +568,9 @@ impl Ticks {
             Ok(notifications) => {
                 for notification in &notifications {
                     eprintln!("notification from `{}`", notification.app);
-                    vz::notify(notification);
+                    if !self.scratch {
+                        vz::notify(notification);
+                    }
                 }
                 true
             }

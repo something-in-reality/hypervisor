@@ -8,6 +8,14 @@ pub mod offscreen;
 mod replay;
 pub mod snapshot;
 
+/// Whether `test_screen`, the value of `HYPERVISOR_TEST_SCREEN`, names a test screen: `built-in`,
+/// the Mac's built-in panel alone, or an offscreen display ([`offscreen::mode`]). A guest on a
+/// test screen is a scratch guest, which takes nothing of the owner's session: not the focus, no
+/// input before a click, no clipboard, and its notifications are not shown.
+pub fn scratch(test_screen: &str) -> bool {
+    test_screen == "built-in" || offscreen::mode(test_screen).is_some()
+}
+
 /// The guest's mode on a Mac screen, in pixels: the grid that reaches the panel resampled at most
 /// once.
 ///
@@ -432,6 +440,17 @@ pub fn recording(text: &str) -> Vec<(f64, Event)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_guest_on_a_test_screen_is_a_scratch_guest() {
+        assert!(scratch("built-in"));
+        assert!(scratch("offscreen"));
+        assert!(scratch("offscreen:1366x768@60"));
+        // The owner's guests: the variable unset, or a value that names no test screen.
+        assert!(!scratch(""));
+        assert!(!scratch("offscreen:0x0@0"));
+        assert!(!scratch("external"));
+    }
 
     #[test]
     fn mode_is_native_where_the_backing_store_is_a_whole_multiple() {

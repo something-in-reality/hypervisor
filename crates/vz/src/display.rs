@@ -198,7 +198,7 @@ pub fn run<T: Send + 'static>(
     // (`HYPERVISOR_TEST_SCREEN=offscreen[:<width>x<height>@<hz>]`) have no window at all.
     let test_screen = std::env::var("HYPERVISOR_TEST_SCREEN").unwrap_or_default();
     let offscreen = offscreen_mode(&test_screen);
-    let scratch = test_screen == "built-in" || offscreen.is_some();
+    let scratch = hypervisor_core::display::scratch(&test_screen);
     let built_in = macs
         .iter()
         .find(|mac| CGDisplayIsBuiltin(screen_number(mac)));
