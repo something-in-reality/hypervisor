@@ -2,7 +2,7 @@
 
 use rutabaga_gfx::{
     RUTABAGA_CAPSET_VENUS, ResourceCreateBlob, Rutabaga, RutabagaBuilder, RutabagaComponentType,
-    RutabagaFence, RutabagaFenceHandler, RutabagaIovec,
+    RutabagaError, RutabagaFence, RutabagaFenceHandler, RutabagaIovec,
 };
 
 use super::{CreateBlob, Fence, Refused, Region, Renderer, Ring};
@@ -37,6 +37,12 @@ impl Venus {
     }
 }
 
+/// Logs the renderer's error and refuses the call.
+fn refused(error: RutabagaError) -> Refused {
+    eprintln!("gpu: renderer: {error}");
+    Refused
+}
+
 fn iovecs(regions: Vec<Region>) -> Vec<RutabagaIovec> {
     regions
         .into_iter()
@@ -53,27 +59,27 @@ impl Renderer for Venus {
     }
 
     fn capset_info(&self, index: u32) -> Result<(u32, u32, u32), Refused> {
-        self.0.get_capset_info(index).map_err(|_| Refused)
+        self.0.get_capset_info(index).map_err(refused)
     }
 
     fn capset(&self, id: u32, version: u32) -> Result<Vec<u8>, Refused> {
-        self.0.get_capset(id, version).map_err(|_| Refused)
+        self.0.get_capset(id, version).map_err(refused)
     }
 
     fn create_context(&mut self, ctx_id: u32, init: u32, name: &str) -> Result<(), Refused> {
         self.0
             .create_context(ctx_id, init, Some(name))
-            .map_err(|_| Refused)
+            .map_err(refused)
     }
 
     fn destroy_context(&mut self, ctx_id: u32) -> Result<(), Refused> {
-        self.0.destroy_context(ctx_id).map_err(|_| Refused)
+        self.0.destroy_context(ctx_id).map_err(refused)
     }
 
     fn submit(&mut self, ctx_id: u32, commands: &mut [u8], fences: &[u64]) -> Result<(), Refused> {
         self.0
             .submit_command(ctx_id, commands, fences)
-            .map_err(|_| Refused)
+            .map_err(refused)
     }
 
     fn create_fence(&mut self, fence: Fence) -> Result<(), Refused> {
@@ -84,7 +90,7 @@ impl Renderer for Venus {
                 ctx_id: fence.ring.ctx_id,
                 ring_idx: fence.ring.ring_idx,
             })
-            .map_err(|_| Refused)
+            .map_err(refused)
     }
 
     fn create_blob(
@@ -102,33 +108,33 @@ impl Renderer for Venus {
         };
         self.0
             .resource_create_blob(ctx_id, resource_id, blob, backing.map(iovecs), None)
-            .map_err(|_| Refused)
+            .map_err(refused)
     }
 
     fn unref(&mut self, resource_id: u32) -> Result<(), Refused> {
-        self.0.unref_resource(resource_id).map_err(|_| Refused)
+        self.0.unref_resource(resource_id).map_err(refused)
     }
 
     fn attach_backing(&mut self, resource_id: u32, backing: Vec<Region>) -> Result<(), Refused> {
         self.0
             .attach_backing(resource_id, iovecs(backing))
-            .map_err(|_| Refused)
+            .map_err(refused)
     }
 
     fn detach_backing(&mut self, resource_id: u32) -> Result<(), Refused> {
-        self.0.detach_backing(resource_id).map_err(|_| Refused)
+        self.0.detach_backing(resource_id).map_err(refused)
     }
 
     fn attach(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Refused> {
         self.0
             .context_attach_resource(ctx_id, resource_id)
-            .map_err(|_| Refused)
+            .map_err(refused)
     }
 
     fn detach(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Refused> {
         self.0
             .context_detach_resource(ctx_id, resource_id)
-            .map_err(|_| Refused)
+            .map_err(refused)
     }
 
     /// Where virglrenderer maps the shm behind a blob's Vulkan memory on the Mac; elsewhere blobs
@@ -138,7 +144,7 @@ impl Renderer for Venus {
         self.0
             .map(resource_id)
             .map(|mapping| mapping.ptr)
-            .map_err(|_| Refused)
+            .map_err(refused)
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -147,7 +153,7 @@ impl Renderer for Venus {
     }
 
     fn map_info(&mut self, resource_id: u32) -> Result<u32, Refused> {
-        self.0.map_info(resource_id).map_err(|_| Refused)
+        self.0.map_info(resource_id).map_err(refused)
     }
 }
 
