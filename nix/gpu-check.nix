@@ -1,12 +1,16 @@
-# `gpu-check`: small Vulkan programs, run on the Mac's KosmicKrisp with no guest, each of which
-# draws to a target, reads it back and exits 0 when its pixels are right.
+# `gpu-check`: programs run on the Mac's KosmicKrisp with no guest, each of which exits 0 when
+# what it checks is right.
 #
 # ./gpu-check/unroll.c: flat shading with last-vertex provoking from one index range, across a
 # write to the index buffer and a change of vertex offset: the driver's unrolled index ranges.
 #
+# `devices-test`, the `devices` crate's tests: a Venus context in the render server, and the
+# fences of a worker that is killed.
+#
 # `VK_DRIVER_FILES` names another build of the driver.
 {
   callPackage,
+  devices-test,
   glslang,
   lib,
   stdenv,
@@ -41,5 +45,7 @@ writeShellApplication {
   text = ''
     export VK_DRIVER_FILES=''${VK_DRIVER_FILES:-$GPU_CHECK_DRIVER}
     ${lib.getExe' checks "unroll"}
+    venus=$(${lib.getExe devices-test} venus 2>&1) || { echo "$venus"; exit 1; }
+    echo "a dead worker's fences retire: pass"
   '';
 }

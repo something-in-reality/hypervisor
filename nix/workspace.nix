@@ -75,8 +75,26 @@ let
     inherit lib pkgs;
     hypervisor = binary "hypervisor";
   };
+  # The `devices` crate's tests as a program, for the one that runs the Mac's render server.
+  devices-test = craneLib.mkCargoDerivation (
+    args
+    // {
+      pname = "hypervisor-devices-test";
+      nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.jq ];
+      buildPhaseCargoCommand = ''
+        cargo test --profile release --locked -p hypervisor-devices --features gpu --no-run \
+          --message-format json-render-diagnostics > test.json
+      '';
+      doInstallCargoArtifacts = false;
+      installPhaseCommand = ''
+        install -D "$(jq -r 'select(.profile.test == true) | .executable' test.json)" \
+          $out/bin/hypervisor-devices-test
+      '';
+      meta.mainProgram = "hypervisor-devices-test";
+    }
+  );
   # The Mac's native GPU checks without a guest, which gputest builds and then runs.
-  gpu-check = pkgs.callPackage ./gpu-check.nix { };
+  gpu-check = pkgs.callPackage ./gpu-check.nix { inherit devices-test; };
   gpu-replay = pkgs.callPackage ./gpu-replay.nix { };
 in
 {

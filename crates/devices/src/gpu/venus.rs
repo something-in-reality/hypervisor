@@ -150,3 +150,79 @@ impl Renderer for Venus {
         self.0.map_info(resource_id).map_err(|_| Refused)
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use rutabaga_gfx::RUTABAGA_CAPSET_VENUS;
+
+    use super::Venus;
+    use crate::gpu::{Fence, Renderer, Ring};
+
+    /// The one child process of `parent`.
+    fn child(parent: u32) -> u32 {
+        let output = Command::new("/usr/bin/pgrep")
+            .args(["-P", &parent.to_string()])
+            .output()
+            .unwrap();
+        let children: Vec<u32> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        assert_eq!(children.len(), 1, "children of {parent}: {children:?}");
+        children[0]
+    }
+
+    fn signal(name: &str, pid: u32) {
+        let status = Command::new("/bin/kill")
+            .args([name, &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    /// The render server and a context's worker: Venus's capset, a fence the worker retires
+    /// across processes, and the fences of a worker that dies. A fence a stopped worker holds
+    /// retires within a second of the worker's death, and one created after it retires or is
+    /// refused: no request waits for a dead worker.
+    #[test]
+    fn a_dead_workers_fences_retire() {
+        let (sender, fences) = mpsc::channel();
+        let mut venus = Venus::new(move |fence: Fence| sender.send(fence).unwrap()).unwrap();
+
+        assert_eq!(venus.capsets(), 1);
+        let (id, version, size) = venus.capset_info(0).unwrap();
+        assert_eq!(id, RUTABAGA_CAPSET_VENUS);
+        assert_eq!(venus.capset(id, version).unwrap().len(), size as usize);
+
+        let ring = Ring {
+            ctx_id: 1,
+            ring_idx: 0,
+        };
+        let fence = |fence_id| Fence { ring, fence_id };
+        let retired = |within| {
+            fences
+                .recv_timeout(Duration::from_millis(within))
+                .map(|fence| (fence.ring, fence.fence_id))
+        };
+        venus.create_context(ring.ctx_id, id, "test").unwrap();
+        let worker = child(child(std::process::id()));
+
+        venus.create_fence(fence(7)).unwrap();
+        assert_eq!(retired(10_000), Ok((ring, 7)));
+
+        signal("-STOP", worker);
+        venus.create_fence(fence(8)).unwrap();
+        assert!(retired(300).is_err());
+        signal("-KILL", worker);
+        assert_eq!(retired(1000), Ok((ring, 8)));
+
+        if venus.create_fence(fence(9)).is_ok() {
+            assert_eq!(retired(1000), Ok((ring, 9)));
+        }
+    }
+}
