@@ -436,6 +436,17 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   The replay measures what the driver spends on passes and submits, on the CPU and as the GPU's
   fixed cost of a pass. A page's cost on the GPU is measured in a guest, with the timer and
   `macmon` (GPU frequency, use and power).
+- gputest's heavy page is bound by the GPU (measured in a guest, M3 Pro, 3600x2338, 2026-12-04):
+  43 to 46 frames/s with the GPU at its highest clock and 12 W, about 20 ms of GPU time a frame.
+  WebRender's frame is one commit of about 200 render passes and 86 texture copies that takes
+  16.7 ms: for each of the 20 cards on screen with a backdrop filter, two to four copies of
+  the tiles under it, five passes on 2048x2048 render-task targets (0.6 ms together), and the
+  tiles' passes begun again with their contents loaded. The 64 canvases are another commit of
+  65 passes (2.2 ms) and 25 commits of one pass. At 25 to 29 µs a pass before it draws, the
+  frame's 290 passes cost 7.3 to 8.4 ms, a 120 Hz refresh's whole time, on any driver that
+  gives each of them a Metal pass; none follows another on the same target. A native
+  `WKWebView` (WebKit, a different renderer) shows the same page at 52 rising to 73 frames/s
+  with the GPU as busy, at 6 to 9 W.
 - `nix run .#gpu-check`, on the Mac with no guest: `nix/gpu-check/unroll.c` draws three
   flat-shaded triangles with last-vertex provoking from one index range, across a copy into the
   index buffer and a change of vertex offset, reads the target back and exits 0 when each has its
