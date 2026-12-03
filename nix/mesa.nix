@@ -21,6 +21,7 @@
     patches = old.patches ++ [
       ./mesa-loader-venus-zink.patch
       ./mesa-zink-venus-staging-upload.patch
+      ./mesa-wsi-prime-linear-pitch.patch
     ];
     # The cross tools are the Asahi and Panfrost compilers, whose drivers this build leaves out.
     mesonFlags = lib.filter (flag: !(lib.hasPrefix "-Dtools=" flag)) old.mesonFlags ++ [

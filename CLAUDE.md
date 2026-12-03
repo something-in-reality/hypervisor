@@ -270,7 +270,10 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   The guest's OpenGL is zink on it. The guest module's Mesa (`nix/mesa.nix`) names zink for such
   a device and turns off zink's host image copies there:
   under Venus they are a CPU copy on the worker's ring thread, and a staging buffer is memory the
-  Mac's GPU copies from. The Mac's render server runs a worker process per context on KosmicKrisp
+  Mac's GPU copies from. A swapchain without a modifier list presents a copy of each image in a
+  dma-buf buffer, which the compositor's zink imports as a linear image; that Mesa lays the buffer
+  out with a linear image's row pitch on Metal, the width rounded up to 16 bytes, where Mesa's
+  256 draws each row further along than the last (Firefox at 3600 pixels wide). The Mac's render server runs a worker process per context on KosmicKrisp
   (`nix/kosmickrisp.nix`: Mesa main and `nix/kosmickrisp/`), so a driver fault ends one context.
 
 ## Build and test

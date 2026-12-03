@@ -1,0 +1,41 @@
+From bafd18a9f6f86a198eb21d87584e054f783ec716 Mon Sep 17 00:00:00 2001
+From: Something in Reality <dylanphillips0000@gmail.com>
+Date: Thu, 3 Dec 2026 12:13:54 +1100
+Subject: [PATCH] wsi: lay prime blit buffers out with the linear pitch of the
+ host driver
+
+A swapchain on Venus without a modifier list presents through the prime
+path: each image is copied into a dma-buf backed buffer whose stride is the
+width rounded up to 256 bytes, sent to the compositor with
+DRM_FORMAT_MOD_INVALID. A compositor on a driver without
+VK_EXT_image_drm_format_modifier (zink on Venus on KosmicKrisp) imports it
+as a VK_IMAGE_TILING_LINEAR image, whose row pitch is the driver's own: the
+width rounded up to 16 bytes on Metal. At 3600 pixels the buffer has rows of
+14592 bytes and the image reads rows of 14400, so each row is drawn 48
+pixels further along than the last.
+
+Round the stride up to 16 bytes, the pitch of the importing image.
+---
+ src/vulkan/wsi/wsi_common_drm.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/vulkan/wsi/wsi_common_drm.c b/src/vulkan/wsi/wsi_common_drm.c
+index dbf65b2d423..5206d8eb00f 100644
+--- a/src/vulkan/wsi/wsi_common_drm.c
++++ b/src/vulkan/wsi/wsi_common_drm.c
+@@ -853,7 +853,11 @@ wsi_create_native_image_mem(const struct wsi_swapchain *chain,
+    return VK_SUCCESS;
+ }
+ 
+-#define WSI_PRIME_LINEAR_STRIDE_ALIGN 256
++/* The row pitch a linear image has on Metal for every format a swapchain uses. A
++ * compositor without VK_EXT_image_drm_format_modifier imports the buffer as a linear
++ * image, whose pitch the driver chooses, so the buffer has to be laid out the same way.
++ */
++#define WSI_PRIME_LINEAR_STRIDE_ALIGN 16
+ 
+ static VkResult
+ wsi_create_prime_image_mem(const struct wsi_swapchain *chain,
+-- 
+2.56.1
+
