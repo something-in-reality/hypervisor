@@ -468,6 +468,14 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   gives each of them a Metal pass; none follows another on the same target. A native
   `WKWebView` (WebKit, a different renderer) shows the same page at 52 rising to 73 frames/s
   with the GPU as busy, at 6 to 9 W.
+- gputest's text page misses a refresh where Firefox dispatches a frame callback late (measured
+  from its Wayland log, `WAYLAND_DEBUG=1`, the Mac otherwise idle, 2026-12-04): niri sends the
+  callbacks 8 ms apart by their own times, Firefox commits 1.8 ms after it dispatches one
+  (4.6 ms at the 99th percentile), and two to five times in 8 s it dispatches one 20 to 40 ms
+  after the one before. Through each such gap Firefox's main thread runs its own code, in no
+  system call (sampled each millisecond: 27 ms of CPU time in a gap of 25 ms), its Renderer
+  thread waits, the GPU is idle (a frame is 0.7 ms of its time), and no guest CPU is taken
+  away: a guest process that only reads the clock sees no gap over 1 ms.
 - gputest's webgl page is three passes over the whole 3600x2338 target a frame, all Firefox's
   (measured in a guest, 2026-12-04): the canvas's draw of 20,000 triangles with a depth
   attachment that is cleared and stored, the copy of the canvas into the buffer Firefox's
