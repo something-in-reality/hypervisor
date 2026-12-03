@@ -131,8 +131,8 @@ impl Renderer for Venus {
             .map_err(|_| Refused)
     }
 
-    /// virglrenderer's macOS export of host-visible Vulkan memory; elsewhere blobs are exported
-    /// as descriptors, which this device does not map.
+    /// Where virglrenderer maps the shm behind a blob's Vulkan memory on the Mac; elsewhere blobs
+    /// are exported as descriptors, which this device does not map.
     #[cfg(target_os = "macos")]
     fn map(&mut self, resource_id: u32) -> Result<u64, Refused> {
         self.0

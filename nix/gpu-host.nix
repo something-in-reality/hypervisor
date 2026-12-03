@@ -43,11 +43,9 @@ let
       hash = "sha256-aeG65V8KwSsy2dnxJ87f6dAXHBzmJNBXNoSEsumgpqg=";
     };
 
-    # The address of a resource's mapping, which the device maps into the guest; Venus
-    # importing the shm blobs it shares as dma-bufs, on memory types host memory can back; and
-    # the threads a guest waits on at user-interactive QoS.
+    # Venus importing the shm blobs it shares as dma-bufs, on memory types host memory can
+    # back; and the threads a guest waits on at user-interactive QoS.
     patches = [
-      ./virglrenderer.patch
       ./virglrenderer-venus-shm-import.patch
       ./virglrenderer-venus-host-import-type.patch
       ./virglrenderer-ring-priority.patch
