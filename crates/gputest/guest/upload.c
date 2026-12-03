@@ -1,7 +1,8 @@
 // upload: texture uploads with pixel-store parameters (row length, skipped pixels and rows,
 // alignment; from memory and from a pixel buffer; whole and sub-rectangles), read back and
 // compared, on surfaceless EGL. Widths 61 and 3600 have rows whose bytes are not a multiple of
-// 16 and of 256.
+// 16 and of 256. Before them it prints the driver's versions of OpenGL ES and of desktop OpenGL's
+// core profile.
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
@@ -20,6 +21,13 @@ int main(void) {
   EGLContext ctx = eglCreateContext(d, cfg, EGL_NO_CONTEXT, (EGLint[]){EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE});
   eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx);
   printf("renderer: %s\n", glGetString(GL_RENDERER));
+  printf("versions: %s", glGetString(GL_VERSION));
+  eglBindAPI(EGL_OPENGL_API);
+  EGLContext core = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, (EGLint[]){EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE});
+  if (core && eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, core)) printf("; OpenGL %s", glGetString(GL_VERSION));
+  puts("");
+  eglBindAPI(EGL_OPENGL_ES_API);
+  eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx);
   int fails = 0, cases = 0;
   static const int sizes[][2] = {{64, 64}, {61, 37}, {1024, 512}, {3600, 64}, {2048, 2048}};
   static const int rowlens[] = {0, 16, 100};   // added to the width; 0 = unset

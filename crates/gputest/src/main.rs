@@ -122,6 +122,10 @@ const CHANGE: [&str; 10] = [
 /// The Firefox checks, which the acceptance runs.
 const FIREFOX: [&str; 3] = [CHANGE[3], CHANGE[4], CHANGE[5]];
 
+/// The versions `upload` requires of the device's driver: zink's highest, which need the Mac
+/// driver's transform feedback and three-component texel buffers.
+const VERSIONS: [&str; 2] = ["OpenGL ES 3.2", "OpenGL 4.6"];
+
 /// The seconds of a rate's window of presented frames.
 const WINDOW: f64 = 5.0;
 
@@ -489,9 +493,16 @@ fn one(
                 .lines()
                 .find_map(|line| line.strip_prefix("renderer: "))
                 .unwrap_or("no renderer");
+            let versions = output
+                .lines()
+                .find_map(|line| line.strip_prefix("versions: "))
+                .unwrap_or("no versions");
             let device = summary(&output);
-            if renderer.contains("Venus") && device.ends_with(" 0 failed") {
-                return Ok((Verdict::Pass, format!("{device}; {renderer}")));
+            if renderer.contains("Venus")
+                && VERSIONS.iter().all(|version| versions.contains(version))
+                && device.ends_with(" 0 failed")
+            {
+                return Ok((Verdict::Pass, format!("{device}; {versions}; {renderer}")));
             }
             let first = output
                 .lines()
@@ -500,7 +511,7 @@ fn one(
             let software = summary(&upload(&["software"])?);
             Ok((
                 Verdict::Fail,
-                format!("{device}; {renderer}; llvmpipe: {software}; {first}"),
+                format!("{device}; {versions}; {renderer}; llvmpipe: {software}; {first}"),
             ))
         }
         "vk-copy" => {

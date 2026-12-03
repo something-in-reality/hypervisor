@@ -299,8 +299,9 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
     passes, wall ms a frame;
   - `upload`: `guest/upload.c`, 900 GL texture uploads (row length, skipped pixels and rows,
     alignment, from memory and a pixel buffer, whole and sub-rectangles; widths 61 and 3600, whose
-    rows are not a multiple of 16 and of 256 bytes), read back and compared, on zink and Venus; a
-    failure is run again on llvmpipe, whose result the row adds;
+    rows are not a multiple of 16 and of 256 bytes), read back and compared, on zink and Venus,
+    whose versions must be OpenGL ES 3.2 and, in the core profile, OpenGL 4.6; a failure is run
+    again on llvmpipe, whose result the row adds;
   - `scene-<name>`: `guest/scenes.c`, still scenes rendered offscreen and read back (glyphs
     uploaded into an atlas and drawn as text, blending, scissors and viewports, sRGB, a 4x
     resolve, a readback into a pixel buffer with a row length, mipmaps, a blur at 2/3 scale,
