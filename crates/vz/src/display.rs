@@ -11,6 +11,7 @@
 )]
 
 mod input;
+mod offscreen;
 mod presenter;
 mod record;
 mod snapshot;
@@ -20,6 +21,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use dispatch2::DispatchQueue;
+use hypervisor_core::display::offscreen::mode as offscreen_mode;
 use hypervisor_core::display::{Event, Refresh};
 use hypervisor_core::protocol::InputEvent;
 use hypervisor_devices::gpu::{Cursor, Display, Frame};
@@ -37,7 +39,7 @@ use objc2_quartz_core::CACurrentMediaTime;
 
 use input::InputView;
 pub use presenter::FrameBuffer;
-use presenter::Presenter;
+use presenter::{Presenter, Target};
 use window::{DisplayWindow, WindowDelegate, cover, display, screen_number};
 
 /// The guest's displays as the Mac shows them, which the GPU device presents into.
@@ -192,12 +194,39 @@ pub fn run<T: Send + 'static>(
     let mut screens = Vec::new();
     let macs = NSScreen::screens(mtm);
     // Scratch guests (`HYPERVISOR_TEST_SCREEN=built-in`) show on the Mac's built-in panel alone,
-    // and never take the focus from the owner's apps.
-    let scratch = std::env::var("HYPERVISOR_TEST_SCREEN").is_ok_and(|screen| screen == "built-in");
+    // and never take the focus from the owner's apps; offscreen ones
+    // (`HYPERVISOR_TEST_SCREEN=offscreen[:<width>x<height>@<hz>]`) have no window at all.
+    let test_screen = std::env::var("HYPERVISOR_TEST_SCREEN").unwrap_or_default();
+    let offscreen = offscreen_mode(&test_screen);
+    let scratch = test_screen == "built-in" || offscreen.is_some();
     let built_in = macs
         .iter()
         .find(|mac| CGDisplayIsBuiltin(screen_number(mac)));
     for index in 0..displays as usize {
+        if let Some(mode) = offscreen {
+            let size = Display {
+                pixels: mode.pixels,
+                millimetres: mode.millimetres(),
+                refresh: mode.refresh,
+            };
+            eprintln!(
+                "display {index} is offscreen, {}x{} pixels at {} Hz",
+                size.pixels.0, size.pixels.1, size.refresh
+            );
+            screens.push(Screen {
+                presenter: Presenter::new(
+                    index,
+                    Target::Offscreen {
+                        refresh: mode.refresh,
+                    },
+                ),
+                moved: Mutex::new(0.0),
+                size: Mutex::new(size),
+                resized: Mutex::new(None),
+                refresh: Mutex::default(),
+            });
+            continue;
+        }
         // Display `index` covers the Mac's screen `index`, or the last.
         let mac = match (&built_in, scratch) {
             (Some(built_in), true) => built_in.clone(),
@@ -228,7 +257,12 @@ pub fn run<T: Send + 'static>(
         );
         window.setTitle(&NSString::from_str(title));
         screens.push(Screen {
-            presenter: Presenter::new(index, window.backingScaleFactor()),
+            presenter: Presenter::new(
+                index,
+                Target::Layer {
+                    scale: window.backingScaleFactor(),
+                },
+            ),
             moved: Mutex::new(0.0),
             size: Mutex::new(size),
             resized: Mutex::new(None),
@@ -247,7 +281,7 @@ pub fn run<T: Send + 'static>(
         // its window is clicked.
         let view = InputView::new(mtm, shared.clone(), index, !scratch);
         view.setWantsLayer(true);
-        view.setLayer(Some(screen.presenter.layer()));
+        view.setLayer(screen.presenter.layer().map(|layer| &**layer));
         window.setContentView(Some(&view));
         window.makeFirstResponder(Some(&view));
         view.request_refresh(screen.size.lock().unwrap().refresh as f32);

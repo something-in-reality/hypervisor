@@ -239,6 +239,12 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
 - `HYPERVISOR_SNAPSHOT=<file>` writes the frame a presenter is about to show to that file as a
   PNG whenever the file is not there (`core::display::snapshot`): removing the file asks for the
   next frame. It is the guest's picture as the device handed it over, before the layer scales it.
+- `HYPERVISOR_TEST_SCREEN=offscreen[:<width>x<height>@<hz>]` (default 3600x2338@120, the built-in
+  panel's scaled mode) gives each guest display that mode and no window: no screen, focus or
+  pointer is touched, and runs go on with the Mac's screen locked. The presenter copies frames
+  into textures as into a layer's drawables, one frame a refresh of its own clock
+  (`core::display::offscreen`), records them, answers flushes and offers snapshots the same way.
+  Input reaches such a guest through `hypervisor connect <file> 1025`.
 - A guest client that renders without waiting for the compositor (glmark2, 1,700 frames/s) fills
   the GPU's queue: the copy waits 27 to 35 ms for the GPU behind the client's frames, as the
   guest compositor's pass does before it, and the layer's drawables at that latency bound the rate.

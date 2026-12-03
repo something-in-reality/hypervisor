@@ -18,13 +18,14 @@ use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLOrigin, MTLPixelFormat,
-    MTLResourceOptions, MTLSize,
+    MTLResourceOptions, MTLSize, MTLTexture,
 };
 use objc2_quartz_core::{
     CACurrentMediaTime, CAMetalDrawable, CAMetalLayer, CATextLayer, CATransaction, kCAFilterLinear,
     kCAFilterNearest,
 };
 
+use super::offscreen::Offscreen;
 use super::record::record;
 use super::wall;
 
@@ -104,6 +105,26 @@ struct Staged {
     flushed: f64,
 }
 
+/// Where a presenter copies frames.
+pub(super) enum Target {
+    /// A window's layer of `scale` pixels to a point, shown at its display's refresh.
+    Layer { scale: f64 },
+    /// Textures no screen shows, refreshed `refresh` times a second (`offscreen`).
+    Offscreen { refresh: u32 },
+}
+
+/// A presenter's target as it is made.
+enum Destination {
+    Layer(Retained<CAMetalLayer>),
+    Offscreen(Offscreen),
+}
+
+/// What a frame is copied into: a layer's drawable, or an offscreen texture.
+enum Surface {
+    Drawable(Retained<ProtocolObject<dyn CAMetalDrawable>>),
+    Texture(Retained<ProtocolObject<dyn MTLTexture>>),
+}
+
 /// A display's layer and the thread that presents the guest's frames into it.
 ///
 /// A frame is copied into a drawable and presented as it arrives, which puts it on the screen at
@@ -112,7 +133,7 @@ struct Staged {
 pub(super) struct Presenter {
     /// The display's number, for the log.
     index: usize,
-    layer: Retained<CAMetalLayer>,
+    destination: Destination,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     mailbox: Mutex<Mailbox<Staged, Done>>,
     /// Signalled when a frame is staged.
@@ -136,11 +157,24 @@ unsafe impl Send for Presenter {}
 unsafe impl Sync for Presenter {}
 
 impl Presenter {
-    /// A presenter for display `index` with a layer of `scale` pixels to a point, and its
-    /// thread.
-    pub(super) fn new(index: usize, scale: f64) -> Arc<Self> {
+    /// A presenter for display `index` into `target`, and its thread.
+    pub(super) fn new(index: usize, target: Target) -> Arc<Self> {
         let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let queue = device.newCommandQueue().expect("a Metal command queue");
+        let scale = match target {
+            Target::Layer { scale } => scale,
+            Target::Offscreen { refresh } => {
+                return Self::start(Self {
+                    index,
+                    destination: Destination::Offscreen(Offscreen::new(device, refresh)),
+                    queue,
+                    mailbox: Mutex::default(),
+                    staged: Condvar::new(),
+                    frames: Mutex::default(),
+                    overlay: None,
+                });
+            }
+        };
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(&device));
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
@@ -168,24 +202,33 @@ impl Presenter {
             Some(_) => Frames::every(1.0),
             None => Frames::default(),
         };
-        let presenter = Arc::new(Self {
+        Self::start(Self {
             index,
-            layer,
+            destination: Destination::Layer(layer),
             queue,
             mailbox: Mutex::default(),
             staged: Condvar::new(),
             frames: Mutex::new(frames),
             overlay,
-        });
+        })
+    }
+
+    /// Starts `presenter`'s thread.
+    fn start(presenter: Self) -> Arc<Self> {
+        let index = presenter.index;
+        let presenter = Arc::new(presenter);
         let thread = Arc::clone(&presenter);
         crate::qos::interactive(&format!("hypervisor-display-{index}"), move || thread.run())
             .expect("a presenter thread");
         presenter
     }
 
-    /// The layer the frames are presented into.
-    pub(super) fn layer(&self) -> &CAMetalLayer {
-        &self.layer
+    /// The layer the frames are presented into, if they go to a window.
+    pub(super) fn layer(&self) -> Option<&CAMetalLayer> {
+        match &self.destination {
+            Destination::Layer(layer) => Some(layer),
+            Destination::Offscreen(_) => None,
+        }
     }
 
     /// A key went down: the next frame flushed is its answer.
@@ -272,35 +315,48 @@ impl Presenter {
             };
             drop(mailbox);
             if std::mem::take(&mut first) {
-                let bounds = self.layer.bounds().size;
-                eprintln!(
-                    "display {index}: first frame {width}x{height} into a layer of {}x{} points",
-                    bounds.width, bounds.height
-                );
+                match self.layer() {
+                    Some(layer) => {
+                        let bounds = layer.bounds().size;
+                        eprintln!(
+                            "display {index}: first frame {width}x{height} into a layer of {}x{} points",
+                            bounds.width, bounds.height
+                        );
+                    }
+                    None => eprintln!("display {index}: first frame {width}x{height}, offscreen"),
+                }
             }
             // The layer's drawable size and filter follow the frame: a frame the window shows at
             // a whole multiple of its pixels keeps them sharp. They change in a transaction of
             // their own, as this thread has no run loop to commit an implicit one.
-            let backing = self.layer.bounds().size.width * self.layer.contentsScale();
-            let whole = backing % width as f64 == 0.0;
-            if layout != Some((width, height, whole)) {
-                layout = Some((width, height, whole));
-                CATransaction::begin();
-                self.layer.setDrawableSize(CGSize {
-                    width: width as f64,
-                    height: height as f64,
-                });
-                self.layer.setMagnificationFilter(if whole {
-                    unsafe { kCAFilterNearest }
-                } else {
-                    unsafe { kCAFilterLinear }
-                });
-                CATransaction::commit();
-                CATransaction::flush();
+            if let Some(layer) = self.layer() {
+                let backing = layer.bounds().size.width * layer.contentsScale();
+                let whole = backing % width as f64 == 0.0;
+                if layout != Some((width, height, whole)) {
+                    layout = Some((width, height, whole));
+                    CATransaction::begin();
+                    layer.setDrawableSize(CGSize {
+                        width: width as f64,
+                        height: height as f64,
+                    });
+                    layer.setMagnificationFilter(if whole {
+                        unsafe { kCAFilterNearest }
+                    } else {
+                        unsafe { kCAFilterLinear }
+                    });
+                    CATransaction::commit();
+                    CATransaction::flush();
+                }
             }
-            // Waits while the display and the GPU hold every drawable, a second at most.
+            // Waits while the display and the GPU hold every drawable, a second at most, or
+            // for an offscreen display's next refresh.
             let asked = CACurrentMediaTime();
-            let drawable = self.layer.nextDrawable();
+            let surface = match &self.destination {
+                Destination::Layer(layer) => layer.nextDrawable().map(Surface::Drawable),
+                Destination::Offscreen(offscreen) => {
+                    offscreen.next(width, height).map(Surface::Texture)
+                }
+            };
             record(
                 asked,
                 Event::Drawable {
@@ -318,22 +374,17 @@ impl Presenter {
                 continue;
             };
             taken += 1;
-            if !drawable.is_some_and(|drawable| self.show(number, staged, &drawable)) {
+            if !surface.is_some_and(|surface| self.show(number, staged, surface)) {
                 undrawn += 1;
                 self.copied(number);
             }
         }
     }
 
-    /// Copies frame `number` into `drawable` and presents it; whether the copy was committed.
+    /// Copies frame `number` into `surface` and presents it; whether the copy was committed.
     /// Once the GPU has copied it, what waits for the frame runs, so the guest reuses no buffer
     /// the copy still reads.
-    fn show(
-        self: &Arc<Self>,
-        number: u64,
-        staged: Staged,
-        drawable: &ProtocolObject<dyn CAMetalDrawable>,
-    ) -> bool {
+    fn show(self: &Arc<Self>, number: u64, staged: Staged, surface: Surface) -> bool {
         let Staged {
             buffer,
             offset,
@@ -356,6 +407,10 @@ impl Presenter {
             depth: 1,
         };
         let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+        let texture = match &surface {
+            Surface::Drawable(drawable) => drawable.texture(),
+            Surface::Texture(texture) => texture.clone(),
+        };
         unsafe {
             blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                 &buffer.0,
@@ -363,20 +418,23 @@ impl Presenter {
                 stride,
                 stride * height,
                 size,
-                &drawable.texture(),
+                &texture,
                 0,
                 0,
                 origin,
             )
         }
         blit.endEncoding();
-        let presenter = Arc::clone(self);
-        let shown = RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
-            let time = unsafe { drawable.as_ref() }.presentedTime();
-            presenter.presented(number, flushed, time);
-        });
-        let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(drawable);
-        unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&shown)) };
+        if let Surface::Drawable(drawable) = &surface {
+            let presenter = Arc::clone(self);
+            let shown = RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                let time = unsafe { drawable.as_ref() }.presentedTime();
+                presenter.presented(number, flushed, time);
+            });
+            let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&**drawable);
+            unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&shown)) };
+            commands.presentDrawable(drawable);
+        }
         let presenter = Arc::clone(self);
         let committed = CACurrentMediaTime();
         self.frames.lock().unwrap().drawable(flushed, committed);
@@ -392,10 +450,12 @@ impl Presenter {
                     commands.GPUEndTime(),
                 );
                 presenter.copied(number);
+                if let Destination::Offscreen(offscreen) = &presenter.destination {
+                    presenter.presented(number, flushed, offscreen.show(CACurrentMediaTime()));
+                }
             },
         );
         unsafe { commands.addCompletedHandler(RcBlock::as_ptr(&copied)) };
-        commands.presentDrawable(drawable);
         commands.commit();
         true
     }

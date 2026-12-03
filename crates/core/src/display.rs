@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+pub mod offscreen;
 #[cfg(test)]
 mod replay;
 pub mod snapshot;

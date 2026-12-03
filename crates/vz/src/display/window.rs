@@ -192,10 +192,9 @@ impl WindowDelegate {
         };
         let Ivars { screens, index } = self.ivars();
         let screen = &screens.0.screens[*index];
-        screen
-            .presenter
-            .layer()
-            .setContentsScale(window.backingScaleFactor());
+        if let Some(layer) = screen.presenter.layer() {
+            layer.setContentsScale(window.backingScaleFactor());
+        }
         let size = display(&window);
         if std::mem::replace(&mut *screen.size.lock().unwrap(), size) != size
             && let Some(resized) = &*screen.resized.lock().unwrap()
