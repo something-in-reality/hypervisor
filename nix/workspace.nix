@@ -33,11 +33,37 @@ let
     cargoArtifacts = craneLib.buildDepsOnly commonArgs;
   };
 
+  # The guest agent's source: the workspace's dummy (crane's, which changes only with the
+  # manifests) with the real root manifest, `agent` and `core` over it, so the agent and the guest
+  # images follow the guest's code alone, not the Mac's crates or gputest.
+  agentSrc =
+    let
+      real = lib.fileset.toSource {
+        root = ../.;
+        fileset = lib.fileset.unions [
+          ../Cargo.toml
+          ../Cargo.lock
+          (craneLib.fileset.commonCargoSources ../crates/agent)
+          (craneLib.fileset.commonCargoSources ../crates/core)
+        ];
+      };
+    in
+    pkgs.runCommand "hypervisor-agent-source" { } ''
+      cp -r ${craneLib.mkDummySrc { inherit (commonArgs) src; }} $out
+      chmod -R u+w $out
+      rm -rf $out/crates/agent $out/crates/core
+      cp -r ${real}/. $out/
+    '';
+
   # The workspace member `pname`'s binaries.
   binary =
     pname:
     craneLib.buildPackage (
       args
+      // lib.optionalAttrs (pname == "hypervisor-agent") {
+        src = agentSrc;
+        cargoVendorDir = craneLib.vendorCargoDeps { inherit (commonArgs) src; };
+      }
       // {
         inherit pname;
         cargoExtraArgs = "--locked -p ${pname}" + lib.optionalString (pname == "hypervisor") gpuFeature;
