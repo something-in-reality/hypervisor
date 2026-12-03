@@ -10,9 +10,11 @@
               keeps mapped while its blob lives"
 )]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
@@ -33,15 +35,28 @@ const REGION: u64 = 8 << 30;
 /// Guest RAM is mapped in the largest of these aligned windows that is all RAM, or as asked.
 const WINDOWS: [u64; 3] = [1 << 30, 64 << 20, 2 << 20];
 
+/// A request's element, and how many times the driver had reset the device when it was taken.
+/// A reset ends the queue the element came from, so an element taken before one is dropped
+/// unanswered.
+struct Taken {
+    element: Retained<VZVirtioQueueElement>,
+    resets: u64,
+}
+
 /// A request waiting for its fence: the element and its answer.
-type Pending = Arc<OnQueue<RefCell<Fences<(Retained<VZVirtioQueueElement>, Vec<u8>)>>>>;
+type Pending = Arc<OnQueue<RefCell<Fences<(Taken, Vec<u8>)>>>>;
 
 /// What the renderer's thread hands back to the device's queue.
 enum Answer {
     /// A request's answer, for its element.
-    Request(Retained<VZVirtioQueueElement>, Reply),
+    Request(Taken, Reply),
     /// A new configuration space: a display's new size.
     Config(Vec<u8>),
+    /// A reset's first half: the blobs to unmap from the host-visible region, each by offset
+    /// and size. The sender is dropped once every one is unmapped.
+    Unmap(Vec<(u64, u64)>, mpsc::Sender<()>),
+    /// A reset's second half: the renderer holds nothing of the last driver's.
+    Reset,
 }
 
 /// Work for the renderer's thread.
@@ -49,9 +64,11 @@ enum Job {
     /// The device, whose guest memory requests read.
     Device(Retained<VZCustomVirtioDevice>),
     /// A request, and the element its answer goes to.
-    Request(Vec<u8>, Retained<VZVirtioQueueElement>),
+    Request(Vec<u8>, Taken),
     /// A display's new size.
     Resize(usize, Display),
+    /// The driver reset the device.
+    Reset,
 }
 
 pub(crate) struct Ivars {
@@ -59,6 +76,8 @@ pub(crate) struct Ivars {
     config: Vec<u8>,
     jobs: mpsc::Sender<OnQueue<Job>>,
     pending: Pending,
+    /// How many times the driver has reset the device.
+    resets: Arc<AtomicU64>,
     device: RefCell<Option<Retained<VZCustomVirtioDevice>>>,
     /// The displays, which take the flushed frames.
     screens: Screens,
@@ -88,18 +107,35 @@ define_class!(
     unsafe impl VZCustomVirtioDeviceDelegate for GpuDevice {
         #[unsafe(method(customVirtioDevice:didReceiveNotificationForQueue:))]
         fn did_receive_notification(&self, _device: &VZCustomVirtioDevice, queue: &VZVirtioQueue) {
+            let ivars = self.ivars();
             while let Some(element) = queue.nextElement() {
                 let request = element
                     .readBytesWithExactLength_error(element.readBuffersAvailableByteCount())
                     .map_or_else(|_| Vec::new(), |data| data.to_vec());
+                let taken = Taken {
+                    element,
+                    resets: ivars.resets.load(Ordering::Relaxed),
+                };
                 match gpu::cursor_move(&request) {
                     Some((scanout, ok)) => {
-                        self.ivars().screens.pointer_moved(scanout);
-                        answer(&element, &ok);
+                        ivars.screens.pointer_moved(scanout);
+                        answer(&ivars.resets, &taken, &ok);
                     }
-                    None => self.job(Job::Request(request, element)),
+                    None => self.job(Job::Request(request, taken)),
                 }
             }
+        }
+
+        /// The driver resets the device: a guest's firmware hands it to the kernel so, and a
+        /// guest that restarts takes it so. The requests not yet answered are dropped, and the
+        /// renderer's thread destroys what the last driver made, after the requests it already
+        /// holds and before any of the next driver's.
+        #[unsafe(method(customVirtioDeviceWillReset:))]
+        fn will_reset(&self, _device: &VZCustomVirtioDevice) {
+            let ivars = self.ivars();
+            ivars.resets.fetch_add(1, Ordering::Relaxed);
+            drop(ivars.pending.0.borrow_mut().reset());
+            self.job(Job::Reset);
         }
     }
 );
@@ -145,14 +181,15 @@ impl GpuDevice {
             )),
         );
         let pending: Pending = Arc::new(OnQueue(RefCell::new(Fences::default())));
+        let resets = Arc::new(AtomicU64::new(0));
         let on_fence = {
             let queue = queue.clone();
-            let pending = Arc::clone(&pending);
+            let (pending, resets) = (Arc::clone(&pending), Arc::clone(&resets));
             move |fence: gpu::Fence| {
-                let pending = Arc::clone(&pending);
+                let (pending, resets) = (Arc::clone(&pending), Arc::clone(&resets));
                 queue.exec_async(move || {
-                    for (element, bytes) in pending.0.borrow_mut().complete(fence) {
-                        answer(&element, &bytes);
+                    for (taken, bytes) in pending.0.borrow_mut().complete(fence) {
+                        answer(&resets, &taken, &bytes);
                     }
                 });
             }
@@ -197,6 +234,7 @@ impl GpuDevice {
             config,
             jobs,
             pending,
+            resets,
             device: RefCell::new(None),
             screens: screens.clone(),
         };
@@ -212,8 +250,12 @@ impl GpuDevice {
                     let reply = reply;
                     let OnQueue(answer) = reply;
                     match answer {
-                        Answer::Request(element, reply) => device.0.reply(element, reply),
+                        Answer::Request(taken, reply) => device.0.reply(taken, reply),
                         Answer::Config(config) => device.0.reconfigure(&config),
+                        Answer::Unmap(mapped, unmapped) => device.0.unmap(mapped, unmapped),
+                        // A fence the last driver's contexts signalled since the reset began
+                        // is forgotten with them.
+                        Answer::Reset => drop(device.0.ivars().pending.0.borrow_mut().reset()),
                     }
                 });
             }
@@ -240,34 +282,63 @@ impl GpuDevice {
         }
     }
 
+    /// Unmaps the last driver's blobs from the host-visible region, and drops `unmapped` once
+    /// every one is unmapped.
+    fn unmap(&self, mapped: Vec<(u64, u64)>, unmapped: mpsc::Sender<()>) {
+        let device = self.ivars().device.borrow();
+        let Some(region) = device
+            .as_ref()
+            .and_then(|device| device.sharedMemoryRegions().firstObject())
+        else {
+            return;
+        };
+        for (offset, size) in mapped {
+            let unmapped = Cell::new(Some(unmapped.clone()));
+            let handler = RcBlock::new(move |failure: *mut NSError| {
+                if let Some(failure) = unsafe { failure.as_ref() } {
+                    eprintln!(
+                        "gpu: unmap {size:#x} bytes at offset {offset:#x}: {}",
+                        crate::message(failure)
+                    );
+                }
+                unmapped.take();
+            });
+            unsafe { region.unmapMemoryAtOffset_size_completionHandler(offset, size, &handler) };
+        }
+    }
+
     /// Gives the guest the renderer's answer to a request: now, at its fence, or once its blob
-    /// is mapped or unmapped in the shared memory region.
-    fn reply(&self, element: Retained<VZVirtioQueueElement>, reply: Reply) {
+    /// is mapped or unmapped in the shared memory region. A request the driver made before a
+    /// reset has no answer.
+    fn reply(&self, taken: Taken, reply: Reply) {
         let ivars = self.ivars();
         let Some(device) = &*ivars.device.borrow() else {
             return;
         };
+        if taken.resets != ivars.resets.load(Ordering::Relaxed) {
+            return;
+        }
+        let resets = Arc::clone(&ivars.resets);
         match reply.wait {
-            Wait::Now => answer(&element, &reply.bytes),
+            Wait::Now => answer(&resets, &taken, &reply.bytes),
             Wait::Shown { display, frame } => {
-                let (queue, answered) = (ivars.queue.clone(), OnQueue((element, reply.bytes)));
+                let (queue, answered) = (ivars.queue.clone(), OnQueue((taken, reply.bytes)));
                 ivars.screens.after(display, frame, move || {
                     queue.exec_async(move || {
                         let answered = answered;
-                        let OnQueue((element, bytes)) = answered;
-                        answer(&element, &bytes);
+                        let OnQueue((taken, bytes)) = answered;
+                        answer(&resets, &taken, &bytes);
                     });
                 });
             }
             Wait::Fence(ring, fence_id) => {
-                let held =
-                    ivars
-                        .pending
-                        .0
-                        .borrow_mut()
-                        .push(ring, fence_id, (element, reply.bytes));
-                if let Some((element, bytes)) = held {
-                    answer(&element, &bytes);
+                let held = ivars
+                    .pending
+                    .0
+                    .borrow_mut()
+                    .push(ring, fence_id, (taken, reply.bytes));
+                if let Some((taken, bytes)) = held {
+                    answer(&resets, &taken, &bytes);
                 }
             }
             Wait::Map {
@@ -277,18 +348,18 @@ impl GpuDevice {
                 error,
             } => {
                 let Some(region) = device.sharedMemoryRegions().firstObject() else {
-                    return answer(&element, &error);
+                    return answer(&resets, &taken, &error);
                 };
                 let ok = reply.bytes;
                 let handler = RcBlock::new(move |failure: *mut NSError| {
                     match unsafe { failure.as_ref() } {
-                        None => answer(&element, &ok),
+                        None => answer(&resets, &taken, &ok),
                         Some(failure) => {
                             eprintln!(
                                 "gpu: map {size:#x} bytes at {address:#x} to offset {offset:#x}: {}",
                                 crate::message(failure)
                             );
-                            answer(&element, &error);
+                            answer(&resets, &taken, &error);
                         }
                     }
                 });
@@ -303,7 +374,7 @@ impl GpuDevice {
             }
             Wait::Unmap { offset, size } => {
                 let Some(region) = device.sharedMemoryRegions().firstObject() else {
-                    return answer(&element, &reply.bytes);
+                    return answer(&resets, &taken, &reply.bytes);
                 };
                 let ok = reply.bytes;
                 let handler = RcBlock::new(move |failure: *mut NSError| {
@@ -313,7 +384,7 @@ impl GpuDevice {
                             crate::message(failure)
                         );
                     }
-                    answer(&element, &ok);
+                    answer(&resets, &taken, &ok);
                 });
                 unsafe {
                     region.unmapMemoryAtOffset_size_completionHandler(offset, size, &handler)
@@ -392,7 +463,7 @@ fn render(
                 device = Some(new);
                 continue;
             }
-            Job::Request(request, element) => {
+            Job::Request(request, taken) => {
                 let Some(device) = &device else {
                     continue;
                 };
@@ -400,7 +471,25 @@ fn render(
                     device,
                     mappings: &mappings,
                 };
-                Answer::Request(element, gpu.process(&request, &memory))
+                Answer::Request(taken, gpu.process(&request, &memory))
+            }
+            Job::Reset => {
+                // The region lets go of the blobs' memory before the renderer frees it: the
+                // receiver ends when the device's queue has unmapped them all.
+                let (unmapped, all) = mpsc::channel::<()>();
+                if answers
+                    .send(OnQueue(Answer::Unmap(gpu.mapped(), unmapped)))
+                    .is_err()
+                {
+                    return;
+                }
+                if all.recv_timeout(Duration::from_secs(5)) == Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    eprintln!("gpu: reset: the host-visible region kept blobs mapped for 5 s");
+                }
+                gpu.reset();
+                eprintln!("gpu: reset by the driver");
+                Answer::Reset
             }
             Job::Resize(index, size) => {
                 eprintln!(
@@ -420,8 +509,13 @@ fn render(
     }
 }
 
-/// Writes the answer into the element's writable buffers and returns it to the guest.
-fn answer(element: &VZVirtioQueueElement, bytes: &[u8]) {
+/// Writes the answer into the element's writable buffers and returns it to the guest, unless
+/// the driver has reset the device since the element was taken.
+fn answer(resets: &AtomicU64, taken: &Taken, bytes: &[u8]) {
+    if taken.resets != resets.load(Ordering::Relaxed) {
+        return;
+    }
+    let element = &taken.element;
     let length = bytes.len().min(element.writeBuffersAvailableByteCount());
     if length > 0
         && let Err(error) = element.writeData_error(&NSData::with_bytes(&bytes[..length]))

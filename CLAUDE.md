@@ -217,6 +217,12 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
 - A request with `FLAG_FENCE` on a ring of its context is answered when the renderer signals
   that fence, so a guest's swap throttle follows the GPU. A fenced request that names no ring is
   the device's own 2D work, done when it is answered.
+- The driver resets the device when the guest's firmware hands it to the kernel and when the
+  guest restarts (`customVirtioDeviceWillReset:`). After a reset the device holds nothing of the
+  last driver: the requests not yet answered are dropped with their elements, the blobs are
+  unmapped from the host-visible region, then the renderer's contexts and resources are
+  destroyed, all before the next driver's first request, and fences are counted anew. The
+  display keeps its picture until the next flush.
 - Presenting on arrival into a drawable is measured (2026-12-02, built-in panel, 3600x2338,
   full-screen terminal scrolling, Mac load 3 to 5): a frame is on the screen 9.5 ms after its
   flush, of which 0.5 ms waiting for the GPU, 0.7 ms copying, and one 120 Hz refresh. A

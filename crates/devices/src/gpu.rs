@@ -1,7 +1,7 @@
 //! A virtio-gpu device: Venus contexts and blob resources forwarded to a [`Renderer`], and 2D
 //! resources (the guest's dumb buffers) in host memory for the scanout.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::DerefMut;
 
 use zerocopy::IntoBytes;
@@ -148,6 +148,16 @@ impl<T> Fences<T> {
         }
         self.pending.push((ring, fence_id, request));
         None
+    }
+
+    /// Forgets the requests and every ring's last fence, and returns the requests: after a reset
+    /// the driver counts its fences anew.
+    pub fn reset(&mut self) -> Vec<T> {
+        self.signalled.clear();
+        std::mem::take(&mut self.pending)
+            .into_iter()
+            .map(|(_, _, request)| request)
+            .collect()
     }
 
     /// The requests `fence` completes: those on its ring with a fence id up to its own.
@@ -350,6 +360,8 @@ pub struct Gpu<R, P: Pixels = Vec<u8>> {
     displays: Vec<Display>,
     images: HashMap<u32, Image<P>>,
     blobs: HashMap<u32, Blob<P>>,
+    /// The renderer's contexts.
+    contexts: BTreeSet<u32>,
     scanouts: Vec<Scanout>,
     /// Shows each flushed frame of a scanout.
     present: Present<P>,
@@ -376,9 +388,31 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
             displays,
             images: HashMap::new(),
             blobs: HashMap::new(),
+            contexts: BTreeSet::new(),
             present: Box::new(present),
             cursor: Box::new(cursor),
         }
+    }
+
+    /// The blobs mapped in the host-visible region: each one's offset and size.
+    pub fn mapped(&self) -> Vec<(u64, u64)> {
+        self.blobs
+            .values()
+            .filter_map(|blob| Some((blob.offset?, blob.size.next_multiple_of(PAGE))))
+            .collect()
+    }
+
+    /// The driver reset the device: every context and resource is destroyed and no scanout shows
+    /// one, as before the driver's first request. What `mapped` lists is unmapped first.
+    pub fn reset(&mut self) {
+        for ctx_id in std::mem::take(&mut self.contexts) {
+            let _ = self.renderer.destroy_context(ctx_id);
+        }
+        for (resource_id, _) in self.blobs.drain() {
+            let _ = self.renderer.unref(resource_id);
+        }
+        self.images.clear();
+        self.scanouts.fill(Scanout::None);
     }
 
     /// Sets scanout `index`'s size and returns the configuration space that tells the guest
@@ -639,12 +673,14 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                 self.renderer
                     .create_context(hdr.ctx_id, c.context_init, &name)
                     .map_err(|_| RESP_ERR_INVALID_CONTEXT_ID)?;
+                self.contexts.insert(hdr.ctx_id);
                 nodata()
             }
             CMD_CTX_DESTROY => {
                 self.renderer
                     .destroy_context(hdr.ctx_id)
                     .map_err(|_| RESP_ERR_INVALID_CONTEXT_ID)?;
+                self.contexts.remove(&hdr.ctx_id);
                 nodata()
             }
             CMD_CTX_ATTACH_RESOURCE | CMD_CTX_DETACH_RESOURCE => {
@@ -1263,6 +1299,78 @@ mod tests {
             assert_eq!(answered(&reply), RESP_OK_NODATA);
         }
         assert_eq!(gpu.renderer.calls, ["blob 3 of 16", "map 3"]);
+    }
+
+    #[test]
+    fn a_reset_destroys_every_context_and_resource() {
+        let ram = Ram(vec![]);
+        let (mut gpu, _) = device(Recorded::default());
+        let context = ctx_create {
+            nlen: 1,
+            context_init: 0,
+            debug_name: {
+                let mut name = [0; 64];
+                name[0] = b'a';
+                name
+            },
+        };
+        let blob = resource_create_blob {
+            resource_id: 3,
+            blob_mem: 2,
+            blob_flags: 1,
+            nr_entries: 0,
+            blob_id: 7,
+            size: 16,
+        };
+        let map = resource_map_blob {
+            resource_id: 3,
+            padding: 0,
+            offset: 2 * PAGE,
+        };
+        let image = resource_create_2d {
+            resource_id: 2,
+            format: FORMAT_B8G8R8X8_UNORM,
+            width: 2,
+            height: 2,
+        };
+        let setup = [
+            request(CMD_CTX_CREATE, 0, 1, &[context.as_bytes()]),
+            request(CMD_CTX_CREATE, 0, 4, &[context.as_bytes()]),
+            request(CMD_CTX_DESTROY, 0, 4, &[]),
+            request(CMD_RESOURCE_CREATE_BLOB, 0, 1, &[blob.as_bytes()]),
+            request(CMD_RESOURCE_MAP_BLOB, 0, 1, &[map.as_bytes()]),
+            request(CMD_RESOURCE_CREATE_2D, 0, 0, &[image.as_bytes()]),
+        ];
+        for request in &setup {
+            assert!(answered(&gpu.process(request, &ram)) < RESP_ERR_UNSPEC);
+        }
+        assert_eq!(gpu.mapped(), [(2 * PAGE, PAGE)]);
+        gpu.renderer.calls.clear();
+
+        gpu.reset();
+        assert_eq!(gpu.renderer.calls, ["destroy 1", "unref 3"]);
+        assert!(gpu.mapped().is_empty());
+        // The next driver's first resources have the ids the last one's had.
+        gpu.renderer.calls.clear();
+        for request in &setup {
+            assert!(answered(&gpu.process(request, &ram)) < RESP_ERR_UNSPEC);
+        }
+    }
+
+    #[test]
+    fn fences_are_counted_anew_after_a_reset() {
+        let ring = Ring {
+            ctx_id: 1,
+            ring_idx: 1,
+        };
+        let mut fences = Fences::default();
+        assert_eq!(fences.push(ring, 9, 'a'), None);
+        assert_eq!(fences.complete(Fence { ring, fence_id: 9 }), ['a']);
+        assert_eq!(fences.push(ring, 10, 'b'), None);
+        assert_eq!(fences.reset(), ['b']);
+        // Fence 2 of the next driver waits, though the last driver's fence 9 signalled.
+        assert_eq!(fences.push(ring, 2, 'c'), None);
+        assert_eq!(fences.complete(Fence { ring, fence_id: 2 }), ['c']);
     }
 
     #[test]
