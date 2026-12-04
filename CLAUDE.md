@@ -201,45 +201,6 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   (`local.hypervisor.scratch`) needs its own consent. The commands are run as the app's, never
   with responsibility disclaimed: that would pass by the owner's consent.
 
-## Display timing (design, not built)
-
-This section is the design the next display work builds; "Display" below describes the code as it
-is. When a step lands, its paragraph moves into "Display" in the present tense.
-
-### Timing
-
-- The guest's frame clock is the Mac screen's. The device offers a feature bit; a guest kernel
-  that accepts it fences the flush of every primary plane, does not wait for it in the commit,
-  and sends the commit's flip event when the device answers that flush. The vblank timer stays
-  for clients that wait on vblanks. This is the shape of the patch posted to dri-devel as
-  "drm/virtgpu: Make vblank event dependent on the external sync" (v4, 2025, not merged), which
-  does it for imported buffers; the guest module carries it in `boot.kernelPatches`.
-- A kernel without the patch does not accept the bit and keeps the timer's events: the device's
-  answers move nothing it waits on, so such a guest behaves as "Display" measures today.
-- A presenter answers a display's fenced flushes at the first display-link tick after their frame
-  is copied: one answer per refresh of the window's screen, in its phase. Presentation stays on
-  arrival; only the answer moves, so flush to screen is not the display-link presenter's 29 ms.
-- An answer is never later than one period of the display's mode after the copy. A window that is
-  occluded or miniaturized answers at that deadline, and a display on the offscreen screen on that
-  screen's clock, so a guest is never held by a window nobody sees.
-- Two displays on screens of different rates are each paced by their own screen.
-- QEMU answers a GL scanout's flush when its UI has shown it (`virtio_gpu_handle_gl_flushed`);
-  this is the same idiom with the answer on the display's tick.
-
-### The path
-
-Each step lands with its tests green; the next starts from it. Steps 1 to 5 (the displays as
-windows) are in "Display".
-
-| Step | What | Checkpoint |
-|---|---|---|
-| 6 | Timing on the host: the feature bit, the answering rule (tick or deadline) in `core::display`, the offscreen presenter answering on its clock | Replay tests on Linux; an unpatched gputest guest keeps today's figures, offscreen |
-| 7 | The guest kernel patch | A patched gputest guest, offscreen at 60 and at 120 Hz, flushes exactly that many times a second |
-| 8 | The window presenter answers at the link's tick | Terminal and webgl pages on the built-in panel against the figures in "Display": flushes a refresh apart; flush to screen in a window and in full screen; an occluded window holds nothing; two screens of different rates |
-
-Not verified, and what steps 7 and 8 are for: that an interrupt reaches an idle guest CPU sooner
-than its own timer does, and what a composited window adds to flush to screen.
-
 ## Display
 
 - Every guest has the GPU device (`devices::gpu` over rutabaga and virglrenderer), with the
@@ -266,8 +227,9 @@ than its own timer does, and what a composited window adds to flush to screen.
   and moves a closed output's windows to another). Its own bindings move focus, windows and
   workspaces between outputs.
 - The control socket's `Display(Open | Close { display } | List)` is what `hypervisor display`
-  sends: `Open` plugs in the lowest display that is off and answers its index, `Close` unplugs
-  one, `List` answers each open display's index, mode, refresh rate and screen; a request the
+  and `hypervisor list` send: `Open` plugs in the lowest display that is off and answers its
+  index, `Close` unplugs one, `List` answers each open display's index, mode, refresh rate and
+  screen; a request the
   guest cannot meet answers why. A window's close button is `Close` for its display. AppKit's
   part of a request runs on the main thread, which the control thread waits for.
 - A presenter per open display is made with its window and ended with it. Flushes are numbered
@@ -281,16 +243,53 @@ than its own timer does, and what a composited window adds to flush to screen.
   the owner's session: its windows open where macOS places them, ordered front without
   activating the app or becoming key, it never taps the keys, it has no clipboard, and its
   notifications are logged, not shown.
-- The device runs on one renderer thread; a presenter thread per display
-  waits for a flushed frame, then for the `CAMetalLayer`'s next drawable, copies the newest frame
-  staged by then (a blob's host memory, or a 2D resource's pixels) into it and presents it at
-  once; a flush is answered once the GPU has copied its frame. A Linux guest's kernel waits for
-  that answer only where the flushed resource is a guest blob, which this device's guests do not
-  flush: their frame clock is the kernel's own vblank timer at the mode's refresh rate (Linux
-  6.19 on), which no answer moves. The timer sends the flip event and the compositor commits
-  its next frame once it has both that event and a new picture, so a flush follows the later of
-  the two: 120.0 flushes a second while pictures come early, the client's own period when they
-  come late (measured, Linux 7.3 under niri).
+- The device runs on one renderer thread; a presenter thread per display waits for a flushed
+  frame, then for the `CAMetalLayer`'s next drawable, copies the newest frame staged by then (a
+  blob's host memory, or a 2D resource's pixels) into it and presents it at once. A flush is
+  answered once the GPU has copied its frame, or, paced, at the display's refresh after.
+- The guest's frame clock is the Mac screen's. The device offers `F_FLUSH_REFRESH` (feature bit
+  23, this device's own, the last device-specific bit below the transport's). The guest module
+  carries a patch to Linux's virtio-gpu in `boot.kernelPatches`
+  (`nix/virtio-gpu-flush-refresh.patch`, applied to a kernel of 7.3 or later) that accepts it:
+  every flush of a primary plane is fenced, on a fence context of its output's own (a fence
+  signals the earlier ones of its context, so no other display's or command's answer signals
+  it), the commit does not wait for it, and the commit's flip event is sent from the fence's
+  callback when the device answers, stamped with the time of the answer: niri holds back an
+  event stamped less than half a refresh after the last one (`VBlankThrottle`) for the rest of
+  the refresh, and the vblank timer's last vblank, which `drm_crtc_send_vblank_event` stamps, is
+  up to a refresh old. A commit that sends no flush keeps the timer's event, and the timer stays
+  for clients that wait on vblanks. It is the shape of "drm/virtgpu: Make vblank event
+  dependent on the external sync" (dri-devel, v4, 2025, not merged), with the event on the
+  answer; QEMU answers a GL scanout's flush when its UI has shown it
+  (`virtio_gpu_handle_gl_flushed`).
+- A paced flush (fenced, from a driver that accepted the bit) is answered at the display's first
+  refresh after its frame is copied, one period of its mode after the copy at most, so an
+  occluded or miniaturized window holds nothing longer (`core::display::Mailbox` over a
+  `Clock`). The clock's refreshes are the mode's period apart in the phase of the last tick of
+  the view's display link (`CADisplayLink.timestamp`), which runs at the screen's rate while the
+  guest is active (`Refresh`); an offscreen display's are its own from 0. A time-constraint
+  thread per display gives the answers on the clock: macOS wakes it within 0.1 ms, where an
+  8 ms wait at user-interactive wakes 2 ms late (M3 Pro, 2026-12-04); answered from the
+  link's callbacks on the main thread instead, the webgl page flushed 6 to 10 ms apart at
+  120 Hz, 103 times a second. Presentation stays on arrival. Each display follows its own
+  window's screen: its clock and its link's rate change with the screen.
+- Measured with a patched guest (gputest image, Linux 7.3.1, M3 Pro, 2026-12-04), a minute
+  each: offscreen at 60 Hz the webgl page flushes 59.82 times a second, 3578 of 3588 intervals
+  one refresh (58.75 unpatched); at 120 Hz the text page 119.3 (115.5 unpatched), 3561 of 3578
+  one refresh, and the webgl page 115.3, a frame that takes longer than a refresh taking two.
+  In a window on the built-in panel at 120 Hz the webgl page flushes 116.7 times a second,
+  6941 of 7003 intervals one refresh (unpatched 118.1, 7012 of 7084), flush to screen 17 to
+  21 ms (unpatched 18 to 20); on the Dell at 60 Hz the terminal flushes 59.73, 3555 of 3583
+  one refresh, flush to screen 30 ms. On the built-in panel the terminal, bound by the guest's
+  CPUs, flushes 90.3 times a second, flush to screen 8.8 ms (unpatched 85.8 to 100.8 in three
+  runs): a frame later than a refresh is flushed when it is drawn, as the
+  previous flip is answered by then.
+- A kernel without the patch does not accept the bit, and its flushes are answered at the copy:
+  its frame clock is the kernel's own vblank timer at the mode's refresh rate (Linux 6.19 on),
+  which no answer moves. The timer sends the flip event and the compositor commits its next
+  frame once it has both that event and a new picture, so a flush follows the later of the two:
+  120.0 flushes a second while pictures come early, the client's own period when they come late
+  (measured, Linux 7.3 under niri).
 - niri scans a full-screen client's buffer out directly and applies a commit only when its
   buffer's fence has signalled (Smithay's dmabuf blocker), so a client's frame is serial: the
   flush and its frame callback, the client's CPU work, its GPU work, the fence, the next flush.
@@ -483,8 +482,10 @@ than its own timer does, and what a composited window adds to flush to screen.
   Hypervisor.app on the Mac (default `/tmp/gt/Hypervisor.app`, the scratch app built from this
   branch). A branch is judged by its own tree's image and app: the image follows the guest's code
   alone, as the agent builds from `agent` and `core` over crane's dummy workspace.
-- Each run starts the guest from a clone of the image, offscreen (`HYPERVISOR_TEST_SCREEN`), under
-  the Mac's lock, opens display 0 through the control socket, and stops the guest by its own pid; the Mac stops a guest 300 s after its start
+- Each run starts the guest from a clone of the image, offscreen (`HYPERVISOR_TEST_SCREEN`; another
+  mode with `--host-env HYPERVISOR_TEST_SCREEN=offscreen:<width>x<height>@<hz>`, or a window of
+  the scratch app with `--window`), under the Mac's lock, opens display 0 through the control
+  socket, and stops the guest by its own pid; the Mac stops a guest 300 s after its start
   whatever became of the run (`session::LIMIT`). Frames and scenes are kept on dev in
   `$TMPDIR/gputest-frames/`.
 - The hypervisor and the native rows' programs run as launchd jobs of the owner's login session
@@ -624,8 +625,8 @@ than its own timer does, and what a composited window adds to flush to screen.
   dev's disk.
 - One scratch guest, replay or probe at a time, under
   `/usr/bin/lockf -t 120 /tmp/hypervisor-mac.lock`, shared with other agents: one attempt, which
-  waits up to 120 s, and holds kept short. Builds run without the lock, at background priority
-  with at most 4 jobs. A scratch guest starts only above 25% free memory.
-- Windows on the owner's screens for seconds only; no `pkill`/`killall` by name; never change
+  waits up to 120 s, and holds kept short. Builds run without the lock. A scratch guest starts
+  only above 25% free memory.
+- Test windows open on any screen; no `pkill`/`killall` by name; never change
   System Settings; ask for the owner's hands (permissions, sudo), never assume them.
 - Conventional commits on `main`, no attribution trailers.
