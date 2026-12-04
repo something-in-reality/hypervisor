@@ -38,11 +38,12 @@ fn realise(installable: &str) -> Result<String, Error> {
         &["eval", "--raw", &format!("{installable}.drvPath")],
         b"",
     )?);
-    run(
-        "nix",
-        &["copy", "--derivation", "--to", "ssh-ng://build", &drv],
-        b"",
-    )?;
+    // `build` is reached through `locket ssh` alone: the derivation's closure goes over it as an
+    // export, which the builder imports as a trusted user.
+    let export = format!(
+        "set -o pipefail; nix-store --export $(nix-store -qR {drv}) | locket ssh build -- nix-store --import >/dev/null"
+    );
+    run("bash", &["-c", &export], b"")?;
     let name = drv
         .trim_start_matches("/nix/store/")
         .trim_end_matches(".drv");
