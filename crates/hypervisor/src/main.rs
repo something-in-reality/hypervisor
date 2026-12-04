@@ -1,13 +1,16 @@
-//! `hypervisor`: runs one Linux guest from one configuration file.
+//! `hypervisor`: runs one Linux guest from one configuration file, and reaches the running ones
+//! by name.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use hypervisor_core::chain;
-use hypervisor_core::config::Config;
+use hypervisor_core::config::{self, Config};
 use hypervisor_core::plan::Plan;
+
+use control::{Display, Displayed};
 
 mod agent;
 #[cfg(target_os = "macos")]
@@ -30,16 +33,35 @@ enum Command {
     Run { configuration: PathBuf },
     /// Print what a candidate file changes against the running guest: live, at restart or refused.
     Plan { configuration: PathBuf },
-    /// Attach to the guest's serial console; Control-] detaches.
-    Console { configuration: PathBuf },
-    /// Join standard input and output to a vsock port in the guest: `ssh -o
-    /// ProxyCommand='hypervisor connect <file>' <user>@<name>`.
+    /// Print the running guests, each with its open displays.
+    List,
+    /// Open a display of a running guest in a window, close one, or list the open ones.
+    Display {
+        guest: String,
+        #[command(subcommand)]
+        action: Option<Action>,
+    },
+    /// Attach to a running guest's serial console; Control-] detaches.
+    Console { guest: String },
+    /// Join standard input and output to a vsock port in a running guest: `ssh -o
+    /// ProxyCommand='hypervisor connect %n' <user>@<guest>`.
     Connect {
-        configuration: PathBuf,
+        guest: String,
         /// The vsock port in the guest; sshd listens on 22.
         #[arg(default_value_t = 22)]
         port: u32,
     },
+}
+
+/// What `display` does; `open` when none is given.
+#[derive(Subcommand)]
+enum Action {
+    /// Open the lowest display that is off in a new window, and print its number.
+    Open,
+    /// Close display `display`, as its window's close button does.
+    Close { display: usize },
+    /// Print each open display: its number, its size in pixels, its refresh rate and its screen.
+    List,
 }
 
 /// Why a command failed. `main` prints the error and its sources (`chain`), so no message
@@ -64,6 +86,9 @@ enum Error {
     Stopped(String),
     #[error("guest `{name}` does not answer on vsock port {port}")]
     Unanswered { name: String, port: u32 },
+    /// The guest refused a display request; the hypervisor's reason.
+    #[error("guest `{name}`: {reason}")]
+    Display { name: String, reason: String },
     /// The plan of a start has a refused change; the message is the plan's lines.
     #[error("{}", .0.to_string().trim_end())]
     Refused(Plan),
@@ -94,6 +119,66 @@ fn read(path: &Path) -> Result<(Config, PathBuf), Error> {
     Ok((Config::parse(&text, &home)?, home))
 }
 
+/// The directory of links to the running guests' control sockets (`config::running`).
+fn running() -> Result<PathBuf, Error> {
+    Ok(config::running(&std::env::home_dir().ok_or(Error::Home)?))
+}
+
+/// The control socket of the running guest `name`, by its link.
+fn socket(name: &str) -> Result<PathBuf, Error> {
+    Ok(running()?.join(name))
+}
+
+/// `hypervisor list`: a line per running guest, its name and its open displays' numbers.
+fn list() -> Result<ExitCode, Error> {
+    let running = running()?;
+    for (name, _) in control::guests(&running) {
+        let open = match control::display(&running.join(&name), Display::List) {
+            Some(Displayed::Open(open)) => open,
+            _ => Vec::new(),
+        };
+        let numbers: Vec<String> = open.iter().map(|open| open.display.to_string()).collect();
+        println!(
+            "{}",
+            [name]
+                .into_iter()
+                .chain(numbers)
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `hypervisor display`: asks the running guest `name` for `action`, and prints the display it
+/// opened or the open ones.
+fn display(name: String, action: Action) -> Result<ExitCode, Error> {
+    let request = match action {
+        Action::Open => Display::Open,
+        Action::Close { display } => Display::Close { display },
+        Action::List => Display::List,
+    };
+    match control::display(&socket(&name)?, request) {
+        None => Err(Error::Stopped(name)),
+        Some(Displayed::Refused(reason)) => Err(Error::Display { name, reason }),
+        Some(Displayed::Opened(display)) => {
+            println!("{display}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Displayed::Closed) => Ok(ExitCode::SUCCESS),
+        Some(Displayed::Open(open)) => {
+            for open in open {
+                let (width, height) = open.pixels;
+                println!(
+                    "{} {width}x{height} {} Hz {}",
+                    open.display, open.refresh, open.screen
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let result = match Command::parse() {
         #[cfg(target_os = "macos")]
@@ -102,13 +187,14 @@ fn main() -> ExitCode {
         Command::Plan { configuration } => run::plan(&configuration),
         #[cfg(not(target_os = "macos"))]
         Command::Run { .. } | Command::Plan { .. } => Err(Error::Unsupported),
-        Command::Console { configuration } => {
-            read(&configuration).and_then(|(config, _)| console::console(&config))
+        Command::List => list(),
+        Command::Display { guest, action } => display(guest, action.unwrap_or(Action::Open)),
+        Command::Console { guest } => {
+            socket(&guest).and_then(|socket| console::console(&socket, guest))
         }
-        Command::Connect {
-            configuration,
-            port,
-        } => read(&configuration).and_then(|(config, _)| connect::connect(config, port)),
+        Command::Connect { guest, port } => {
+            socket(&guest).and_then(|socket| connect::connect(&socket, guest, port))
+        }
     };
     result.unwrap_or_else(|error| {
         eprintln!("{}", chain(&error));
@@ -137,6 +223,11 @@ mod tests {
             chain(&Error::Stopped("dev".into())),
             "guest `dev` does not run"
         );
+        let refused = Error::Display {
+            name: "dev".into(),
+            reason: "display 3 is not open".into(),
+        };
+        assert_eq!(chain(&refused), "guest `dev`: display 3 is not open");
     }
 
     /// A refused start prints the plan's lines without a trailing newline.

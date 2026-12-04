@@ -2,14 +2,13 @@
 //! `ProxyCommand` wants them.
 
 use std::io::Write;
+use std::path::Path;
 use std::process::ExitCode;
-
-use hypervisor_core::config::Config;
 
 use crate::{Error, control, forward};
 
-/// Joins standard input and output to the guest's vsock `port` until either side ends, then
-/// exits the process with status 0.
+/// Joins standard input and output to vsock `port` of the guest `name`, whose hypervisor listens
+/// at `socket`, until either side ends, then exits the process with status 0.
 ///
 /// The running hypervisor makes the connection and passes its descriptor over the control
 /// socket, so the bytes cross neither process again. The control stream stays open as long as
@@ -20,15 +19,13 @@ use crate::{Error, control, forward};
 ///
 /// `Error::Stopped` when no hypervisor answers for the guest, `Error::Unanswered` when the guest
 /// does not answer on `port`.
-pub fn connect(config: Config, port: u32) -> Result<ExitCode, Error> {
+pub fn connect(socket: &Path, name: String, port: u32) -> Result<ExitCode, Error> {
     // No hypervisor answering at the socket is what "does not run" means, whatever the error.
-    let stream = control::request(&config.control_socket(), control::Request::Connect { port })
-        .map_err(|_| Error::Stopped(config.name.clone()))?;
+    let stream = control::request(socket, control::Request::Connect { port })
+        .map_err(|_| Error::Stopped(name.clone()))?;
     // The hypervisor closes the stream without a descriptor when the guest does not answer.
-    let guest = control::receive_descriptor(&stream).map_err(|_| Error::Unanswered {
-        name: config.name,
-        port,
-    })?;
+    let guest =
+        control::receive_descriptor(&stream).map_err(|_| Error::Unanswered { name, port })?;
     std::thread::scope(|scope| {
         scope.spawn(|| {
             forward::copy(std::io::stdin(), &guest);

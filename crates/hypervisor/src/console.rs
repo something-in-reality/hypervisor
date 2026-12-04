@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use hypervisor_core::config::Config;
 use rustix::termios::{self, OptionalActions, Termios};
 
 use crate::{Error, control, file};
@@ -79,17 +78,17 @@ impl Console {
     }
 }
 
-/// `hypervisor console`: joins the terminal to the serial console of the guest `config` runs.
+/// `hypervisor console`: joins the terminal to the serial console of the guest `name`, whose
+/// hypervisor listens at `socket`.
 ///
 /// # Errors
 ///
 /// `Error::Stopped` when no hypervisor answers for the guest.
-pub fn console(config: &Config) -> Result<ExitCode, Error> {
-    let socket = config.control_socket();
+pub fn console(socket: &Path, name: String) -> Result<ExitCode, Error> {
     // No hypervisor answering at the socket is what "does not run" means, whatever the error.
-    let stream = control::request(&socket, control::Request::Console)
-        .map_err(|_| Error::Stopped(config.name.clone()))?;
-    join(stream).map_err(file(&socket))?;
+    let stream =
+        control::request(socket, control::Request::Console).map_err(|_| Error::Stopped(name))?;
+    join(stream).map_err(file(socket))?;
     Ok(ExitCode::SUCCESS)
 }
 
