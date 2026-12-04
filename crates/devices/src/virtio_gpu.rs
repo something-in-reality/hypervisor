@@ -342,9 +342,17 @@ const DISPLAYID: u8 = 0x70;
 const DISPLAYID_TIMING: u8 = 0x03;
 
 /// An EDID 1.4 base block and a DisplayID extension for one mode of `pixels` at `refresh` Hz
-/// on a panel of `millimetres`. The mode is DisplayID's detailed timing, which holds any size and
-/// pixel clock a Mac screen has (an EDID detailed timing stops at 4095 pixels and 655.35 MHz).
-pub fn edid(pixels: (u32, u32), millimetres: (u32, u32), refresh: u32) -> [u8; 256] {
+/// on a panel of `millimetres`, named `name` (its first 13 bytes) with serial number `serial`.
+/// The mode is DisplayID's detailed timing, which holds any size and pixel clock a Mac screen has
+/// (an EDID detailed timing stops at 4095 pixels and 655.35 MHz). The serial number is in its
+/// string descriptor, which a numeric serial of 0 would not stand for.
+pub fn edid(
+    pixels: (u32, u32),
+    millimetres: (u32, u32),
+    refresh: u32,
+    name: &str,
+    serial: u32,
+) -> [u8; 256] {
     let mut e = [0u8; 256];
     e[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
     // Manufacturer `HYP` (5-bit letters), product 1, week 1 of 2026, EDID 1.4.
@@ -352,6 +360,7 @@ pub fn edid(pixels: (u32, u32), millimetres: (u32, u32), refresh: u32) -> [u8; 2
     let maker = id(b'H') << 10 | id(b'Y') << 5 | id(b'P');
     e[8..10].copy_from_slice(&maker.to_be_bytes());
     e[10] = 1;
+    e[12..16].copy_from_slice(&serial.to_le_bytes());
     (e[16], e[17], e[18], e[19]) = (1, (2026 - 1990) as u8, 1, 4);
     // Digital input, 8 bits per colour; size in cm; gamma 2.2; sRGB.
     e[20] = 0xa0;
@@ -363,11 +372,10 @@ pub fn edid(pixels: (u32, u32), millimetres: (u32, u32), refresh: u32) -> [u8; 2
     e[25..35].copy_from_slice(&[0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54]);
     // No standard timings.
     e[38..54].fill(0x01);
-    // The monitor name, between dummy descriptors.
+    // The monitor name and serial number, after a dummy descriptor and before one.
     e[57] = 0x10;
-    e[72..77].copy_from_slice(&[0, 0, 0, 0xfc, 0]);
-    e[77..90].copy_from_slice(b"Mac display\n ");
-    e[93] = 0x10;
+    e[72..90].copy_from_slice(&descriptor(0xfc, name));
+    e[90..108].copy_from_slice(&descriptor(0xff, &serial.to_string()));
     e[111] = 0x10;
     e[126] = 1;
     e[127] = checksum(&e[..127]);
@@ -398,6 +406,19 @@ pub fn edid(pixels: (u32, u32), millimetres: (u32, u32), refresh: u32) -> [u8; 2
     x[28] = checksum(&x[1..28]);
     x[127] = checksum(&x[..127]);
     e
+}
+
+/// A display descriptor of `tag` holding `text`: at most 13 bytes, ended by a line feed and
+/// padded with spaces.
+fn descriptor(tag: u8, text: &str) -> [u8; 18] {
+    let mut d = [b' '; 18];
+    d[..5].copy_from_slice(&[0, 0, 0, tag, 0]);
+    let text = &text.as_bytes()[..text.len().min(13)];
+    d[5..5 + text.len()].copy_from_slice(text);
+    if text.len() < 13 {
+        d[5 + text.len()] = b'\n';
+    }
+    d
 }
 
 /// The byte that makes `bytes` and itself sum to 0.
@@ -450,13 +471,16 @@ mod tests {
 
     #[test]
     fn edid_checks_out() {
-        let e = edid((3024, 1964), (302, 196), 120);
+        let e = edid((3024, 1964), (302, 196), 120, "dev 1", 1);
         let sum = |bytes: &[u8]| bytes.iter().fold(0u8, |sum, b| sum.wrapping_add(*b));
         assert_eq!(
             (sum(&e[..128]), sum(&e[128..]), sum(&e[129..157])),
             (0, 0, 0)
         );
         assert_eq!((e[21], e[22], e[126], e[128]), (30, 19, 1, DISPLAYID));
+        assert_eq!(&e[72..90], b"\0\0\0\xfc\0dev 1\n       ");
+        assert_eq!(&e[90..108], b"\0\0\0\xff\01\n           ");
+        assert_eq!(&e[12..16], &[1, 0, 0, 0]);
         // 3024 and 1964 less one, and the pixel clock: 3184 × 2004 × 120 Hz in 10 kHz units.
         let t = &e[136..156];
         assert_eq!(u16::from_le_bytes([t[4], t[5]]), 3023);

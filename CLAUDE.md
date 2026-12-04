@@ -214,9 +214,11 @@ is. When a step lands, its paragraph moves into "Display" in the present tense.
 
 ### The model
 
-- A guest with `gpu = true` in its file has the GPU device, with the sixteen scanouts
-  virtio-gpu allows (`VIRTIO_GPU_MAX_SCANOUTS`). `gpu` replaces `displays`: the file says that the
-  machine has the device, never how many windows are open. A guest without it is headless as now.
+- Every guest has the GPU device, with the sixteen scanouts virtio-gpu allows
+  (`VIRTIO_GPU_MAX_SCANOUTS`). The file has no key for it: `displays` goes, and nothing says how
+  many windows are open or whether there may be any.
+- No guest is saved. Virtualization.framework refuses to save a machine with the device, so a stop
+  powers the guest off and a start boots it.
 - A **display** is one scanout. It is either off, which the guest sees as a connector with nothing
   plugged in, or shown in exactly one Mac window. Opening a window plugs the display in; closing
   the window unplugs it. The guest keeps running with every display off.
@@ -246,7 +248,7 @@ is. When a step lands, its paragraph moves into "Display" in the present tense.
   screen. A window's close button is `Close` for its display.
 - `hypervisor display <guest> [open | close <n> | list]`, `open` by default, finds the guest by
   name among the running ones (`<running>/<name>`, as `peers` does) and sends the request. It
-  fails with one line when the guest does not run or has no GPU device.
+  fails with one line when the guest does not run.
 - The app is an accessory, without a Dock icon, while no display is open, and regular while one
   is. `Open` activates the app and makes the new window key: the user asked for it at that moment.
   Nothing else takes focus. A guest's start opens no window.
@@ -263,8 +265,8 @@ is. When a step lands, its paragraph moves into "Display" in the present tense.
 
 ### The guest
 
-What `nixosModules.guest` provides when the guest's file has `gpu = true`: the device's side of the
-model and nothing a user chooses.
+What `nixosModules.guest` provides for the device: its side of the model and nothing a user
+chooses.
 
 - The device's driver stack: Mesa with Venus and zink, as in "Display", and the kernel with the
   patch of "Timing".
@@ -317,6 +319,9 @@ per display, and nothing in it names a count of displays.
 ### What goes
 
 - `displays` in the file, `Hardware`'s display count, and "one borderless window covers a screen".
+- Saving and restoring: `saved`, `machine.vzsave` and `machine.json`, `plan::unsaved` and the
+  plan's lines about a stop, the stop's sync-and-save branch and its 49 s limit, and the clock step
+  after a restore.
 - The click that covers the screen again, and the release chord's uncover.
 - `HYPERVISOR_TEST_SCREEN=built-in`: a scratch guest's display is an ordinary window opened without
   activation. `offscreen` stays, as the display without a window that tests run on.
@@ -331,7 +336,7 @@ Each step lands with its tests green; the next starts from it.
 | 1 | `devices`: sixteen scanouts, each on or off; per-display EDID with identity; the display event on a change | Device tests on Linux: a driver sees a display plugged in, its mode changed, unplugged |
 | 2 | `gputest`, offscreen, the Mac's screen untouched: niri starts with every display off; a display plugged in becomes an output; a changed mode is followed; a second display is a second output; unplugged, its windows move | The table's new rows pass. A row that fails here changes the model before any window is written (a display niri needs at start stays on without a window, on the offscreen presenter) |
 | 3 | `vz`: windows and presenters made and ended with their displays; the ordinary window; resize, full screen and screen change set the mode | A scratch guest on the built-in panel: open, resize, full screen, close, open two |
-| 4 | The `Display` request, `hypervisor display`, the app's presence, `gpu` in the file and the plan | `hypervisor display <guest>` opens a window on a running guest; the guest runs on after the last closes |
+| 4 | The `Display` request, `hypervisor display` and `list`, commands by guest name, the app's presence; `displays` leaves the file; saving and restoring are deleted | `hypervisor display <guest>` opens a window on a running guest; the guest runs on after the last closes |
 | 5 | The pointer by output geometry; tracking over a window that is not key | Two displays arranged in niri against their order: the pointer lands where the cursor is |
 | 6 | Timing on the host: the feature bit, the answering rule (tick or deadline) in `core::display`, the offscreen presenter answering on its clock | Replay tests on Linux; an unpatched gputest guest keeps today's figures, offscreen |
 | 7 | The guest kernel patch | A patched gputest guest, offscreen at 60 and at 120 Hz, flushes exactly that many times a second |

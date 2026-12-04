@@ -315,8 +315,8 @@ struct Image<P> {
     backing: Backing,
 }
 
-/// The scanout's size in pixels, its panel's in millimetres, and the panel's refresh rate in
-/// hertz.
+/// A display's mode: its size in pixels, its panel's in millimetres, and the panel's refresh
+/// rate in hertz.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Display {
     pub pixels: (u32, u32),
@@ -356,13 +356,18 @@ pub enum Cursor {
 
 pub struct Gpu<R, P: Pixels = Vec<u8>> {
     renderer: R,
-    /// The scanouts' sizes.
-    displays: Vec<Display>,
+    /// The guest's name, by which each display's EDID names it: `<guest> <index>`.
+    guest: String,
+    /// The display plugged into each scanout, by its mode; `None` where none is.
+    displays: [Option<Display>; MAX_SCANOUTS],
+    /// The events the configuration space reports (`events_read`) until the driver clears them.
+    events: u32,
     images: HashMap<u32, Image<P>>,
     blobs: HashMap<u32, Blob<P>>,
     /// The renderer's contexts.
     contexts: BTreeSet<u32>,
-    scanouts: Vec<Scanout>,
+    /// What the guest set each scanout to show.
+    scanouts: [Scanout; MAX_SCANOUTS],
     /// Shows each flushed frame of a scanout.
     present: Present<P>,
     /// Shows the guest's pointer.
@@ -373,19 +378,21 @@ pub struct Gpu<R, P: Pixels = Vec<u8>> {
 const PAGE: u64 = 16 << 10;
 
 impl<R: Renderer, P: Pixels> Gpu<R, P> {
-    /// A device with one scanout per display, forwarding to `renderer`. `present` takes each
-    /// flushed frame of a scanout and returns its number, by which the flush's answer waits for
-    /// the display (`Wait::Shown`).
+    /// A device of guest `guest` with `MAX_SCANOUTS` scanouts and no display plugged in,
+    /// forwarding to `renderer`. `present` takes each flushed frame of a display and returns its
+    /// number, by which the flush's answer waits for the display (`Wait::Shown`).
     pub fn new(
         renderer: R,
-        displays: Vec<Display>,
+        guest: &str,
         present: impl FnMut(usize, Frame<'_, P>) -> u64 + 'static,
         cursor: impl FnMut(Cursor) + 'static,
     ) -> Gpu<R, P> {
         Gpu {
             renderer,
-            scanouts: vec![Scanout::None; displays.len()],
-            displays,
+            guest: guest.to_owned(),
+            displays: [None; MAX_SCANOUTS],
+            events: 0,
+            scanouts: [Scanout::None; MAX_SCANOUTS],
             images: HashMap::new(),
             blobs: HashMap::new(),
             contexts: BTreeSet::new(),
@@ -415,21 +422,25 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
         self.scanouts.fill(Scanout::None);
     }
 
-    /// Sets scanout `index`'s size and returns the configuration space that tells the guest
-    /// (`VIRTIO_GPU_EVENT_DISPLAY`).
-    pub fn resize(&mut self, index: usize, display: Display) -> Vec<u8> {
-        if let Some(slot) = self.displays.get_mut(index) {
-            *slot = display;
-        }
-        let mut bytes = self.config();
-        bytes[..4].copy_from_slice(&EVENT_DISPLAY.to_le_bytes());
-        bytes
+    /// Plugs a display of mode `display` into scanout `index`, sets the mode of the one there,
+    /// or with `None` unplugs it, and returns the configuration space that tells the guest
+    /// (`VIRTIO_GPU_EVENT_DISPLAY`); `None` when `index` is no scanout.
+    pub fn display(&mut self, index: usize, display: Option<Display>) -> Option<Vec<u8>> {
+        *self.displays.get_mut(index)? = display;
+        self.events |= EVENT_DISPLAY;
+        Some(self.config())
+    }
+
+    /// The driver wrote `events` to `events_clear`: they are no longer reported.
+    pub fn clear(&mut self, events: u32) {
+        self.events &= !events;
     }
 
     /// The configuration space's bytes.
     pub fn config(&self) -> Vec<u8> {
         config {
-            num_scanouts: self.displays.len() as u32,
+            events_read: self.events,
+            num_scanouts: MAX_SCANOUTS as u32,
             num_capsets: self.renderer.capsets(),
             blob_alignment: PAGE as u32,
             ..Default::default()
@@ -479,16 +490,18 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                     ..Default::default()
                 };
                 for (mode, display) in info.pmodes.iter_mut().zip(&self.displays) {
-                    *mode = display_one {
-                        r: rect {
-                            x: 0,
-                            y: 0,
-                            width: display.pixels.0,
-                            height: display.pixels.1,
-                        },
-                        enabled: 1,
-                        flags: 0,
-                    };
+                    if let Some(display) = display {
+                        *mode = display_one {
+                            r: rect {
+                                x: 0,
+                                y: 0,
+                                width: display.pixels.0,
+                                height: display.pixels.1,
+                            },
+                            enabled: 1,
+                            flags: 0,
+                        };
+                    }
                 }
                 Ok(now(info.as_bytes().to_vec()))
             }
@@ -500,15 +513,21 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                     .ok_or(RESP_ERR_INVALID_SCANOUT_ID)?;
                 let mut response = resp_edid {
                     hdr: reply(RESP_OK_EDID, hdr),
-                    size: 256,
+                    size: 0,
                     padding: 0,
                     edid: [0; 1024],
                 };
-                response.edid[..256].copy_from_slice(&edid(
-                    display.pixels,
-                    display.millimetres,
-                    display.refresh,
-                ));
+                // A scanout with no display has no EDID, as a connector with nothing plugged in.
+                if let Some(display) = display {
+                    response.size = 256;
+                    response.edid[..256].copy_from_slice(&edid(
+                        display.pixels,
+                        display.millimetres,
+                        display.refresh,
+                        &self.name(c.scanout),
+                        c.scanout,
+                    ));
+                }
                 Ok(now(response.as_bytes().to_vec()))
             }
             CMD_GET_CAPSET_INFO => {
@@ -833,16 +852,27 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
             .collect())
     }
 
-    /// Hands a flush of scanout `index` to the display, and returns the frame's number.
+    /// Hands a flush of scanout `index` to its display, and returns the frame's number; `None`
+    /// when no display is plugged in there.
     fn flushed(&mut self, index: usize) -> Option<u64> {
         let Gpu {
+            displays,
             scanouts,
             images,
             blobs,
             present,
             ..
         } = self;
+        displays[index]?;
         frame(scanouts[index], images, blobs).map(|frame| present(index, frame))
+    }
+
+    /// Display `index`'s name: `<guest> <index>`, the guest's name shortened to fit the EDID's
+    /// 13 bytes.
+    fn name(&self, index: u32) -> String {
+        let index = format!(" {index}");
+        let guest: String = self.guest.chars().take(13 - index.len()).collect();
+        format!("{guest}{index}")
     }
 }
 
@@ -1056,14 +1086,26 @@ mod tests {
     /// The frames a device presented: each one's scanout, size and pixels.
     type Shown = std::rc::Rc<std::cell::RefCell<Vec<(usize, u32, u32, Vec<u8>)>>>;
 
-    /// A device with one display on `renderer`, and the frames it presents.
+    /// A display of 2 by 2 pixels.
+    const SMALL: Display = Display {
+        pixels: (2, 2),
+        millimetres: (1, 1),
+        refresh: 60,
+    };
+
+    /// A device of guest `dev` on `renderer` with display 0 plugged in, and the frames it
+    /// presents.
     fn device(renderer: Recorded) -> (Gpu<Recorded>, Shown) {
+        let (mut gpu, shown) = unplugged(renderer);
+        gpu.display(0, Some(SMALL)).unwrap();
+        gpu.clear(EVENT_DISPLAY);
+        (gpu, shown)
+    }
+
+    /// A device of guest `dev` on `renderer` with no display plugged in, and the frames it
+    /// presents.
+    fn unplugged(renderer: Recorded) -> (Gpu<Recorded>, Shown) {
         let shown = Shown::default();
-        let display = Display {
-            pixels: (2, 2),
-            millimetres: (1, 1),
-            refresh: 60,
-        };
         let present = {
             let shown = shown.clone();
             move |index, frame: Frame<'_, Vec<u8>>| {
@@ -1072,7 +1114,7 @@ mod tests {
                 shown.len() as u64
             }
         };
-        (Gpu::new(renderer, vec![display], present, |_| {}), shown)
+        (Gpu::new(renderer, "dev", present, |_| {}), shown)
     }
 
     /// A request: its header, then the bytes of `body`.
@@ -1095,6 +1137,164 @@ mod tests {
     /// The response type of a reply.
     fn answered(reply: &Reply) -> u32 {
         split::<ctrl_hdr>(&reply.bytes).unwrap().0.type_
+    }
+
+    /// What the driver reads of the displays: `events_read`, then each scanout's enabled flag and
+    /// size from `GET_DISPLAY_INFO`, and its EDID's size, name and size in pixels from `GET_EDID`.
+    fn read(gpu: &mut Gpu<Recorded>, config: &[u8]) -> (u32, Vec<Read>) {
+        let ram = Ram(Vec::new());
+        let events = super::config::read_from_bytes(config).unwrap().events_read;
+        let info = gpu.process(&request(CMD_GET_DISPLAY_INFO, 0, 0, &[]), &ram);
+        let info = resp_display_info::read_from_bytes(&info.bytes).unwrap();
+        let displays = (0..MAX_SCANOUTS as u32)
+            .map(|scanout| {
+                let get = get_edid {
+                    scanout,
+                    padding: 0,
+                };
+                let edid = gpu.process(&request(CMD_GET_EDID, 0, 0, &[get.as_bytes()]), &ram);
+                let edid = resp_edid::read_from_bytes(&edid.bytes).unwrap();
+                let e = &edid.edid;
+                // DisplayID's detailed timing: the width and height, each less one.
+                let size = |at: usize| u32::from(u16::from_le_bytes([e[at], e[at + 1]])) + 1;
+                let mode = info.pmodes[scanout as usize];
+                Read {
+                    enabled: mode.enabled == 1,
+                    info: (mode.r.width, mode.r.height),
+                    edid: (edid.size > 0).then(|| {
+                        let text = |at: usize| {
+                            let text = String::from_utf8_lossy(&e[at + 5..at + 18]).into_owned();
+                            text.split('\n').next().unwrap().to_owned()
+                        };
+                        (text(72), text(90), (size(140), size(148)))
+                    }),
+                }
+            })
+            .collect();
+        (events, displays)
+    }
+
+    /// A scanout as the driver reads it: enabled or not, its size in the display info, and its
+    /// EDID's name, serial number and size.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Read {
+        enabled: bool,
+        info: (u32, u32),
+        edid: Option<(String, String, (u32, u32))>,
+    }
+
+    const OFF: Read = Read {
+        enabled: false,
+        info: (0, 0),
+        edid: None,
+    };
+
+    /// Scanout `index` showing a display of `pixels`, the others off.
+    fn on(index: usize, pixels: (u32, u32)) -> Vec<Read> {
+        (0..MAX_SCANOUTS)
+            .map(|scanout| {
+                if scanout != index {
+                    return OFF;
+                }
+                Read {
+                    enabled: true,
+                    info: pixels,
+                    edid: Some((format!("dev {index}"), index.to_string(), pixels)),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_driver_sees_a_display_plugged_in_its_mode_changed_and_unplugged() {
+        let (mut gpu, _) = unplugged(Recorded::default());
+        let config = gpu.config();
+        assert_eq!(
+            super::config::read_from_bytes(&config).unwrap().num_scanouts,
+            16
+        );
+        let off: Vec<Read> = (0..MAX_SCANOUTS).map(|_| OFF).collect();
+        assert_eq!(read(&mut gpu, &config), (0, off.clone()));
+        let large = Display {
+            pixels: (3600, 2338),
+            millimetres: (360, 234),
+            refresh: 120,
+        };
+        let plugged = gpu.display(3, Some(large)).unwrap();
+        assert_eq!(read(&mut gpu, &plugged), (EVENT_DISPLAY, on(3, (3600, 2338))));
+        // The driver writes the event to `events_clear` once it has read the displays.
+        gpu.clear(EVENT_DISPLAY);
+        let cleared = gpu.config();
+        assert_eq!(read(&mut gpu, &cleared).0, 0);
+        let changed = gpu.display(3, Some(SMALL)).unwrap();
+        assert_eq!(read(&mut gpu, &changed), (EVENT_DISPLAY, on(3, (2, 2))));
+        gpu.clear(EVENT_DISPLAY);
+        let unplugged = gpu.display(3, None).unwrap();
+        assert_eq!(read(&mut gpu, &unplugged), (EVENT_DISPLAY, off));
+        assert_eq!(gpu.display(MAX_SCANOUTS, Some(SMALL)), None);
+        let get = get_edid {
+            scanout: MAX_SCANOUTS as u32,
+            padding: 0,
+        };
+        let ram = Ram(Vec::new());
+        let edid = gpu.process(&request(CMD_GET_EDID, 0, 0, &[get.as_bytes()]), &ram);
+        assert_eq!(answered(&edid), RESP_ERR_INVALID_SCANOUT_ID);
+    }
+
+    #[test]
+    fn a_long_guest_name_is_shortened_to_keep_the_displays_index() {
+        let (mut gpu, _) = unplugged(Recorded::default());
+        gpu.guest = "a-long-guest-name".into();
+        assert_eq!(gpu.name(12), "a-long-gue 12");
+    }
+
+    #[test]
+    fn a_flush_to_a_display_that_is_off_is_answered_and_shows_nothing() {
+        let ram = Ram(Vec::new());
+        let (mut gpu, shown) = device(Recorded::default());
+        let r = rect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        let create = resource_create_2d {
+            resource_id: 1,
+            format: FORMAT_B8G8R8X8_UNORM,
+            width: 2,
+            height: 2,
+        };
+        let scanout = set_scanout {
+            r,
+            scanout_id: 0,
+            resource_id: 1,
+        };
+        let flush = resource_flush {
+            r,
+            resource_id: 1,
+            padding: 0,
+        };
+        for request in [
+            request(CMD_RESOURCE_CREATE_2D, 0, 0, &[create.as_bytes()]),
+            request(CMD_SET_SCANOUT, 0, 0, &[scanout.as_bytes()]),
+        ] {
+            assert_eq!(answered(&gpu.process(&request, &ram)), RESP_OK_NODATA);
+        }
+        let flush = request(CMD_RESOURCE_FLUSH, FLAG_FENCE, 0, &[flush.as_bytes()]);
+        gpu.display(0, None).unwrap();
+        let reply = gpu.process(&flush, &ram);
+        assert_eq!(answered(&reply), RESP_OK_NODATA);
+        assert!(matches!(reply.wait, Wait::Now));
+        assert!(shown.borrow().is_empty());
+        // Plugged in again, the scanout the guest set shows.
+        gpu.display(0, Some(SMALL)).unwrap();
+        assert!(matches!(
+            gpu.process(&flush, &ram).wait,
+            Wait::Shown {
+                display: 0,
+                frame: 1
+            }
+        ));
     }
 
     #[test]
