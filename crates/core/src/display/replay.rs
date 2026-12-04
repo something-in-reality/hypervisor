@@ -10,10 +10,14 @@
 //!
 //! The presenter is `vz::display::presenter`'s loop: with a frame staged and a drawable free it
 //! takes the newest frame, and the copy takes [`COPY`] seconds.
+//!
+//! A guest that sends its flip event on the flush's answer is modelled as a compositor that
+//! flushes a fixed time after each answer, against a screen's ticks, an occluded window's
+//! deadlines, or an offscreen display's own clock.
 
 use std::collections::VecDeque;
 
-use super::{DRAWABLES, Event, Mailbox, Refresh, recording};
+use super::{Clock, DRAWABLES, Event, Mailbox, Refresh, recording};
 
 const FAST: f64 = 1.0 / 120.0;
 const SLOW: f64 = 1.0 / 24.0;
@@ -29,7 +33,7 @@ struct Frame {
 /// Replays `events` on a display whose first refresh is at `phase` seconds.
 fn replay(events: &[(f64, Event)], phase: f64) -> Vec<Frame> {
     let mut frames = Vec::new();
-    let mut mailbox = Mailbox::<usize, ()>::default();
+    let mut mailbox = Mailbox::<usize, ()>::numbered_from(0, Clock::screen(120));
     let mut refresh = Refresh::default();
     // Drawables presented and not yet on the screen: the frame and when its copy is done.
     let mut presented = VecDeque::<(usize, f64)>::new();
@@ -168,5 +172,91 @@ fn a_burst_on_a_still_screen_loses_at_most_its_first_slow_interval() {
             .position(|frame| frame.flushed - began > SLOW)
             .unwrap();
         assert_whole(&frames[fast..], 3.0);
+    }
+}
+
+/// The flushes of a guest whose compositor flushes `work` seconds after each answer, for
+/// `seconds`, on a display of `clock`: a screen's ticks every period from `phase` when it has
+/// `Some`, none for an occluded window.
+fn paced(work: f64, clock: Clock, phase: Option<f64>, seconds: f64) -> Vec<f64> {
+    let mut mailbox = Mailbox::<(), f64>::numbered_from(0, clock);
+    let period = match clock {
+        Clock::Screen { period } | Clock::Own { period } => period,
+    };
+    let mut flushes = Vec::new();
+    let mut flushed = 1.0;
+    while flushed < 1.0 + seconds {
+        flushes.push(flushed);
+        let number = mailbox.stage(());
+        assert_eq!(mailbox.after(number, true, flushed), None);
+        mailbox.take_if(|_| true).expect("the staged frame");
+        let copied = flushed + COPY;
+        assert!(
+            mailbox.copied(number, copied).is_empty(),
+            "a paced answer at the copy"
+        );
+        let deadline = mailbox.deadline().expect("a paced answer due");
+        let tick = phase.map(|phase| phase + ((copied - phase) / period).floor() * period + period);
+        let answered = match tick {
+            Some(tick) if tick <= deadline => {
+                assert!(mailbox.expired(tick - 1e-9).is_empty());
+                (mailbox.tick(tick), tick)
+            }
+            _ => (mailbox.expired(deadline), deadline),
+        };
+        assert_eq!(answered.0, [flushed], "one answer, its own");
+        flushed = answered.1 + work;
+    }
+    flushes
+}
+
+/// The intervals between `flushes`, in refreshes of `hz`.
+fn refreshes(flushes: &[f64], hz: f64) -> Vec<f64> {
+    flushes
+        .windows(2)
+        .map(|pair| ((pair[1] - pair[0]) * hz * 1e6).round() / 1e6)
+        .collect()
+}
+
+#[test]
+fn a_paced_guest_flushes_a_refresh_of_its_screen_apart() {
+    for hz in [60, 120] {
+        for phase in [0.0, 0.001, 0.004] {
+            let flushes = paced(0.003, Clock::screen(hz), Some(phase), 1.0);
+            // From the first answer on, which the first flush came at no refresh before.
+            let intervals = refreshes(&flushes[1..], f64::from(hz));
+            assert!(
+                intervals.iter().all(|&n| n == 1.0),
+                "{hz} Hz: {intervals:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_late_frame_takes_the_next_refresh_and_the_one_after_is_on_time() {
+    // The compositor takes 1.2 refreshes after its event: each frame takes two.
+    let flushes = paced(0.01, Clock::screen(120), Some(0.0), 0.5);
+    assert!(refreshes(&flushes[1..], 120.0).iter().all(|&n| n == 2.0));
+}
+
+#[test]
+fn an_occluded_window_holds_a_flush_one_period_after_its_copy_at_most() {
+    let work = 0.002;
+    let flushes = paced(work, Clock::screen(120), None, 1.0);
+    for pair in flushes.windows(2) {
+        assert!((pair[1] - pair[0] - (COPY + 1.0 / 120.0 + work)).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn an_offscreen_display_answers_its_own_refreshes_exactly() {
+    for hz in [60, 120] {
+        let flushes = paced(0.002, Clock::own(hz), None, 3.0);
+        let second = flushes
+            .iter()
+            .filter(|&&at| (2.0..3.0).contains(&at))
+            .count();
+        assert_eq!(second, hz as usize);
     }
 }

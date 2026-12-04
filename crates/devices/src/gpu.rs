@@ -189,8 +189,14 @@ pub enum Wait {
     /// Unmapping `size` bytes at `offset` in the host-visible region.
     Unmap { offset: u64, size: u64 },
     /// Display `display` copying frame `frame` for the screen: a flush is answered then, so a
-    /// driver that waits for the answer reuses no buffer the copy still reads.
-    Shown { display: usize, frame: u64 },
+    /// driver that waits for the answer reuses no buffer the copy still reads; a `paced` one
+    /// (fenced, from a driver that accepted `F_FLUSH_REFRESH`) at the display's first refresh
+    /// after that copy.
+    Shown {
+        display: usize,
+        frame: u64,
+        paced: bool,
+    },
 }
 
 /// The answer to a request: the bytes for its writable buffers, and when to give them.
@@ -372,6 +378,8 @@ pub struct Gpu<R, P: Pixels = Vec<u8>> {
     present: Present<P>,
     /// Shows the guest's pointer.
     cursor: Box<dyn FnMut(Cursor)>,
+    /// Whether the driver accepted `F_FLUSH_REFRESH`: its fenced flushes are paced.
+    paced: bool,
 }
 
 /// The host's page size: the alignment of blob sizes and offsets in the host-visible region.
@@ -398,7 +406,13 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
             contexts: BTreeSet::new(),
             present: Box::new(present),
             cursor: Box::new(cursor),
+            paced: false,
         }
+    }
+
+    /// The driver accepted `features`, the feature bits it negotiated.
+    pub fn negotiated(&mut self, features: u64) {
+        self.paced = features & 1 << F_FLUSH_REFRESH != 0;
     }
 
     /// The blobs mapped in the host-visible region: each one's offset and size.
@@ -410,8 +424,10 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
     }
 
     /// The driver reset the device: every context and resource is destroyed and no scanout shows
-    /// one, as before the driver's first request. What `mapped` lists is unmapped first.
+    /// one, as before the driver's first request, and no feature is negotiated. What `mapped`
+    /// lists is unmapped first.
     pub fn reset(&mut self) {
+        self.paced = false;
         for ctx_id in std::mem::take(&mut self.contexts) {
             let _ = self.renderer.destroy_context(ctx_id);
         }
@@ -640,6 +656,7 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
             CMD_RESOURCE_FLUSH => {
                 let (c, _) = parse::<resource_flush>(body)?;
                 let mut reply = now(reply(RESP_OK_NODATA, hdr).as_bytes().to_vec());
+                let paced = self.paced && hdr.flags & FLAG_FENCE != 0;
                 for index in 0..self.scanouts.len() {
                     if self.scanouts[index].shows(c.resource_id)
                         && let Some(frame) = self.flushed(index)
@@ -647,6 +664,7 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                         reply.wait = Wait::Shown {
                             display: index,
                             frame,
+                            paced,
                         };
                     }
                 }
@@ -1275,7 +1293,7 @@ mod tests {
             scanout_id: 0,
             resource_id: 1,
         };
-        let flush = resource_flush {
+        let flush_body = resource_flush {
             r,
             resource_id: 1,
             padding: 0,
@@ -1286,7 +1304,7 @@ mod tests {
         ] {
             assert_eq!(answered(&gpu.process(&request, &ram)), RESP_OK_NODATA);
         }
-        let flush = request(CMD_RESOURCE_FLUSH, FLAG_FENCE, 0, &[flush.as_bytes()]);
+        let flush = request(CMD_RESOURCE_FLUSH, FLAG_FENCE, 0, &[flush_body.as_bytes()]);
         gpu.display(0, None).unwrap();
         let reply = gpu.process(&flush, &ram);
         assert_eq!(answered(&reply), RESP_OK_NODATA);
@@ -1298,9 +1316,25 @@ mod tests {
             gpu.process(&flush, &ram).wait,
             Wait::Shown {
                 display: 0,
-                frame: 1
+                frame: 1,
+                paced: false
             }
         ));
+        // A driver that accepted `F_FLUSH_REFRESH` has its fenced flushes paced, and only those,
+        // until it resets the device.
+        gpu.negotiated(1 << F_FLUSH_REFRESH);
+        assert!(matches!(
+            gpu.process(&flush, &ram).wait,
+            Wait::Shown { paced: true, .. }
+        ));
+        let unfenced = request(CMD_RESOURCE_FLUSH, 0, 0, &[flush_body.as_bytes()]);
+        assert!(matches!(
+            gpu.process(&unfenced, &ram).wait,
+            Wait::Shown { paced: false, .. }
+        ));
+        gpu.reset();
+        gpu.negotiated(1 << F_EDID);
+        assert!(!gpu.paced);
     }
 
     #[test]
@@ -1369,7 +1403,8 @@ mod tests {
             reply.wait,
             Wait::Shown {
                 display: 0,
-                frame: 1
+                frame: 1,
+                paced: false
             }
         ));
         assert_eq!(*shown.borrow(), [(0, 2, 2, (8..24).collect())]);

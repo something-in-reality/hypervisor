@@ -189,6 +189,14 @@ pub(super) fn refresh(index: usize) {
     }
 }
 
+/// Display `index`'s Mac display refreshes `rate` times a second: its view's display link asks
+/// for that rate, on the main thread.
+pub(super) fn set_rate(index: usize, rate: f32) {
+    if let Some(link) = window::view(index).and_then(|view| view.ivars().link.get().cloned()) {
+        link.setPreferredFrameRateRange(CAFrameRateRange::new(rate, rate, rate));
+    }
+}
+
 /// What the Mac's cursor shows over a display's view.
 enum Shown {
     /// The Mac's arrow: the guest has given no pointer image.
@@ -237,13 +245,15 @@ define_class!(
             true
         }
 
-        /// The display refreshed while its full rate is requested: the request ends once the
-        /// guest is quiet.
+        /// The display refreshed while its full rate is requested: the paced answers whose frame
+        /// is copied are given, and the request ends once the guest is quiet.
         #[unsafe(method(refreshed:))]
         fn refreshed(&self, link: &CADisplayLink) {
             let ivars = self.ivars();
+            let now = CACurrentMediaTime();
             let quiet = ivars.screens.screen(ivars.index).is_none_or(|screen| {
-                screen.refresh.lock().unwrap().tick(CACurrentMediaTime())
+                screen.presenter.tick(now);
+                screen.refresh.lock().unwrap().tick(now)
             });
             if quiet {
                 link.setPaused(true);

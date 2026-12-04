@@ -133,6 +133,9 @@ pub(super) fn open(
 
     let target = Target::Layer {
         scale: window.backingScaleFactor(),
+        refresh: window
+            .screen()
+            .map_or(60, |screen| screen.maximumFramesPerSecond().max(1) as u32),
     };
     let presenter = Presenter::new(index, target, staged);
     let view = InputView::new(mtm, screens.clone(), index);

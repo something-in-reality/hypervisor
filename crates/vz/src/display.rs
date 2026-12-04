@@ -180,7 +180,12 @@ impl Screens {
         let Some(screen) = self.screen(index) else {
             return;
         };
-        if std::mem::replace(&mut *screen.size.lock().unwrap(), mode) != mode {
+        let before = std::mem::replace(&mut *screen.size.lock().unwrap(), mode);
+        if before.refresh != mode.refresh {
+            screen.presenter.set_refresh(mode.refresh);
+            input::set_rate(index, mode.refresh as f32);
+        }
+        if before != mode {
             eprintln!(
                 "display {index}: {}x{} pixels, {}x{} mm at {} Hz",
                 mode.pixels.0, mode.pixels.1, mode.millimetres.0, mode.millimetres.1, mode.refresh
@@ -347,11 +352,18 @@ impl Screens {
         screen.presenter.stage(frame)
     }
 
-    /// Calls `then` once display `index` has copied frame `number`, or a later one: at once if
-    /// it has, or if the display is off.
-    pub fn after(&self, index: usize, number: u64, then: impl FnOnce() + Send + 'static) {
+    /// Calls `then` once display `index` has copied frame `number`, or a later one, and if
+    /// `paced` at the display's first refresh after that, one period of its mode at most: at
+    /// once if the display is off.
+    pub fn after(
+        &self,
+        index: usize,
+        number: u64,
+        paced: bool,
+        then: impl FnOnce() + Send + 'static,
+    ) {
         match self.screen(index) {
-            Some(screen) => screen.presenter.after(number, then),
+            Some(screen) => screen.presenter.after(number, paced, then),
             None => then(),
         }
     }

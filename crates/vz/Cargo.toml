@@ -13,6 +13,8 @@ hypervisor-core.workspace = true
 hypervisor-devices = { path = "../devices", features = ["gpu"] }
 log = "0.4"
 libc.workspace = true
+# Mach's time base and thread policies, which libc deprecates for it.
+mach2 = "0.7"
 thiserror.workspace = true
 block2 = "0.6"
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }

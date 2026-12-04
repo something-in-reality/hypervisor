@@ -15,6 +15,12 @@ pub const F_RESOURCE_BLOB: u32 = 3;
 pub const F_CONTEXT_INIT: u32 = 4;
 /// `config.blob_alignment` holds the alignment of blob sizes and mapping offsets (Linux 7.2).
 pub const F_BLOB_ALIGNMENT: u32 = 5;
+/// A `RESOURCE_FLUSH` with `FLAG_FENCE` is answered at the display's first refresh after the
+/// device has copied its frame, one period of the display's mode at most: a driver that sends
+/// its flip event on the answer follows the screen's refreshes. This device's own bit, the last
+/// of the device-specific ones below the transport's (virtio 1.3 §6), which the guest module's
+/// kernel patch accepts.
+pub const F_FLUSH_REFRESH: u32 = 23;
 
 /// The shared memory region that holds mapped blob resources.
 pub const SHM_ID_HOST_VISIBLE: u8 = 1;

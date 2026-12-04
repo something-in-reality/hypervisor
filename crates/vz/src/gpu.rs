@@ -67,6 +67,8 @@ enum Job {
     Request(Vec<u8>, Taken),
     /// A display plugged in or its new mode (`Some`), or unplugged (`None`).
     Display(usize, Option<Display>),
+    /// The feature bits the driver accepted.
+    Features(u64),
     /// The driver reset the device.
     Reset,
 }
@@ -130,6 +132,16 @@ define_class!(
         /// guest that restarts takes it so. The requests not yet answered are dropped, and the
         /// renderer's thread destroys what the last driver made, after the requests it already
         /// holds and before any of the next driver's.
+        /// The driver has accepted its features: the renderer's thread learns them before the
+        /// driver's first request.
+        #[unsafe(method(customVirtioDeviceDidAcceptDriverOk:))]
+        fn did_accept_driver_ok(&self, device: &VZCustomVirtioDevice) {
+            let features = device.negotiatedFeatures().map_or(0, |features| {
+                u64::from(features.subset1()) << 32 | u64::from(features.subset0())
+            });
+            self.job(Job::Features(features));
+        }
+
         #[unsafe(method(customVirtioDeviceWillReset:))]
         fn will_reset(&self, _device: &VZCustomVirtioDevice) {
             let ivars = self.ivars();
@@ -313,9 +325,13 @@ impl GpuDevice {
         let resets = Arc::clone(&ivars.resets);
         match reply.wait {
             Wait::Now => answer(&resets, &taken, &reply.bytes),
-            Wait::Shown { display, frame } => {
+            Wait::Shown {
+                display,
+                frame,
+                paced,
+            } => {
                 let (queue, answered) = (ivars.queue.clone(), OnQueue((taken, reply.bytes)));
-                ivars.screens.after(display, frame, move || {
+                ivars.screens.after(display, frame, paced, move || {
                     queue.exec_async(move || {
                         let answered = answered;
                         let OnQueue((taken, bytes)) = answered;
@@ -417,7 +433,8 @@ impl GpuDevice {
                 | 1 << virtio_gpu::F_EDID
                 | 1 << virtio_gpu::F_RESOURCE_BLOB
                 | 1 << virtio_gpu::F_CONTEXT_INIT
-                | 1 << virtio_gpu::F_BLOB_ALIGNMENT,
+                | 1 << virtio_gpu::F_BLOB_ALIGNMENT
+                | 1 << virtio_gpu::F_FLUSH_REFRESH,
         );
         let specific = VZVirtioDeviceSpecificConfiguration::initWithConfigurationData(
             VZVirtioDeviceSpecificConfiguration::alloc(),
@@ -465,6 +482,18 @@ fn render(
                     mappings: &mappings,
                 };
                 Answer::Request(taken, gpu.process(&request, &memory))
+            }
+            Job::Features(features) => {
+                eprintln!(
+                    "gpu: the driver accepted features {features:#x}, flushes {}",
+                    if features & 1 << virtio_gpu::F_FLUSH_REFRESH != 0 {
+                        "answered at the display's refresh"
+                    } else {
+                        "answered at the copy"
+                    }
+                );
+                gpu.negotiated(features);
+                continue;
             }
             Job::Reset => {
                 // The region lets go of the blobs' memory before the renderer frees it: the

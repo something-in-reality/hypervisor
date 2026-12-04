@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use hypervisor_core::display::{DRAWABLES, Event, Frames, Mailbox};
+use hypervisor_core::display::{Clock, DRAWABLES, Event, Frames, Mailbox};
 use hypervisor_devices::gpu::{Frame, Pixels};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -107,8 +107,9 @@ struct Staged {
 
 /// Where a presenter copies frames.
 pub(super) enum Target {
-    /// A window's layer of `scale` pixels to a point, shown at its display's refresh.
-    Layer { scale: f64 },
+    /// A window's layer of `scale` pixels to a point, shown at its display's refresh, `refresh`
+    /// times a second.
+    Layer { scale: f64, refresh: u32 },
     /// Textures no screen shows, refreshed `refresh` times a second (`offscreen`).
     Offscreen { refresh: u32 },
 }
@@ -139,6 +140,8 @@ pub(super) struct Presenter {
     mailbox: Mutex<Mailbox<Staged, Done>>,
     /// Signalled when a frame is staged.
     staged: Condvar,
+    /// Signalled when a paced answer is due, the clock changes, or the mailbox ends.
+    due: Condvar,
     frames: Mutex<Frames>,
     /// The readout over the picture's bottom left corner, with `HYPERVISOR_OVERLAY` set: each
     /// second's frames, for looking at a scratch guest.
@@ -158,20 +161,21 @@ unsafe impl Send for Presenter {}
 unsafe impl Sync for Presenter {}
 
 impl Presenter {
-    /// A presenter for display `index` into `target`, and its thread; its frames number on from
-    /// `staged`, the display's frames staged before ([`Mailbox::numbered_from`]).
+    /// A presenter for display `index` into `target`, and its threads; its frames number on
+    /// from `staged`, the display's frames staged before ([`Mailbox::numbered_from`]).
     pub(super) fn new(index: usize, target: Target, staged: u64) -> Arc<Self> {
         let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let queue = device.newCommandQueue().expect("a Metal command queue");
-        let scale = match target {
-            Target::Layer { scale } => scale,
+        let (scale, refresh) = match target {
+            Target::Layer { scale, refresh } => (scale, refresh),
             Target::Offscreen { refresh } => {
                 return Self::start(Self {
                     index,
                     destination: Destination::Offscreen(Offscreen::new(device, refresh)),
                     queue,
-                    mailbox: Mutex::new(Mailbox::numbered_from(staged)),
+                    mailbox: Mutex::new(Mailbox::numbered_from(staged, Clock::own(refresh))),
                     staged: Condvar::new(),
+                    due: Condvar::new(),
                     frames: Mutex::default(),
                     overlay: None,
                 });
@@ -208,20 +212,27 @@ impl Presenter {
             index,
             destination: Destination::Layer(layer),
             queue,
-            mailbox: Mutex::new(Mailbox::numbered_from(staged)),
+            mailbox: Mutex::new(Mailbox::numbered_from(staged, Clock::screen(refresh))),
             staged: Condvar::new(),
+            due: Condvar::new(),
             frames: Mutex::new(frames),
             overlay,
         })
     }
 
-    /// Starts `presenter`'s thread.
+    /// Starts `presenter`'s thread, and the thread that gives its paced answers at their
+    /// deadlines: a time-constraint one, which macOS wakes on time.
     fn start(presenter: Self) -> Arc<Self> {
         let index = presenter.index;
         let presenter = Arc::new(presenter);
         let thread = Arc::clone(&presenter);
         crate::qos::interactive(&format!("hypervisor-display-{index}"), move || thread.run())
             .expect("a presenter thread");
+        let thread = Arc::clone(&presenter);
+        crate::qos::realtime(&format!("hypervisor-display-{index}-answers"), move || {
+            thread.answer()
+        })
+        .expect("an answering thread");
         presenter
     }
 
@@ -242,6 +253,7 @@ impl Presenter {
             (mailbox.end(), mailbox.staged())
         };
         self.staged.notify_all();
+        self.due.notify_all();
         waiting.into_iter().for_each(|then| then());
         staged
     }
@@ -289,11 +301,57 @@ impl Presenter {
         number
     }
 
-    /// Calls `then` once frame `number` or a later one is copied: at once if it is.
-    pub(super) fn after(&self, number: u64, then: impl FnOnce() + Send + 'static) {
-        let copied = self.mailbox.lock().unwrap().after(number, Box::new(then));
-        if let Some(then) = copied {
-            then();
+    /// Calls `then` once frame `number` or a later one is copied: at once if it is. A `paced`
+    /// one is called at the display's first refresh after that copy, one period of its mode
+    /// after the copy at most.
+    pub(super) fn after(&self, number: u64, paced: bool, then: impl FnOnce() + Send + 'static) {
+        let answered = self
+            .mailbox
+            .lock()
+            .unwrap()
+            .after(number, paced, Box::new(then));
+        match answered {
+            Some(then) => then(),
+            None => self.due.notify_one(),
+        }
+    }
+
+    /// The window's screen refreshes `refresh` times a second.
+    pub(super) fn set_refresh(&self, refresh: u32) {
+        self.mailbox
+            .lock()
+            .unwrap()
+            .set_clock(Clock::screen(refresh));
+        self.due.notify_one();
+    }
+
+    /// The window's screen refreshed at `now`: the paced answers whose frame is copied are
+    /// given.
+    pub(super) fn tick(&self, now: f64) {
+        let ready = self.mailbox.lock().unwrap().tick(now);
+        ready.into_iter().for_each(|then| then());
+    }
+
+    /// The answering thread: gives each paced answer at its deadline, unless a tick gave it
+    /// before; until the presenter is ended.
+    fn answer(self: Arc<Self>) {
+        let mut mailbox = self.mailbox.lock().unwrap();
+        while !mailbox.ended() {
+            let now = CACurrentMediaTime();
+            let ready = mailbox.expired(now);
+            if !ready.is_empty() {
+                drop(mailbox);
+                ready.into_iter().for_each(|then| then());
+                mailbox = self.mailbox.lock().unwrap();
+                continue;
+            }
+            mailbox = match mailbox.deadline() {
+                Some(deadline) => {
+                    let wait = Duration::from_secs_f64((deadline - now).max(0.0));
+                    self.due.wait_timeout(mailbox, wait).unwrap().0
+                }
+                None => self.due.wait(mailbox).unwrap(),
+            };
         }
     }
 
@@ -517,9 +575,15 @@ impl Presenter {
         }
     }
 
-    /// Frame `number` is copied, or dropped: runs what waited for it.
+    /// Frame `number` is copied, or dropped: runs what waited for it unpaced; what waited
+    /// paced is due.
     fn copied(&self, number: u64) {
-        let ready = self.mailbox.lock().unwrap().copied(number);
+        let ready = self
+            .mailbox
+            .lock()
+            .unwrap()
+            .copied(number, CACurrentMediaTime());
+        self.due.notify_one();
         ready.into_iter().for_each(|then| then());
     }
 }
