@@ -69,6 +69,8 @@ let
       args
       // lib.optionalAttrs (pname == "hypervisor-agent") {
         src = agentSrc;
+        # The manifest by its path, so crane reads the name without building the source.
+        cargoToml = ../Cargo.toml;
         cargoVendorDir = vendored;
       }
       // {
@@ -89,6 +91,7 @@ let
     // {
       pname = "hypervisor-devices-test";
       src = devicesSrc;
+      cargoToml = ../Cargo.toml;
       cargoVendorDir = vendored;
       nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.jq ];
       buildPhaseCargoCommand = ''
