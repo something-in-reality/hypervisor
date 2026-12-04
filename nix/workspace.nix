@@ -11,17 +11,15 @@ let
   craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
   inherit (pkgs.stdenv) hostPlatform;
 
-  # The Mac's side of the GPU: the renderer the `vz/gpu` feature links, with its render server.
+  # The Mac's side of the GPU: the renderer `vz` links, with its render server.
   gpu = pkgs.callPackage ./gpu-host.nix { };
-  gpuFeature = lib.optionalString hostPlatform.isDarwin " --features vz/gpu";
 
   commonArgs = {
     src = craneLib.cleanCargoSource ../.;
     strictDeps = true;
     pname = "hypervisor";
     version = "0.1.0";
-    # On the Mac the workspace builds with the GPU device.
-    cargoExtraArgs = "--locked" + gpuFeature;
+    cargoExtraArgs = "--locked";
     nativeBuildInputs = lib.optionals hostPlatform.isDarwin [ pkgs.pkg-config ];
     buildInputs = lib.optionals hostPlatform.isDarwin [
       pkgs.apple-sdk_27
@@ -75,7 +73,7 @@ let
       }
       // {
         inherit pname;
-        cargoExtraArgs = "--locked -p ${pname}" + lib.optionalString (pname == "hypervisor") gpuFeature;
+        cargoExtraArgs = "--locked -p ${pname}";
         doCheck = false;
         meta.mainProgram = pname;
       }

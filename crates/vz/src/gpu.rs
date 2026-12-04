@@ -158,14 +158,8 @@ impl log::Log for RendererLog {
 }
 
 impl GpuDevice {
-    /// The device with the displays of `screens` that are plugged in; `None` without displays.
-    pub(crate) fn new(screens: Option<Screens>) -> Result<Option<Retained<Self>>, Error> {
-        let Some(screens) = screens else {
-            return Ok(None);
-        };
-        let displays: Vec<Option<Display>> = (0..screens.count())
-            .map(|index| screens.size(index))
-            .collect();
+    /// The device presenting into `screens`, every display off until one opens.
+    pub(crate) fn new(screens: Screens) -> Result<Retained<Self>, Error> {
         let guest = screens.guest().to_owned();
         // virglrenderer's proxy reports its failures, a dead worker's among them, at info.
         if log::set_logger(&RendererLog).is_ok() {
@@ -208,18 +202,13 @@ impl GpuDevice {
         let (made, configured) = mpsc::channel();
         let (replies, answered) = mpsc::channel::<OnQueue<Answer>>();
         crate::qos::interactive("hypervisor-gpu", move || {
-            let mut gpu = match Venus::new(on_fence) {
+            let gpu = match Venus::new(on_fence) {
                 Ok(venus) => Gpu::new(venus, &guest, present, cursor),
                 Err(error) => {
                     let _ = made.send(Err(error.to_string()));
                     return;
                 }
             };
-            for (index, display) in displays.into_iter().enumerate() {
-                if display.is_some() {
-                    gpu.display(index, display);
-                }
-            }
             let _ = made.send(Ok(gpu.config()));
             render(gpu, received, replies);
         })
@@ -270,15 +259,12 @@ impl GpuDevice {
             operation: "gpu",
             message: error.to_string(),
         })?;
-        let device = Arc::new(OnQueue(this.clone()));
-        for index in 0..screens.count() {
-            let (device, queue) = (Arc::clone(&device), this.ivars().queue.clone());
-            screens.on_change(index, move |mode| {
-                let device = Arc::clone(&device);
-                queue.exec_async(move || device.0.job(Job::Display(index, mode)));
-            });
-        }
-        Ok(Some(this))
+        let (device, queue) = (Arc::new(OnQueue(this.clone())), this.ivars().queue.clone());
+        screens.on_change(move |index, mode| {
+            let device = Arc::clone(&device);
+            queue.exec_async(move || device.0.job(Job::Display(index, mode)));
+        });
+        Ok(this)
     }
 
     /// Hands `job` to the renderer's thread.

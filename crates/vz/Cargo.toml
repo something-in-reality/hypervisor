@@ -7,37 +7,11 @@ license.workspace = true
 [lints]
 workspace = true
 
-[features]
-# The virtio-gpu device for displays; needs virglrenderer through pkg-config.
-gpu = [
-    "dep:log",
-    "dep:hypervisor-devices",
-    "hypervisor-devices/gpu",
-    "objc2-app-kit/objc2-core-foundation",
-    "objc2-app-kit/objc2-quartz-core",
-    "objc2-app-kit/NSApplication",
-    "objc2-app-kit/objc2-core-graphics",
-    "objc2-app-kit/NSCursor",
-    "objc2-app-kit/NSImage",
-    "objc2-app-kit/NSEvent",
-    "objc2-app-kit/NSGraphics",
-    "objc2-app-kit/NSGraphicsContext",
-    "objc2-app-kit/NSResponder",
-    "objc2-app-kit/NSRunningApplication",
-    "objc2-app-kit/NSScreen",
-    "objc2-app-kit/NSView",
-    "objc2-app-kit/NSWindow",
-    "objc2-core-foundation/CFMachPort",
-    "objc2-core-foundation/CFRunLoop",
-    "dep:objc2-core-graphics",
-    "dep:objc2-metal",
-    "dep:objc2-quartz-core",
-]
-
 [target.'cfg(target_os = "macos")'.dependencies]
 hypervisor-core.workspace = true
-hypervisor-devices = { path = "../devices", optional = true }
-log = { version = "0.4", optional = true }
+# The virtio-gpu device; needs virglrenderer through pkg-config.
+hypervisor-devices = { path = "../devices", features = ["gpu"] }
+log = "0.4"
 libc.workspace = true
 thiserror.workspace = true
 block2 = "0.6"
@@ -51,12 +25,28 @@ objc2-av-foundation = { version = "0.3", default-features = false, features = [
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+    "objc2-core-graphics",
+    "NSApplication",
+    "NSCursor",
+    "NSEvent",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImage",
     "NSPasteboard",
     "NSPasteboardItem",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSTrackingArea",
+    "NSView",
+    "NSWindow",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "NSArray",
+    "NSBundle",
     "NSData",
     "NSError",
     "NSFileHandle",
@@ -78,7 +68,9 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
     "CFArray",
     "CFData",
     "CFDictionary",
+    "CFMachPort",
     "CFNumber",
+    "CFRunLoop",
     "CFString",
 ] }
 objc2-io-kit = { version = "0.3", default-features = false, features = ["std", "ps"] }
@@ -150,7 +142,7 @@ objc2-virtualization = { version = "0.3", default-features = false, features = [
     "VZStorageDevice",
     "VZXHCIControllerConfiguration",
 ] }
-objc2-core-graphics = { version = "0.3", optional = true, default-features = false, features = [
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "std",
     "CGColor",
     "CGColorSpace",
@@ -163,7 +155,7 @@ objc2-core-graphics = { version = "0.3", optional = true, default-features = fal
     "CGImage",
     "libc",
 ] }
-objc2-metal = { version = "0.3", optional = true, default-features = false, features = [
+objc2-metal = { version = "0.3", default-features = false, features = [
     "std",
     "block2",
     "objc2-core-foundation",
@@ -180,7 +172,7 @@ objc2-metal = { version = "0.3", optional = true, default-features = false, feat
     "MTLTexture",
     "MTLTypes",
 ] }
-objc2-quartz-core = { version = "0.3", optional = true, default-features = false, features = [
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
     "std",
     "objc2-core-foundation",
     "objc2-metal",

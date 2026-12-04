@@ -3,31 +3,12 @@
 #![cfg(target_os = "macos")]
 
 pub mod custom;
-#[cfg(feature = "gpu")]
 mod display;
-#[cfg(feature = "gpu")]
 mod gpu;
 pub mod pasteboard;
-#[cfg(feature = "gpu")]
 mod qos;
 
-#[cfg(feature = "gpu")]
-pub use display::Screens;
-/// Without the `gpu` feature there are no display windows.
-#[cfg(not(feature = "gpu"))]
-#[derive(Clone)]
-pub enum Screens {}
-
-#[cfg(not(feature = "gpu"))]
-impl Screens {
-    pub fn on_input(&self, _: impl Fn(&[hypervisor_core::protocol::InputEvent]) + Send + 'static) {
-        match *self {}
-    }
-
-    pub fn set(&self, _: usize, _: Option<hypervisor_core::display::offscreen::Mode>) -> bool {
-        match *self {}
-    }
-}
+pub use display::{Open, Screens};
 
 use std::fs;
 use std::io;
@@ -48,8 +29,8 @@ use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
 use objc2_core_foundation::{CFBoolean, CFNumber, CFString, CFType};
 use objc2_foundation::{
-    NSActivityOptions, NSArray, NSData, NSError, NSFileHandle, NSObject, NSObjectProtocol,
-    NSProcessInfo, NSString, NSURL,
+    NSActivityOptions, NSArray, NSBundle, NSData, NSError, NSFileHandle, NSObject,
+    NSObjectProtocol, NSProcessInfo, NSString, NSURL,
 };
 use objc2_io_kit::{
     IOPSCopyPowerSourcesInfo, IOPSCopyPowerSourcesList, IOPSGetPowerSourceDescription,
@@ -190,7 +171,7 @@ struct Objects {
     /// `PreventUserIdleSystemSleep`).
     _awake: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     /// The GPU device, which its configuration's provider holds weakly.
-    _gpu: Option<Retained<NSObject>>,
+    _gpu: Retained<NSObject>,
 }
 
 /// A value that is only touched on the machine's serial queue.
@@ -271,17 +252,20 @@ impl Machine {
         efi_variables: &Path,
         machine_identifier: &Path,
         serial: Serial,
-        screens: Option<Screens>,
+        screens: Screens,
         stopped: impl Fn(Stopped) + Send + 'static,
     ) -> Result<Machine, Error> {
         if hardware.sound.input {
             request_microphone();
         }
-        let gpu = gpu(screens)?;
-        let custom: Vec<_> = gpu.iter().map(|(_, c)| c.clone()).collect();
-        let configuration =
-            configuration(hardware, efi_variables, machine_identifier, serial, &custom)?;
-        let gpu = gpu.map(|(device, _)| device);
+        let (gpu, custom) = gpu(screens)?;
+        let configuration = configuration(
+            hardware,
+            efi_variables,
+            machine_identifier,
+            serial,
+            std::slice::from_ref(&custom),
+        )?;
         let delegate = Delegate::new(Box::new(stopped));
         let queue = DispatchQueue::new("hypervisor.machine", DispatchQueueAttr::SERIAL);
         let (sender, receiver) = mpsc::channel();
@@ -713,42 +697,29 @@ type CustomDevice = (
 );
 
 /// The GPU device presenting into `screens`, and its configuration.
-#[cfg(feature = "gpu")]
-fn gpu(screens: Option<Screens>) -> Result<Option<CustomDevice>, Error> {
-    Ok(gpu::GpuDevice::new(screens)?.map(|device| {
-        let configuration = device.configuration();
-        (device.into_super(), configuration)
-    }))
+fn gpu(screens: Screens) -> Result<CustomDevice, Error> {
+    let device = gpu::GpuDevice::new(screens)?;
+    let configuration = device.configuration();
+    Ok((device.into_super(), configuration))
 }
 
-/// Without the `gpu` feature there is no GPU device.
-#[cfg(not(feature = "gpu"))]
-fn gpu(_: Option<Screens>) -> Result<Option<CustomDevice>, Error> {
-    Ok(None)
-}
-
-/// Runs `body` on a new thread while the main thread shows one window per display, and returns
-/// what `body` returns.
-#[cfg(feature = "gpu")]
+/// Runs `body` on a new thread while the main thread runs the app that shows the guest's
+/// displays, and returns what `body` returns.
 pub fn display<T: Send + 'static>(
-    title: &str,
-    displays: u32,
+    guest: &str,
     body: impl FnOnce(Screens) -> T + Send + 'static,
-) -> Result<T, Error> {
-    Ok(display::run(title, displays, body))
+) -> T {
+    display::run(guest, body)
 }
 
-/// Without the `gpu` feature displays are refused.
-#[cfg(not(feature = "gpu"))]
-pub fn display<T: Send + 'static>(
-    _: &str,
-    _: u32,
-    _: impl FnOnce(Screens) -> T + Send + 'static,
-) -> Result<T, Error> {
-    Err(Error::Framework {
-        operation: "display",
-        message: "this build has no displays; build with the `gpu` feature".into(),
-    })
+/// Whether this is a scratch app, bundle identifier `local.hypervisor.scratch`: a test build,
+/// whose guests take nothing of the owner's session. Their windows open on the built-in panel
+/// without activating the app, the keys macOS keeps stay with it, they have no clipboard, and
+/// their notifications are logged, not shown.
+pub fn scratch() -> bool {
+    NSBundle::mainBundle()
+        .bundleIdentifier()
+        .is_some_and(|identifier| identifier.to_string() == "local.hypervisor.scratch")
 }
 
 /// A disk image's attachment: caching `cached` (the Mac's page cache holds the image's data) and

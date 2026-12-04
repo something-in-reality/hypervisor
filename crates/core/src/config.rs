@@ -168,8 +168,6 @@ struct File {
     #[serde(default)]
     rosetta: bool,
     #[serde(default)]
-    displays: u32,
-    #[serde(default)]
     share: Vec<Share>,
     #[serde(default)]
     forward: Vec<Forward>,
@@ -200,10 +198,6 @@ pub struct Config {
     /// Whether the guest runs x86-64 binaries through Rosetta.
     #[serde(default)]
     pub rosetta: bool,
-    /// The guest's displays, one Mac window each; 0, headless.
-    #[serde(default)]
-    pub displays: u32,
-    /// How the guest's displays render.
     /// TOML key `share`.
     pub shares: Vec<Share>,
     /// TOML key `forward`.
@@ -248,9 +242,6 @@ pub struct Hardware {
     /// installed on the Mac.
     #[serde(default)]
     pub rosetta: bool,
-    /// The guest's displays; absent from records saved before displays existed.
-    #[serde(default)]
-    pub displays: u32,
 }
 
 /// The virtiofs tag of the Rosetta runtime's share, which the guest module mounts.
@@ -285,7 +276,6 @@ impl Config {
             home: file.home,
             nested_virtualization: file.nested_virtualization,
             rosetta: file.rosetta,
-            displays: file.displays,
             shares: file.share,
             forwards: file.forward,
             usb: file.usb,
@@ -317,7 +307,6 @@ impl Config {
             sound: self.sound,
             nested_virtualization: self.nested_virtualization && host.nested_virtualization,
             rosetta: self.rosetta && host.rosetta,
-            displays: self.displays,
         }
     }
 
@@ -382,7 +371,6 @@ mod tests {
                 home: false,
                 nested_virtualization: false,
                 rosetta: false,
-                displays: 0,
                 shares: vec![],
                 forwards: vec![],
                 usb: vec![],
@@ -573,17 +561,18 @@ mod tests {
                 },
                 nested_virtualization: false,
                 rosetta: false,
-                displays: 0,
             }
         );
     }
+    /// A record from a hypervisor that had the `displays` key still reads.
     #[test]
-    fn displays_default_to_none_in_files_and_records() {
-        assert_eq!(parse("name = \"dev\"\ndisplays = 2").unwrap().displays, 2);
+    fn a_record_with_displays_reads() {
         let record = r#"{"cpus":1,"memory":1,"mac":[2,1,2,3,4,5],"disk":"/d","shares":[],
-            "sound":{"output":false,"input":false},"nested_virtualization":false}"#;
+            "sound":{"output":false,"input":false},"nested_virtualization":false,"displays":1}"#;
         let hardware: Hardware = serde_json::from_str(record).unwrap();
-        assert_eq!(hardware.displays, 0);
+        assert_eq!(hardware.cpus, 1);
+        // The file has no such key.
+        assert!(parse("name = \"dev\"\ndisplays = 1").is_err());
     }
 
     #[test]
@@ -728,8 +717,6 @@ mod tests {
         for text in [
             "memory = 16",
             "disk_size = \"\"",
-            "displays = -1",
-            "displays = \"two\"",
             "sound = true",
             "nested_virtualization = \"yes\"",
             "share = \"/a\"",

@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use hypervisor_core::config::{self, Bytes, Config, Host};
-use hypervisor_core::display;
 use hypervisor_core::memory;
 use hypervisor_core::plan::{self, Running, Stamp};
 use hypervisor_core::protocol::{self, ToGuest, ToHost};
@@ -24,7 +23,7 @@ use vz::{Connection, Machine, Screens, Serial, Stopped};
 use crate::agent::{self, Agent};
 use crate::clipboard::Clipboard;
 use crate::console::Console;
-use crate::control::{self, Request};
+use crate::control::{self, Display, Displayed, OpenDisplay, Request};
 use crate::forward::{self, Forward, Listen};
 use crate::home::{self, Home};
 use crate::reconcile::reconcile;
@@ -118,7 +117,7 @@ struct Ticks {
     /// The configuration's USB disks, each attached or with why it is not.
     usb: Vec<(config::Usb, Result<vz::UsbDisk, String>)>,
     mount: home::Mount,
-    /// Whether the guest is on a test screen (`display::scratch`): it has no clipboard, and its
+    /// Whether this is a scratch app (`vz::scratch`): the guest has no clipboard, and its
     /// notifications are not shown.
     scratch: bool,
     /// The guest session's clipboard; none for a scratch guest or outside the login session.
@@ -126,21 +125,40 @@ struct Ticks {
     /// The wall clock at the last exchange with the agent.
     exchanged: SystemTime,
     /// The guest's input devices, which the windows write into; connected once they answer.
-    input: Option<Arc<Mutex<Option<Connection>>>>,
+    input: Arc<Mutex<Option<Connection>>>,
 }
 
-/// Runs the guest of the file at `path` until it stops; with displays, its windows run on this
-/// thread and the guest on another.
+/// Runs the guest of the file at `path` until it stops: the app that shows its displays on this
+/// thread, and the guest on another.
 pub fn run(path: &Path) -> Result<ExitCode, Error> {
     let (config, home) = read(path)?;
     raise_descriptors();
-    if config.displays == 0 {
-        return guest(path, config, home, None);
+    let (path, name) = (path.to_owned(), config.name.clone());
+    vz::display(&name, move |screens| guest(&path, config, home, screens))
+}
+
+/// Answers `Request::Display` from the guest's displays.
+fn answer(screens: &Screens, display: Display) -> Displayed {
+    match display {
+        Display::Open => screens.open().map_or_else(
+            || Displayed::Refused("every display is open".into()),
+            Displayed::Opened,
+        ),
+        Display::Close { display } if screens.close(display) => Displayed::Closed,
+        Display::Close { display } => Displayed::Refused(format!("display {display} is not open")),
+        Display::List => Displayed::Open(
+            screens
+                .list()
+                .into_iter()
+                .map(|open| OpenDisplay {
+                    display: open.index,
+                    pixels: open.mode.pixels,
+                    refresh: open.mode.refresh,
+                    screen: open.screen,
+                })
+                .collect(),
+        ),
     }
-    let (path, name, displays) = (path.to_owned(), config.name.clone(), config.displays);
-    vz::display(&name, displays, move |screens| {
-        guest(&path, config, home, Some(screens))
-    })?
 }
 
 /// Raises the limit on open descriptors, 256 for a launchd job, to what macOS grants. A forward
@@ -209,12 +227,7 @@ fn carry(machine: &Machine, port: u32, stream: &UnixStream) {
 }
 
 /// Starts the guest of `config`, read from the file at `path`, and runs its loop until it stops.
-fn guest(
-    path: &Path,
-    config: Config,
-    home: PathBuf,
-    screens: Option<Screens>,
-) -> Result<ExitCode, Error> {
+fn guest(path: &Path, config: Config, home: PathBuf, screens: Screens) -> Result<ExitCode, Error> {
     let seen = Stamp::of(path);
     let host = vz::host();
     if control::state(&config.control_socket()).is_some() {
@@ -308,18 +321,18 @@ fn guest(
                 }
                 Request::Console => console.attach(stream),
                 Request::Connect { port } => carry(&machine, port, &stream),
-                Request::Display { index, mode } => {
-                    let set = displays.as_ref().is_some_and(|s| s.set(index, mode));
-                    let _ = writeln!(stream, "{}", if set { "ok" } else { "refused" });
+                Request::Display(display) => {
+                    let answer = serde_json::to_string(&answer(&displays, display)).unwrap();
+                    let _ = writeln!(stream, "{answer}");
                 }
             },
         )
         .map_err(file(&config.control_socket()))?
     };
 
-    let input = screens.map(|screens| {
-        let link: Arc<Mutex<Option<Connection>>> = Arc::default();
-        let writer = link.clone();
+    let input: Arc<Mutex<Option<Connection>>> = Arc::default();
+    {
+        let writer = input.clone();
         screens.on_input(move |events| {
             let bytes: Vec<u8> = events.iter().flat_map(|event| event.encode()).collect();
             let mut connection = writer.lock().unwrap();
@@ -329,9 +342,8 @@ fn guest(
                 *connection = None;
             }
         });
-        link
-    });
-    let scratch = display::scratch(&std::env::var("HYPERVISOR_TEST_SCREEN").unwrap_or_default());
+    }
+    let scratch = vz::scratch();
     if scratch {
         eprintln!("a scratch guest: the clipboard is off and notifications are not shown");
     }
@@ -543,12 +555,11 @@ impl Ticks {
 
     /// Connects the guest's input devices to the windows when they are not.
     fn input(&mut self) {
-        if let Some(link) = &self.input
-            && link.lock().unwrap().is_none()
+        if self.input.lock().unwrap().is_none()
             && let Ok(connection) = self.machine.connect(protocol::INPUT_PORT)
         {
             eprintln!("connected the guest's input devices");
-            *link.lock().unwrap() = Some(connection);
+            *self.input.lock().unwrap() = Some(connection);
         }
     }
 

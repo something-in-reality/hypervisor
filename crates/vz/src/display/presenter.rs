@@ -125,7 +125,8 @@ enum Surface {
     Texture(Retained<ProtocolObject<dyn MTLTexture>>),
 }
 
-/// A display's layer and the thread that presents the guest's frames into it.
+/// A display's layer and the thread that presents the guest's frames into it, from the display's
+/// open until its close ([`end`](Self::end)).
 ///
 /// A frame is copied into a drawable and presented as it arrives, which puts it on the screen at
 /// the display's next refresh; the newest frame is chosen once a drawable is in hand, so none
@@ -157,8 +158,9 @@ unsafe impl Send for Presenter {}
 unsafe impl Sync for Presenter {}
 
 impl Presenter {
-    /// A presenter for display `index` into `target`, and its thread.
-    pub(super) fn new(index: usize, target: Target) -> Arc<Self> {
+    /// A presenter for display `index` into `target`, and its thread; its frames number on from
+    /// `staged`, the display's frames staged before ([`Mailbox::numbered_from`]).
+    pub(super) fn new(index: usize, target: Target, staged: u64) -> Arc<Self> {
         let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let queue = device.newCommandQueue().expect("a Metal command queue");
         let scale = match target {
@@ -168,7 +170,7 @@ impl Presenter {
                     index,
                     destination: Destination::Offscreen(Offscreen::new(device, refresh)),
                     queue,
-                    mailbox: Mutex::default(),
+                    mailbox: Mutex::new(Mailbox::numbered_from(staged)),
                     staged: Condvar::new(),
                     frames: Mutex::default(),
                     overlay: None,
@@ -206,7 +208,7 @@ impl Presenter {
             index,
             destination: Destination::Layer(layer),
             queue,
-            mailbox: Mutex::default(),
+            mailbox: Mutex::new(Mailbox::numbered_from(staged)),
             staged: Condvar::new(),
             frames: Mutex::new(frames),
             overlay,
@@ -229,6 +231,19 @@ impl Presenter {
             Destination::Layer(layer) => Some(layer),
             Destination::Offscreen(_) => None,
         }
+    }
+
+    /// Ends the presenter: its thread ends, the frame staged and not taken is dropped, and every
+    /// flush waiting for a frame is answered. Returns the frames staged on it, which the
+    /// display's next presenter numbers on from.
+    pub(super) fn end(&self) -> u64 {
+        let (waiting, staged) = {
+            let mut mailbox = self.mailbox.lock().unwrap();
+            (mailbox.end(), mailbox.staged())
+        };
+        self.staged.notify_all();
+        waiting.into_iter().for_each(|then| then());
+        staged
     }
 
     /// A key went down: the next frame flushed is its answer.
@@ -283,7 +298,7 @@ impl Presenter {
     }
 
     /// The presenter's thread: waits for a staged frame, then for the layer's next drawable, and
-    /// copies into it the newest frame staged by then.
+    /// copies into it the newest frame staged by then; until the presenter is ended.
     fn run(self: Arc<Self>) {
         let index = self.index;
         let mut first = true;
@@ -304,6 +319,7 @@ impl Presenter {
                 }
                 match mailbox.frame() {
                     Some(staged) => break (staged.width, staged.height),
+                    None if mailbox.ended() => return,
                     None => {
                         mailbox = self
                             .staged

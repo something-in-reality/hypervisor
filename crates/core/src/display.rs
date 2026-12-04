@@ -8,14 +8,6 @@ pub mod offscreen;
 mod replay;
 pub mod snapshot;
 
-/// Whether `test_screen`, the value of `HYPERVISOR_TEST_SCREEN`, names a test screen: `built-in`,
-/// the Mac's built-in panel alone, or an offscreen display ([`offscreen::mode`]). A guest on a
-/// test screen is a scratch guest, which takes nothing of the owner's session: not the focus, no
-/// input before a click, no clipboard, and its notifications are not shown.
-pub fn scratch(test_screen: &str) -> bool {
-    test_screen == "built-in" || offscreen::mode(test_screen).is_some()
-}
-
 /// The guest's mode on a Mac screen, in pixels: the grid that reaches the panel resampled at most
 /// once.
 ///
@@ -56,7 +48,19 @@ impl<F, D> Default for Mailbox<F, D> {
 }
 
 impl<F, D> Mailbox<F, D> {
-    /// Stages `frame` in place of one not yet taken and returns its number, from 1.
+    /// A mailbox that numbers on from `staged`, a display's frames staged so far into mailboxes
+    /// before it, each of which counts as copied: what waits for one of them is answered at once.
+    pub fn numbered_from(staged: u64) -> Self {
+        Self {
+            frame: None,
+            staged,
+            copied: staged,
+            waiting: Vec::new(),
+        }
+    }
+
+    /// Stages `frame` in place of one not yet taken and returns its number, from 1 after the
+    /// number it was made with.
     pub fn stage(&mut self, frame: F) -> u64 {
         self.staged += 1;
         self.frame = Some((self.staged, frame));
@@ -85,6 +89,18 @@ impl<F, D> Mailbox<F, D> {
         }
         self.waiting.push((number, done));
         None
+    }
+
+    /// Ends the mailbox: the staged frame is dropped, every frame counts as copied, and what
+    /// waited is returned. What waits after this is answered at once, and nothing is taken.
+    pub fn end(&mut self) -> Vec<D> {
+        self.frame = None;
+        self.copied(u64::MAX)
+    }
+
+    /// Whether the mailbox is ended.
+    pub fn ended(&self) -> bool {
+        self.copied == u64::MAX
     }
 
     /// Frame `number` is copied, or dropped: returns what waited for it or an earlier frame.
@@ -442,17 +458,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_guest_on_a_test_screen_is_a_scratch_guest() {
-        assert!(scratch("built-in"));
-        assert!(scratch("offscreen"));
-        assert!(scratch("offscreen:1366x768@60"));
-        // The owner's guests: the variable unset, or a value that names no test screen.
-        assert!(!scratch(""));
-        assert!(!scratch("offscreen:0x0@0"));
-        assert!(!scratch("external"));
-    }
-
-    #[test]
     fn mode_is_native_where_the_backing_store_is_a_whole_multiple() {
         // An external 2560x1440 panel at 2x.
         assert_eq!(mode((5120, 2880), Some((2560, 1440))), (2560, 1440));
@@ -502,6 +507,24 @@ mod tests {
         // A late report of an earlier frame releases nothing more.
         assert!(mailbox.copied(1).is_empty());
         assert_eq!(mailbox.copied(3), [30]);
+    }
+
+    #[test]
+    fn an_ended_mailbox_answers_everything_and_the_next_numbers_on() {
+        let mut first = Mailbox::<(), u32>::default();
+        first.stage(());
+        assert_eq!(first.after(1, 10), None);
+        assert_eq!(first.end(), [10]);
+        assert!(first.ended() && first.frame().is_none());
+        assert_eq!(first.after(1, 11), Some(11));
+        // A frame staged into the ended mailbox's display numbers on in the next one, and an
+        // answer for a frame of the ended one is given at once there.
+        let mut next = Mailbox::<(), u32>::numbered_from(first.staged());
+        assert!(!next.ended());
+        assert_eq!(next.after(1, 12), Some(12));
+        assert_eq!(next.stage(()), 2);
+        assert_eq!(next.after(2, 20), None);
+        assert_eq!(next.copied(2), [20]);
     }
 
     #[test]

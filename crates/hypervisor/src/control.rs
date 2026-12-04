@@ -1,5 +1,5 @@
-//! The control socket, `<directory>/control.sock`: how `plan`, `console`, `connect` and other
-//! guests' hypervisors reach a running one. A request is one JSON line.
+//! The control socket, `<directory>/control.sock`: how `plan`, `list`, `display`, `console`,
+//! `connect` and other guests' hypervisors reach a running one. A request is one JSON line.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, IoSlice, IoSliceMut, Read, Write};
@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use hypervisor_core::display::offscreen::Mode;
 use hypervisor_core::memory::Peer;
 use hypervisor_core::plan::Running;
 use rustix::net::{
@@ -32,10 +31,45 @@ pub enum Request {
     /// Answered with a connection to this vsock port in the guest, as a descriptor
     /// (`send_descriptor`); closed without one when the guest does not answer.
     Connect { port: u32 },
-    /// Plugs offscreen display `index` in with `mode`, changes its mode, or with no mode unplugs
-    /// it: a test's hook for the displays of `HYPERVISOR_TEST_SCREEN=offscreen`. Answered with
-    /// `ok`, or `refused` where the display is not offscreen, as one line.
-    Display { index: usize, mode: Option<Mode> },
+    /// Answered with a `Displayed` as one JSON line.
+    Display(Display),
+}
+
+/// What `Request::Display` asks of the guest's displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Display {
+    /// Opens the lowest display that is off in a new window, which is made key and its app
+    /// active.
+    Open,
+    /// Closes a display, as its window's close button does.
+    Close { display: usize },
+    /// The open displays.
+    List,
+}
+
+/// The answer to `Request::Display`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Displayed {
+    /// `Open` opened this display.
+    Opened(usize),
+    /// `Close` closed its display.
+    Closed,
+    /// `List`: the open displays, in order.
+    Open(Vec<OpenDisplay>),
+    /// Why the request was refused.
+    Refused(String),
+}
+
+/// An open display: its index, its mode, and the Mac screen its window is on (`offscreen` for
+/// one without a window).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenDisplay {
+    pub display: usize,
+    pub pixels: (u32, u32),
+    pub refresh: u32,
+    pub screen: String,
 }
 
 /// A listening control socket and its link in the running directory. Dropping it removes both.
@@ -144,40 +178,57 @@ pub fn receive_descriptor(socket: impl AsFd) -> io::Result<OwnedFd> {
         .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionRefused))
 }
 
-/// The running guest behind `socket`; `None` when nothing answers there within `TIMEOUT`.
-pub fn state(socket: &Path) -> Option<Running> {
-    state_within(socket, TIMEOUT)
-}
-
-fn state_within(socket: &Path, wait: Duration) -> Option<Running> {
-    let stream = request(socket, Request::State).ok()?;
+/// Sends `request` to the hypervisor at `socket` and reads its answer line as a `T`, waiting at
+/// most `wait` for it; `None` when nothing answers there.
+fn ask<T: serde::de::DeserializeOwned>(
+    socket: &Path,
+    request: Request,
+    wait: Duration,
+) -> Option<T> {
+    let stream = self::request(socket, request).ok()?;
     stream.set_read_timeout(Some(wait)).ok()?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).ok()?;
     serde_json::from_str(&line).ok()
 }
 
-/// Every other running guest: each link in `running` but `name`'s whose hypervisor answers.
-pub fn peers(running: &Path, name: &str) -> Vec<Peer> {
+/// The running guest behind `socket`; `None` when nothing answers there within `TIMEOUT`.
+pub fn state(socket: &Path) -> Option<Running> {
+    ask(socket, Request::State, TIMEOUT)
+}
+
+/// Asks the hypervisor at `socket` for `display`; `None` when nothing answers there. An open
+/// waits for its window, so the answer is waited for up to 10 s.
+pub fn display(socket: &Path, display: Display) -> Option<Displayed> {
+    ask(socket, Request::Display(display), Duration::from_secs(10))
+}
+
+/// The running guests: each link in `running` whose hypervisor answers, by name.
+pub fn guests(running: &Path) -> Vec<(String, Running)> {
     let Ok(entries) = fs::read_dir(running) else {
         return Vec::new();
     };
-    let mut peers: Vec<Peer> = entries
+    let mut guests: Vec<(String, Running)> = entries
         .filter_map(|entry| {
             let entry = entry.ok()?;
-            let peer = entry.file_name().into_string().ok()?;
-            if peer == name {
-                return None;
-            }
-            let running = state(&entry.path())?;
-            Some(Peer {
-                name: peer,
-                memory: running.memory,
-            })
+            let name = entry.file_name().into_string().ok()?;
+            Some((name, state(&entry.path())?))
         })
         .collect();
-    peers.sort_by(|a, b| a.name.cmp(&b.name));
-    peers
+    guests.sort_by(|a, b| a.0.cmp(&b.0));
+    guests
+}
+
+/// Every other running guest: each of `guests` but `name`.
+pub fn peers(running: &Path, name: &str) -> Vec<Peer> {
+    guests(running)
+        .into_iter()
+        .filter(|(peer, _)| peer != name)
+        .map(|(name, running)| Peer {
+            name,
+            memory: running.memory,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -252,7 +303,8 @@ mod tests {
         let socket = dir.path().join("silent.sock");
         let _listener = UnixListener::bind(&socket).unwrap();
         let asked = std::time::Instant::now();
-        assert_eq!(state_within(&socket, Duration::from_millis(50)), None);
+        let answer: Option<Running> = ask(&socket, Request::State, Duration::from_millis(50));
+        assert_eq!(answer, None);
         assert!(asked.elapsed() >= Duration::from_millis(50));
     }
 
@@ -306,26 +358,36 @@ mod tests {
             (Request::State, r#""state""#),
             (Request::Console, r#""console""#),
             (Request::Connect { port: 22 }, r#"{"connect":{"port":22}}"#),
+            (Request::Display(Display::Open), r#"{"display":"open"}"#),
             (
-                Request::Display {
-                    index: 1,
-                    mode: Some(Mode {
-                        pixels: (1366, 768),
-                        refresh: 60,
-                    }),
-                },
-                r#"{"display":{"index":1,"mode":{"pixels":[1366,768],"refresh":60}}}"#,
+                Request::Display(Display::Close { display: 1 }),
+                r#"{"display":{"close":{"display":1}}}"#,
             ),
-            (
-                Request::Display {
-                    index: 1,
-                    mode: None,
-                },
-                r#"{"display":{"index":1,"mode":null}}"#,
-            ),
+            (Request::Display(Display::List), r#"{"display":"list"}"#),
         ] {
             assert_eq!(serde_json::to_string(&request).unwrap(), line);
             assert_eq!(serde_json::from_str::<Request>(line).unwrap(), request);
+        }
+        let open = OpenDisplay {
+            display: 0,
+            pixels: (2016, 1309),
+            refresh: 120,
+            screen: "Built-in Retina Display".into(),
+        };
+        for (answer, line) in [
+            (Displayed::Opened(2), r#"{"opened":2}"#),
+            (Displayed::Closed, r#""closed""#),
+            (
+                Displayed::Open(vec![open]),
+                r#"{"open":[{"display":0,"pixels":[2016,1309],"refresh":120,"screen":"Built-in Retina Display"}]}"#,
+            ),
+            (
+                Displayed::Refused("display 3 is not open".into()),
+                r#"{"refused":"display 3 is not open"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&answer).unwrap(), line);
+            assert_eq!(serde_json::from_str::<Displayed>(line).unwrap(), answer);
         }
     }
 

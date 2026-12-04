@@ -1,9 +1,12 @@
 //! A display's view: the keyboard and the pointer for the guest's input devices, and the guest's
 //! pointer image as the Mac's cursor over it.
-//! Control-Option-Command-Escape releases the keyboard and pointer to macOS until the window is
-//! clicked.
+//!
+//! Keys go to the guest while one of its windows is key. The keys macOS keeps for itself
+//! (Command-Tab, Mission Control) and Command's key equivalents go to it too while the guest has
+//! them captured: from an `open` or a click in one of its windows until
+//! Control-Option-Command-Escape, which gives them back to macOS.
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -33,7 +36,7 @@ use objc2_foundation::{NSObject, NSRunLoop, NSRunLoopCommonModes};
 use objc2_quartz_core::{CACurrentMediaTime, CADisplayLink, CAFrameRateRange};
 
 use super::Screens;
-use super::window::{cover, uncover};
+use super::window;
 
 /// A cursor image, which the main thread makes the view's cursor from.
 struct CursorImage(CFRetained<CGImage>);
@@ -70,8 +73,6 @@ fn cursor_image(pixels: &[u8]) -> Option<CFRetained<CGImage>> {
 thread_local! {
     /// The session event tap that takes the keys macOS keeps for itself, on the main thread.
     static TAP: RefCell<Option<CFRetained<CFMachPort>>> = const { RefCell::new(None) };
-    /// Each display's view by its number, on the main thread.
-    static VIEWS: RefCell<Vec<Retained<InputView>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Takes the keys macOS keeps for itself (Command-Tab, Mission Control, the app switcher's and
@@ -140,7 +141,7 @@ unsafe extern "C-unwind" fn tapped(
     std::ptr::null_mut()
 }
 
-/// The key window's view while this app is active and the view has the keyboard.
+/// The key window's view while this app is active and its guest has the keys captured.
 fn captured_view() -> Option<Retained<InputView>> {
     let mtm = MainThreadMarker::new()?;
     let app = NSApplication::sharedApplication(mtm);
@@ -152,7 +153,7 @@ fn captured_view() -> Option<Retained<InputView>> {
         .contentView()?
         .downcast::<InputView>()
         .ok()?;
-    view.ivars().captured.get().then_some(view)
+    view.ivars().screens.captured().then_some(view)
 }
 
 /// The guest's pointer image on a display becomes the Mac cursor's image over its view; where the
@@ -175,26 +176,17 @@ pub(super) fn cursor(cursor: Cursor) {
     );
     let shown = Shown::Image(CursorImage(image), hot);
     DispatchQueue::main().exec_async(move || {
-        VIEWS.with_borrow(|views| {
-            if let Some(view) = views.get(scanout) {
-                view.show(shown);
-            }
-        });
+        if let Some(view) = window::view(scanout) {
+            view.show(shown);
+        }
     });
 }
 
 /// Asks display `index`'s Mac display for its full refresh rate, on the main thread.
 pub(super) fn refresh(index: usize) {
-    VIEWS.with_borrow(|views| {
-        if let Some(link) = views.get(index).and_then(|view| view.ivars().link.get()) {
-            link.setPaused(false);
-        }
-    });
-}
-
-/// Forgets the views, on the main thread.
-pub(super) fn close() {
-    VIEWS.with_borrow_mut(Vec::clear);
+    if let Some(link) = window::view(index).and_then(|view| view.ivars().link.get().cloned()) {
+        link.setPaused(false);
+    }
 }
 
 /// What the Mac's cursor shows over a display's view.
@@ -211,8 +203,6 @@ pub(super) struct ViewIvars {
     index: usize,
     pointer: RefCell<Pointer>,
     shown: RefCell<Shown>,
-    /// Whether the keyboard and pointer go to the guest.
-    captured: Cell<bool>,
     /// The keys held down, released when Command is: macOS sends no key up for a key pressed
     /// with Command.
     held: RefCell<HashSet<u16>>,
@@ -252,12 +242,10 @@ define_class!(
         #[unsafe(method(refreshed:))]
         fn refreshed(&self, link: &CADisplayLink) {
             let ivars = self.ivars();
-            if ivars.screens.0.screens[ivars.index]
-                .refresh
-                .lock()
-                .unwrap()
-                .tick(CACurrentMediaTime())
-            {
+            let quiet = ivars.screens.screen(ivars.index).is_none_or(|screen| {
+                screen.refresh.lock().unwrap().tick(CACurrentMediaTime())
+            });
+            if quiet {
                 link.setPaused(true);
             }
         }
@@ -274,7 +262,7 @@ define_class!(
 
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
-            let taken = self.ivars().captured.get() && event.r#type() == NSEventType::KeyDown;
+            let taken = self.ivars().screens.captured() && event.r#type() == NSEventType::KeyDown;
             if taken {
                 self.pressed(event);
             }
@@ -309,7 +297,7 @@ define_class!(
             true
         }
 
-        /// The cursor over the view is the guest's while the guest has the pointer.
+        /// The cursor over the view is the guest's.
         #[unsafe(method(resetCursorRects))]
         fn reset_cursor_rects(&self) {
             if let Some(cursor) = self.cursor() {
@@ -317,15 +305,10 @@ define_class!(
             }
         }
 
+        /// A click captures the keys macOS keeps for itself, and reaches the guest.
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            if !self.ivars().captured.replace(true) {
-                if let Some(window) = self.window() {
-                    cover(&window);
-                }
-                self.cursor_changed();
-                return;
-            }
+            self.ivars().screens.capture(true);
             self.button(event, true);
         }
 
@@ -382,26 +365,17 @@ define_class!(
 );
 
 impl InputView {
-    /// The view of display `index`, the next in order; `captured` is whether it starts with the
-    /// keyboard and pointer.
-    pub(super) fn new(
-        mtm: MainThreadMarker,
-        screens: Screens,
-        index: usize,
-        captured: bool,
-    ) -> Retained<Self> {
+    /// The view of display `index`.
+    pub(super) fn new(mtm: MainThreadMarker, screens: Screens, index: usize) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ViewIvars {
             screens,
             index,
             pointer: RefCell::default(),
             shown: RefCell::new(Shown::Arrow),
-            captured: Cell::new(captured),
             held: RefCell::default(),
             link: OnceCell::new(),
         });
-        let view: Retained<Self> = unsafe { msg_send![super(this), init] };
-        VIEWS.with_borrow_mut(|views| views.push(view.clone()));
-        view
+        unsafe { msg_send![super(this), init] }
     }
 
     /// Makes the view's request for `rate` refreshes a second of its display, which begins
@@ -425,8 +399,8 @@ impl InputView {
     }
 
     /// A key pressed or released, `chord` with Control, Option and Command held:
-    /// Control-Option-Command-Escape releases the keyboard and pointer, any other goes to the
-    /// guest; macOS's repeats do not, the guest repeats keys itself.
+    /// Control-Option-Command-Escape releases the keys macOS keeps, any other goes to the guest;
+    /// macOS's repeats do not, the guest repeats keys itself.
     fn typed(&self, code: u16, down: bool, chord: bool, repeat: bool) {
         if down && chord && code == 0x35 {
             self.release();
@@ -435,18 +409,15 @@ impl InputView {
         }
     }
 
-    /// Sends `events` while the keyboard and pointer are captured.
     fn send(&self, events: &[InputEvent]) {
-        if self.ivars().captured.get() {
-            self.ivars().screens.input(events);
-        }
+        self.ivars().screens.input(events);
     }
 
     fn key(&self, mac: u16, down: bool) {
         let Some(code) = input::key(mac) else {
             return;
         };
-        if down && self.ivars().captured.get() {
+        if down {
             self.ivars().screens.pressed();
         }
         let mut held = self.ivars().held.borrow_mut();
@@ -466,13 +437,9 @@ impl InputView {
     }
 
     /// The cursor the view gives the Mac's pointer: the guest's image, sized as the frame is
-    /// shown. `None`, the Mac's arrow, while macOS has the pointer or the guest has given no
-    /// image.
+    /// shown. `None`, the Mac's arrow, while the guest has given no image.
     fn cursor(&self) -> Option<Retained<NSCursor>> {
         let ivars = self.ivars();
-        if !ivars.captured.get() {
-            return None;
-        }
         // Scanout pixels to the view's points; the frame fills the view.
         let width = ivars
             .screens
@@ -561,17 +528,12 @@ impl InputView {
         self.send(&events);
     }
 
-    /// Returns the keyboard and pointer to macOS: every held key released, the window an
-    /// ordinary one and the cursor the Mac's.
+    /// Gives the keys macOS keeps for itself back to it, every held key released.
     fn release(&self) {
         let held: Vec<u16> = self.ivars().held.borrow().iter().copied().collect();
         for key in held {
             self.key(key, false);
         }
-        self.ivars().captured.set(false);
-        if let Some(window) = self.window() {
-            uncover(&window);
-        }
-        self.cursor_changed();
+        self.ivars().screens.capture(false);
     }
 }

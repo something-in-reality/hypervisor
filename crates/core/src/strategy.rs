@@ -41,7 +41,6 @@ pub fn config_named(name: impl Strategy<Value = String>) -> impl Strategy<Value 
         option::of(size(256)),
         option::of(size(32)),
         any::<(bool, bool, bool, bool, bool)>(),
-        0u32..3,
     );
     let lists = (
         vec((path(), any::<bool>()), 0..3),
@@ -49,7 +48,7 @@ pub fn config_named(name: impl Strategy<Value = String>) -> impl Strategy<Value 
         vec((path(), any::<bool>()), 0..3),
     );
     (machine, lists).prop_map(|(machine, (shares, forwards, usb))| {
-        let (name, directory, disk_size, memory, flags, displays) = machine;
+        let (name, directory, disk_size, memory, flags) = machine;
         let (output, input, home, nested_virtualization, rosetta) = flags;
         Config {
             name,
@@ -60,7 +59,6 @@ pub fn config_named(name: impl Strategy<Value = String>) -> impl Strategy<Value 
             home,
             nested_virtualization,
             rosetta,
-            displays,
             shares: shares
                 .into_iter()
                 .map(|(path, read_only)| Share { path, read_only })
