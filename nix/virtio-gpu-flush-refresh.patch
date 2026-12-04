@@ -1,0 +1,259 @@
+Subject: [PATCH] drm/virtio: send the flip event when the device answers the flush
+
+With VIRTIO_GPU_F_FLUSH_REFRESH accepted, the device answers a fenced
+RESOURCE_FLUSH at the display's first refresh after it has taken the
+frame, one period of the display's mode later at most. The primary
+plane's every flush is then fenced, on a fence context of its output's
+own, and the commit does not wait for it: the CRTC's atomic flush hands
+the commit's event to the fence, and sends it when the device answers.
+A commit whose plane update sent no flush keeps the vblank timer's
+event, and the timer stays for clients that wait on vblanks. Without
+the feature nothing changes.
+
+This is the shape of "drm/virtgpu: Make vblank event dependent on the
+external sync" (v4, dri-devel, 2025), which sends the event at the
+atomic flush for imported buffers, with the event moved to the flush's
+answer and the flush fenced for every buffer.
+---
+diff --git a/drivers/gpu/drm/virtio/virtgpu_display.c b/drivers/gpu/drm/virtio/virtgpu_display.c
+--- a/drivers/gpu/drm/virtio/virtgpu_display.c
++++ b/drivers/gpu/drm/virtio/virtgpu_display.c
+@@ -125,12 +125,59 @@
+ 	return 0;
+ }
+ 
++/* A commit's event, sent when the device answers its primary plane's flush. */
++struct virtio_gpu_flip {
++	struct dma_fence_cb cb;
++	struct drm_crtc *crtc;
++	struct drm_pending_vblank_event *event;
++};
++
++static void virtio_gpu_flip_done(struct dma_fence *f, struct dma_fence_cb *cb)
++{
++	struct virtio_gpu_flip *flip = container_of(cb, struct virtio_gpu_flip, cb);
++	struct drm_device *dev = flip->crtc->dev;
++	unsigned long flags;
++
++	spin_lock_irqsave(&dev->event_lock, flags);
++	drm_crtc_send_vblank_event(flip->crtc, flip->event);
++	spin_unlock_irqrestore(&dev->event_lock, flags);
++	kfree(flip);
++}
++
++/*
++ * The fence of the flush this commit sent for the CRTC's primary plane, if
++ * the device answers it at the display's refresh. A plane update without
++ * damage sends no flush, and its fence is not emitted.
++ */
++static struct dma_fence *virtio_gpu_crtc_flush_fence(struct drm_crtc *crtc,
++						     struct drm_atomic_commit *state)
++{
++	struct virtio_gpu_device *vgdev = crtc->dev->dev_private;
++	struct drm_plane_state *plane_state;
++	struct virtio_gpu_plane_state *vgplane_st;
++
++	if (!vgdev->has_flush_refresh)
++		return NULL;
++
++	plane_state = drm_atomic_get_new_plane_state(state, crtc->primary);
++	if (!plane_state || plane_state->crtc != crtc)
++		return NULL;
++
++	vgplane_st = to_virtio_gpu_plane_state(plane_state);
++	if (!vgplane_st->fence || !vgplane_st->fence->f.seqno)
++		return NULL;
++
++	return &vgplane_st->fence->f;
++}
++
+ static void virtio_gpu_crtc_atomic_flush(struct drm_crtc *crtc,
+ 					 struct drm_atomic_commit *state)
+ {
+ 	struct drm_device *dev = crtc->dev;
+ 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+ 	struct virtio_gpu_output *output = drm_crtc_to_virtio_gpu_output(crtc);
++	struct dma_fence *flushed = virtio_gpu_crtc_flush_fence(crtc, state);
++	struct virtio_gpu_flip *flip = NULL;
+ 	struct drm_pending_vblank_event *event;
+ 
+ 	/*
+@@ -142,12 +189,20 @@
+ 	if (drm_atomic_crtc_needs_modeset(crtc_state))
+ 		output->needs_modeset = true;
+ 
++	/*
++	 * With the primary plane's flush answered at the display's refresh,
++	 * the event follows the answer instead of the vblank timer, which
++	 * stays for clients that wait on vblanks.
++	 */
++	if (flushed)
++		flip = kmalloc_obj(*flip, GFP_KERNEL);
++
+ 	spin_lock_irq(&dev->event_lock);
+ 
+ 	event = crtc_state->event;
+ 	crtc_state->event = NULL;
+ 
+-	if (event) {
++	if (event && !flip) {
+ 		if (drm_crtc_vblank_get(crtc) == 0)
+ 			drm_crtc_arm_vblank_event(crtc, event);
+ 		else
+@@ -155,6 +210,22 @@
+ 	}
+ 
+ 	spin_unlock_irq(&dev->event_lock);
++
++	if (!flip)
++		return;
++	if (!event) {
++		kfree(flip);
++		return;
++	}
++
++	/*
++	 * Outside the event lock: the fence's lock is taken before it where
++	 * the fence signals.
++	 */
++	flip->crtc = crtc;
++	flip->event = event;
++	if (dma_fence_add_callback(flushed, &flip->cb, virtio_gpu_flip_done))
++		virtio_gpu_flip_done(flushed, &flip->cb);
+ }
+ 
+ static const struct drm_crtc_helper_funcs virtio_gpu_crtc_helper_funcs = {
+@@ -282,6 +353,7 @@
+ 	int ret;
+ 
+ 	output->index = index;
++	output->flush_fence_context = dma_fence_context_alloc(1);
+ 	if (index == 0) {
+ 		output->info.enabled = cpu_to_le32(true);
+ 		output->info.r.width = cpu_to_le32(XRES_DEF);
+diff --git a/drivers/gpu/drm/virtio/virtgpu_drv.c b/drivers/gpu/drm/virtio/virtgpu_drv.c
+--- a/drivers/gpu/drm/virtio/virtgpu_drv.c
++++ b/drivers/gpu/drm/virtio/virtgpu_drv.c
+@@ -182,6 +182,7 @@
+ 	VIRTIO_GPU_F_RESOURCE_BLOB,
+ 	VIRTIO_GPU_F_CONTEXT_INIT,
+ 	VIRTIO_GPU_F_BLOB_ALIGNMENT,
++	VIRTIO_GPU_F_FLUSH_REFRESH,
+ };
+ 
+ #ifdef CONFIG_PM_SLEEP
+diff --git a/drivers/gpu/drm/virtio/virtgpu_drv.h b/drivers/gpu/drm/virtio/virtgpu_drv.h
+--- a/drivers/gpu/drm/virtio/virtgpu_drv.h
++++ b/drivers/gpu/drm/virtio/virtgpu_drv.h
+@@ -214,6 +214,11 @@
+ 	int cur_x;
+ 	int cur_y;
+ 	bool needs_modeset;
++	/*
++	 * The fence context of the primary plane's flushes, which no
++	 * other command's fence signals.
++	 */
++	u64 flush_fence_context;
+ };
+ #define drm_crtc_to_virtio_gpu_output(x) \
+ 	container_of(x, struct virtio_gpu_output, crtc)
+@@ -289,6 +294,7 @@
+ 	bool has_host_visible;
+ 	bool has_context_init;
+ 	bool has_blob_alignment;
++	bool has_flush_refresh;
+ 	bool hibernated;
+ 	struct virtio_shm_region host_visible_region;
+ 	struct drm_mm host_visible_mm;
+diff --git a/drivers/gpu/drm/virtio/virtgpu_kms.c b/drivers/gpu/drm/virtio/virtgpu_kms.c
+--- a/drivers/gpu/drm/virtio/virtgpu_kms.c
++++ b/drivers/gpu/drm/virtio/virtgpu_kms.c
+@@ -249,15 +249,19 @@
+ 		vgdev->blob_alignment = blob_alignment;
+ 	}
+ 
++	if (virtio_has_feature(vgdev->vdev, VIRTIO_GPU_F_FLUSH_REFRESH))
++		vgdev->has_flush_refresh = true;
++
+ 	DRM_INFO("features: %cvirgl %cedid %cresource_blob %chost_visible",
+ 		 vgdev->has_virgl_3d    ? '+' : '-',
+ 		 vgdev->has_edid        ? '+' : '-',
+ 		 vgdev->has_resource_blob ? '+' : '-',
+ 		 vgdev->has_host_visible ? '+' : '-');
+ 
+-	DRM_INFO("features: %ccontext_init %cblob_alignment\n",
++	DRM_INFO("features: %ccontext_init %cblob_alignment %cflush_refresh\n",
+ 		 vgdev->has_context_init ? '+' : '-',
+-		 vgdev->has_blob_alignment ? '+' : '-');
++		 vgdev->has_blob_alignment ? '+' : '-',
++		 vgdev->has_flush_refresh ? '+' : '-');
+ 
+ 	ret = virtio_gpu_find_vqs(vgdev);
+ 	if (ret) {
+diff --git a/drivers/gpu/drm/virtio/virtgpu_plane.c b/drivers/gpu/drm/virtio/virtgpu_plane.c
+--- a/drivers/gpu/drm/virtio/virtgpu_plane.c
++++ b/drivers/gpu/drm/virtio/virtgpu_plane.c
+@@ -224,8 +224,13 @@
+ 					      width, height, objs,
+ 					      vgplane_st->fence);
+ 		virtio_gpu_notify(vgdev);
+-		dma_fence_wait_timeout(&vgplane_st->fence->f, true,
+-				       msecs_to_jiffies(50));
++		/*
++		 * A flush answered at the display's refresh is not waited
++		 * for: the CRTC sends the commit's event on the answer.
++		 */
++		if (!vgdev->has_flush_refresh)
++			dma_fence_wait_timeout(&vgplane_st->fence->f, true,
++					       msecs_to_jiffies(50));
+ 	} else {
+ 		virtio_gpu_cmd_resource_flush(vgdev, bo->hw_res_handle, x, y,
+ 					      width, height, NULL, NULL);
+@@ -367,11 +372,28 @@
+ 
+ 	drm_gem_plane_helper_prepare_fb(plane, new_state);
+ 
+-	if (!bo || (plane->type == DRM_PLANE_TYPE_PRIMARY && !bo->guest_blob))
++	if (!bo || (plane->type == DRM_PLANE_TYPE_PRIMARY && !bo->guest_blob &&
++		    !vgdev->has_flush_refresh))
+ 		return 0;
+ 
+ 	obj = new_state->fb->obj[0];
+-	if (bo->dumb || drm_gem_is_imported(obj)) {
++	if (plane->type == DRM_PLANE_TYPE_PRIMARY && vgdev->has_flush_refresh) {
++		struct virtio_gpu_output *output =
++			drm_crtc_to_virtio_gpu_output(new_state->crtc);
++
++		/*
++		 * Every flush of the primary plane is fenced, on the output's
++		 * own context and without a ring: a fence signals the earlier
++		 * ones of its context, and another output's or command's
++		 * answer must not signal this one.
++		 */
++		vgplane_st->fence = virtio_gpu_fence_alloc(vgdev,
++						     output->flush_fence_context,
++						     0);
++		if (!vgplane_st->fence)
++			return -ENOMEM;
++		vgplane_st->fence->emit_fence_info = false;
++	} else if (bo->dumb || drm_gem_is_imported(obj)) {
+ 		vgplane_st->fence = virtio_gpu_fence_alloc(vgdev,
+ 						     vgdev->fence_drv.context,
+ 						     0);
+diff --git a/include/uapi/linux/virtio_gpu.h b/include/uapi/linux/virtio_gpu.h
+--- a/include/uapi/linux/virtio_gpu.h
++++ b/include/uapi/linux/virtio_gpu.h
+@@ -72,6 +72,13 @@
+  * must be aligned to that value.
+  */
+ #define VIRTIO_GPU_F_BLOB_ALIGNMENT      5
++/*
++ * VIRTIO_GPU_CMD_RESOURCE_FLUSH with VIRTIO_GPU_FLAG_FENCE
++ * is answered at the display's first refresh after the
++ * device has taken the frame, one period of the display's
++ * mode later at most.
++ */
++#define VIRTIO_GPU_F_FLUSH_REFRESH       23
+ 
+ enum virtio_gpu_ctrl_type {
+ 	VIRTIO_GPU_UNDEFINED = 0,

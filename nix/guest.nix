@@ -90,6 +90,19 @@ in
         "uinput"
       ];
 
+      # The displays' frame clock is the Mac screen's: virtio-gpu fences each flush of a primary
+      # plane and sends the commit's flip event when the device answers it, at the screen's
+      # refresh (`F_FLUSH_REFRESH`). The patch is Linux 7.3's driver's; an older kernel keeps
+      # the vblank timer's events.
+      boot.kernelPatches =
+        lib.optionals (lib.versionAtLeast config.boot.kernelPackages.kernel.version "7.3")
+          [
+            {
+              name = "virtio-gpu-flush-refresh";
+              patch = ./virtio-gpu-flush-refresh.patch;
+            }
+          ];
+
       # The disk is an SSD: not rotational, and no I/O scheduler. It takes no discards: a discard
       # limit of 0 makes the block layer refuse every one (fstrim, the `discard` mount option,
       # blkdiscard) with EOPNOTSUPP, since Virtualization.framework's virtio-blk offers discard
