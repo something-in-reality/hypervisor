@@ -16,9 +16,7 @@ use objc2_app_kit::{
     NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask, NSWindowTabbingMode,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{
-    CGDisplayCopyAllDisplayModes, CGDisplayIsBuiltin, CGDisplayMode, CGDisplayScreenSize,
-};
+use objc2_core_graphics::{CGDisplayCopyAllDisplayModes, CGDisplayMode, CGDisplayScreenSize};
 use objc2_foundation::{NSNotification, NSNumber, NSObject, NSObjectProtocol, NSString};
 
 use super::Screens;
@@ -51,37 +49,25 @@ fn window(index: usize) -> Option<Retained<NSWindow>> {
     WINDOWS.with_borrow(|windows| Some(windows.get(index)?.as_ref()?.window.clone()))
 }
 
-/// The screen a new window opens on: the built-in panel for a scratch app, whose windows never
-/// go on the owner's other screens; otherwise the screen with the key window, or with the menu
-/// bar (`mainScreen`).
-fn placed_on(mtm: MainThreadMarker, scratch: bool) -> Retained<NSScreen> {
-    let screens = NSScreen::screens(mtm);
-    let built_in = screens
-        .iter()
-        .find(|screen| CGDisplayIsBuiltin(screen_number(screen)));
-    match (scratch, built_in) {
-        (true, Some(built_in)) => built_in,
-        (true, None) => panic!("a scratch app on a Mac without a built-in panel"),
-        (false, _) => NSScreen::mainScreen(mtm)
-            .or_else(|| screens.firstObject())
-            .expect("a screen"),
-    }
+/// The screen a new window opens on: the screen with the key window, or with the menu bar
+/// (`mainScreen`).
+fn placed_on(mtm: MainThreadMarker) -> Retained<NSScreen> {
+    NSScreen::mainScreen(mtm)
+        .or_else(|| NSScreen::screens(mtm).firstObject())
+        .expect("a screen")
 }
 
 /// Makes display `index`'s window, its view showing a new presenter's layer whose frames number
 /// on from `staged`, as macOS places a document window: its content two thirds of the visible
 /// frame of its screen, centred, and each further window cascaded from the last. Returns the
-/// presenter and the display's mode; the window is not shown until [`show`]. A scratch app's
-/// window that is not on the built-in panel is refused, before it is ever shown, with the name
-/// of the screen it is on.
+/// presenter and the display's mode; the window is not shown until [`show`].
 pub(super) fn open(
     mtm: MainThreadMarker,
     screens: &Screens,
     index: usize,
     staged: u64,
-) -> Result<(Arc<Presenter>, Display), String> {
-    let scratch = screens.0.scratch;
-    let screen = placed_on(mtm, scratch);
+) -> (Arc<Presenter>, Display) {
+    let screen = placed_on(mtm);
     let (frame, visible) = (screen.frame(), screen.visibleFrame());
     let size = CGSize::new(
         (visible.size.width * 2.0 / 3.0).round(),
@@ -119,17 +105,6 @@ pub(super) fn open(
         CGPoint::new(frame.origin.x, frame.origin.y + frame.size.height)
     });
     CASCADE.set(Some(window.cascadeTopLeftFromPoint(from)));
-    if scratch
-        && !window
-            .screen()
-            .is_some_and(|screen| CGDisplayIsBuiltin(screen_number(&screen)))
-    {
-        let on = window.screen().map_or("no screen".into(), |screen| {
-            screen.localizedName().to_string()
-        });
-        window.close();
-        return Err(on);
-    }
 
     let target = Target::Layer {
         scale: window.backingScaleFactor(),
@@ -164,7 +139,7 @@ pub(super) fn open(
             _delegate: delegate,
         });
     });
-    Ok((presenter, mode))
+    (presenter, mode)
 }
 
 /// Shows display `index`'s window in front, even while another app is active. With `activate`

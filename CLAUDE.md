@@ -278,10 +278,9 @@ than its own timer does, and what a composited window adds to flush to screen.
   is. `Open` activates the app and makes the new window key: the user asked for it at that moment.
   Nothing else takes focus.
 - A scratch app (`vz::scratch`: the bundle identifier `local.hypervisor.scratch`) takes nothing of
-  the owner's session: its windows open on the built-in panel (one that would be elsewhere is
-  closed before it is shown and `Open` refused), ordered front without activating the app or
-  becoming key, it never taps the keys, it has no clipboard, and its notifications
-  are logged, not shown.
+  the owner's session: its windows open where macOS places them, ordered front without
+  activating the app or becoming key, it never taps the keys, it has no clipboard, and its
+  notifications are logged, not shown.
 - The device runs on one renderer thread; a presenter thread per display
   waits for a flushed frame, then for the `CAMetalLayer`'s next drawable, copies the newest frame
   staged by then (a blob's host memory, or a 2D resource's pixels) into it and presents it at

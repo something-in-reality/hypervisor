@@ -77,7 +77,7 @@ struct Target {
     /// Leave the test guest up for the next run.
     #[arg(long)]
     keep: bool,
-    /// Open display 0 in a window of the scratch app, on the built-in panel, instead of
+    /// Open display 0 in a window of the scratch app, on the screen macOS places it, instead of
     /// offscreen: the rates are then the screen's pacing, the window server's composition in it.
     /// `--host-env HYPERVISOR_TEST_SCREEN=offscreen:<width>x<height>@<hz>` is another offscreen
     /// mode.

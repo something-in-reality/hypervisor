@@ -548,7 +548,7 @@ cp -c {image} g/disk.raw
 echo "{what}" > what
 printf 'name = "gputest"\ndirectory = "{MAC}/g"\nmemory = "8GiB"\ndisk_size = "16GiB"\n' > g.toml
 # A scratch app's guest takes nothing of the login session its job runs in: an offscreen
-# display, or a window on the built-in panel that takes no focus.
+# display, or a window that takes no focus.
 {job}
 # The pid file is written under the lock; the status is there instead when the wait for the lock
 # ran out or the hypervisor did not start.

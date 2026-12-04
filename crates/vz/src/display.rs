@@ -51,8 +51,8 @@ struct Shared {
     slots: [Mutex<Slot>; MAX_SCANOUTS],
     /// `HYPERVISOR_TEST_SCREEN`'s offscreen mode: a display opens without a window, in it.
     offscreen: Option<OffscreenMode>,
-    /// Whether this is a scratch app ([`crate::scratch`]): its windows open on the built-in panel
-    /// without activating it, and it takes no keys from macOS.
+    /// Whether this is a scratch app ([`crate::scratch`]): its windows open without activating
+    /// it, and it takes no keys from macOS.
     scratch: bool,
     /// Called with a display's new mode, `None` when it closes.
     changed: Mutex<Option<Changed>>,
@@ -84,9 +84,6 @@ struct Slot {
 pub enum Unopened {
     #[error("every display is open")]
     Full,
-    /// A scratch app's window would have been on another screen than the built-in panel.
-    #[error("a scratch window would open on {0}, not the built-in panel")]
-    NotBuiltIn(String),
 }
 
 /// An open display.
@@ -246,7 +243,7 @@ impl Screens {
                     offscreen_display(mode),
                 )
             }
-            None => window::open(mtm, self, index, staged).map_err(Unopened::NotBuiltIn)?,
+            None => window::open(mtm, self, index, staged),
         };
         let screen = Screen {
             presenter,
