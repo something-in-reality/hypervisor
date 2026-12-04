@@ -289,10 +289,26 @@ Nothing in the guest is configured per display, and nothing in it names a count 
 
 - A presenter per open display, created with its window and ended with it. What a presenter does
   with a frame is unchanged.
-- Frame timing stays the guest kernel's vblank timer in this work. Whether a window composited
-  by WindowServer adds a refresh to flush-to-screen, and whether full screen removes it again, is
-  measured at step 5; pacing the guest by the Mac's display (the guest's page flip completing on
-  the host's answer, a kernel patch) is decided on those figures as work of its own.
+
+### Timing
+
+- The guest's frame clock is the Mac screen's. The device offers a feature bit; a guest kernel
+  that accepts it fences the flush of every primary plane, does not wait for it in the commit,
+  and sends the commit's flip event when the device answers that flush. The vblank timer stays
+  for clients that wait on vblanks. This is the shape of the patch posted to dri-devel as
+  "drm/virtgpu: Make vblank event dependent on the external sync" (v4, 2025, not merged), which
+  does it for imported buffers; the guest module carries it in `boot.kernelPatches`.
+- A kernel without the patch does not accept the bit and keeps the timer's events: the device's
+  answers move nothing it waits on, so such a guest behaves as "Display" measures today.
+- A presenter answers a display's fenced flushes at the first display-link tick after their frame
+  is copied: one answer per refresh of the window's screen, in its phase. Presentation stays on
+  arrival; only the answer moves, so flush to screen is not the display-link presenter's 29 ms.
+- An answer is never later than one period of the display's mode after the copy. A window that is
+  occluded or miniaturized answers at that deadline, and a display on the offscreen screen on that
+  screen's clock, so a guest is never held by a window nobody sees.
+- Two displays on screens of different rates are each paced by their own screen.
+- QEMU answers a GL scanout's flush when its UI has shown it (`virtio_gpu_handle_gl_flushed`);
+  this is the same idiom with the answer on the display's tick.
 
 ### What goes
 
@@ -313,11 +329,14 @@ Each step lands with its tests green; the next starts from it.
 | 3 | `vz`: windows and presenters made and ended with their displays; the ordinary window; resize, full screen and screen change set the mode | A scratch guest on the built-in panel: open, resize, full screen, close, open two |
 | 4 | The `Display` request, `hypervisor display`, the app's presence, `gpu` in the file and the plan | `hypervisor display <guest>` opens a window on a running guest; the guest runs on after the last closes |
 | 5 | The pointer by output geometry; tracking over a window that is not key | Two displays arranged in niri against their order: the pointer lands where the cursor is |
-| 6 | Measure flush to screen in a window and in full screen against the 9.5 ms of "Display" | The figures, in "Display"; the decision on pacing |
+| 6 | Timing on the host: the feature bit, the answering rule (tick or deadline) in `core::display`, the offscreen presenter answering on its clock | Replay tests on Linux; an unpatched gputest guest keeps today's figures, offscreen |
+| 7 | The guest kernel patch | A patched gputest guest, offscreen at 60 and at 120 Hz, flushes exactly that many times a second |
+| 8 | The window presenter answers at the link's tick | Terminal and webgl pages on the built-in panel against the figures in "Display": flushes a refresh apart; flush to screen in a window and in full screen; an occluded window holds nothing; two screens of different rates |
 
-Not verified, and what steps 2 and 5 are for: that niri runs with no output and takes one later,
-that it follows a connector's changed preferred mode without being told, and that it places an
-absolute pointer over the whole layout.
+Not verified, and what steps 2, 5, 7 and 8 are for: that niri runs with no output and takes one
+later, that it follows a connector's changed preferred mode without being told, that it places an
+absolute pointer over the whole layout, that an interrupt reaches an idle guest CPU sooner than
+its own timer does, and what a composited window adds to flush to screen.
 
 ## Display
 
