@@ -207,6 +207,94 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   (`local.hypervisor.scratch`) needs its own consent. The commands are run as the app's, never
   with responsibility disclaimed: that would pass by the owner's consent.
 
+## Displays as windows (design, not built)
+
+This section is the design the next display work builds; "Display" below describes the code as it
+is. When a step lands, its paragraph moves into "Display" in the present tense.
+
+### The model
+
+- A guest with `gpu = true` in its file has the GPU device, with the sixteen scanouts
+  virtio-gpu allows (`VIRTIO_GPU_MAX_SCANOUTS`). `gpu` replaces `displays`: the file says that the
+  machine has the device, never how many windows are open. A guest without it is headless as now.
+- A **display** is one scanout. It is either off, which the guest sees as a connector with nothing
+  plugged in, or shown in exactly one Mac window. Opening a window plugs the display in; closing
+  the window unplugs it. The guest keeps running with every display off.
+- The window is an ordinary one: titled, resizable, movable, miniaturizable, with macOS's own full
+  screen. Its title is `<guest> <n>`. Nothing chooses a screen for it.
+- The display's mode is the window's content size in pixels. The guest learns it as virtio-gpu
+  defines: the device raises `VIRTIO_GPU_EVENT_DISPLAY`, and the guest reads the display's enabled
+  flag and its EDID. The EDID carries one mode at the refresh rate of the screen the window is on,
+  the physical size that mode covers on that screen (so the guest's compositor derives its scale),
+  and an identity per display: the serial number is the scanout's index and the name is the
+  window's title. The identity is how a compositor tells two displays of one guest apart and keeps
+  its settings for each.
+- The mode changes when a resize ends (`windowDidEndLiveResize`), when the window enters or leaves
+  full screen, and when it moves to a screen of another scale or refresh rate. During a drag the
+  layer scales the last frame. The rule in "Display" for the pixel grid (resampled at most once)
+  applies to the window's size as it does to a screen's.
+- In the guest, niri is one compositor with one output per open display. Its own bindings move
+  focus, windows and workspaces between outputs.
+
+### Control
+
+- The control socket gains one request beside `State`, `Console` and `Connect`:
+  `Display(Open | Close { display } | List)`. `Open` plugs in the lowest display that is off and
+  answers its index; `Close` unplugs one; `List` answers each open display's index, mode and
+  screen. A window's close button is `Close` for its display.
+- `hypervisor display <guest> [open | close <n> | list]`, `open` by default, finds the guest by
+  name among the running ones (`<running>/<name>`, as `peers` does) and sends the request. It
+  fails with one line when the guest does not run or has no GPU device.
+- The app is an accessory, without a Dock icon, while no display is open, and regular while one
+  is. `Open` activates the app and makes the new window key: the user asked for it at that moment.
+  Nothing else takes focus. A guest's start opens no window.
+
+### Input
+
+- The pointer is the Mac's cursor, as now, and goes to the guest as one absolute pointer. Its
+  position is given to the agent as a display's index and a point within that display; the agent's
+  session side places it by that output's geometry in the compositor's layout, read over Wayland
+  (`wl_output` and `xdg-output`, matched by the EDID's serial). So the pointer is right wherever
+  the compositor puts an output, and a display that opens or closes moves nothing else.
+- A view tracks the pointer whenever the cursor is over it, key window or not
+  (`NSTrackingArea`, active always).
+- Keys go to the guest while one of its windows is key. Capturing the system's keys (the tap) is
+  explicit and is released by the chord, as now, and is one state per guest, not per window.
+
+### Presentation
+
+- A presenter per open display, created with its window and ended with it. What a presenter does
+  with a frame is unchanged.
+- Frame timing stays the guest kernel's vblank timer in this work. Whether a window composited
+  by WindowServer adds a refresh to flush-to-screen, and whether full screen removes it again, is
+  measured at step 5; pacing the guest by the Mac's display (the guest's page flip completing on
+  the host's answer, a kernel patch) is decided on those figures as work of its own.
+
+### What goes
+
+- `displays` in the file, `Hardware`'s display count, and "one borderless window covers a screen".
+- The click that covers the screen again, and the release chord's uncover.
+- `HYPERVISOR_TEST_SCREEN=built-in`: a scratch guest's display is an ordinary window opened without
+  activation. `offscreen` stays, as the display without a window that tests run on.
+- The pointer's axes spanning the displays left to right.
+
+### The path
+
+Each step lands with its tests green; the next starts from it.
+
+| Step | What | Checkpoint |
+|---|---|---|
+| 1 | `devices`: sixteen scanouts, each on or off; per-display EDID with identity; the display event on a change | Device tests on Linux: a driver sees a display plugged in, its mode changed, unplugged |
+| 2 | `gputest`, offscreen, the Mac's screen untouched: niri starts with every display off; a display plugged in becomes an output; a changed mode is followed; a second display is a second output; unplugged, its windows move | The table's new rows pass. A row that fails here changes the model before any window is written (a display niri needs at start stays on without a window, on the offscreen presenter) |
+| 3 | `vz`: windows and presenters made and ended with their displays; the ordinary window; resize, full screen and screen change set the mode | A scratch guest on the built-in panel: open, resize, full screen, close, open two |
+| 4 | The `Display` request, `hypervisor display`, the app's presence, `gpu` in the file and the plan | `hypervisor display <guest>` opens a window on a running guest; the guest runs on after the last closes |
+| 5 | The pointer by output geometry; tracking over a window that is not key | Two displays arranged in niri against their order: the pointer lands where the cursor is |
+| 6 | Measure flush to screen in a window and in full screen against the 9.5 ms of "Display" | The figures, in "Display"; the decision on pacing |
+
+Not verified, and what steps 2 and 5 are for: that niri runs with no output and takes one later,
+that it follows a connector's changed preferred mode without being told, and that it places an
+absolute pointer over the whole layout.
+
 ## Display
 
 - One borderless window per guest display covers a Mac screen. The GPU device (`devices::gpu`
