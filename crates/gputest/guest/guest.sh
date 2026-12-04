@@ -6,7 +6,9 @@
 #   firefox                  Firefox on the pattern page, in a profile of its own
 #   work <name> [still] [software]
 #                            the workload <name> full screen: Firefox in kiosk mode on
-#                            $D/pages/<name>.html, or foot printing numbers for `terminal`; with
+#                            $D/pages/<name>.html, or foot printing numbers for `terminal`;
+#                            <page>-script is the page scrolled by its own script, <page>-wheel the
+#                            page left to the wheel (`#wheel`), each still as the page's still; with
 #                            `software` Firefox draws with WebRender's software renderer and
 #                            llvmpipe's GL, and presents shared memory; returns once it animates
 #                            (a page's 60th frame, a terminal's window), or with `still` once it
@@ -88,12 +90,15 @@ case $1 in
         n=0; until [ -n "$(windows)" ]; do sleep 0.2; n=$((n + 1)); [ $n -le 150 ] || { echo "no foot window"; exit 1; }; done
         [ -z "$still" ] || await still ;;
       *)
+        page=${2%-script}; page=${page%-wheel}
+        case $2 in *-wheel) mode=wheel ;; *) mode= ;; esac
+        [ -z "$still" ] || mode=still
         # llvmpipe's buffers on this device are dma-bufs niri can scan out but the device cannot
         # show, so the reference presents through WebRender's software renderer in shared memory.
         # The still on the device follows the animation on the device: it starts from that
         # profile, which Firefox has filled, in half the time.
         [ -n "$still" ] && [ -z "$software" ] && [ -e $D/ff/device ] || profile $software
-        niri action spawn -- env ${GPUTEST_ENV:-} ${software:+LIBGL_ALWAYS_SOFTWARE=1} firefox --new-instance --profile $D/ff --kiosk "file://$D/pages/$2.html${still:+#still}"
+        niri action spawn -- env ${GPUTEST_ENV:-} ${software:+LIBGL_ALWAYS_SOFTWARE=1} firefox --new-instance --profile $D/ff --kiosk "file://$D/pages/$page.html${mode:+#$mode}"
         if [ -n "$still" ]; then await still; else await animating; fi ;;
     esac ;;
   width) niri action set-column-width "$2" ;;

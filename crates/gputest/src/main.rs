@@ -32,7 +32,7 @@ enum Command {
     /// Gate 1, for every driver, device or presenter change: the driver's native checks on the
     /// Mac, GL uploads, the scenes against llvmpipe, dEQP-VK's copies between buffers and
     /// images, Firefox's frames compared with the pattern they draw, windowed and full screen,
-    /// and the speed: the driver's replay of Firefox's frames and the frames presented of four
+    /// and the speed: the driver's replay of Firefox's frames and the frames presented of five
     /// workloads, whose pictures are compared with llvmpipe's. A speed is printed only when every
     /// check passed in the same run.
     Change {
@@ -106,14 +106,15 @@ const NATIVE: [&str; 2] = ["gpu-check", "replay"];
 
 /// The checks of gate 1 in the guest, in the order they run: Firefox's windowed widths come
 /// before its full screen, which is the state the last leaves.
-const CHANGE: [&str; 10] = [
+const CHANGE: [&str; 11] = [
     "upload",
     "scenes",
     "vk-copy",
     "firefox-windowed-1365",
     "firefox-windowed-1024",
     "firefox-fullscreen",
-    "rate-text",
+    "rate-text-script",
+    "rate-text-wheel",
     "rate-webgl",
     "rate-heavy",
     "rate-terminal",
@@ -703,6 +704,9 @@ fn rate(
     };
     let software = still(&[work, "still", "software"])?;
     shell(&[work])?;
+    if work.ends_with("-wheel") {
+        guest.wheel((START + Duration::from_secs(2)).as_secs_f64() + WINDOW)?;
+    }
     std::thread::sleep(START);
     let measured = guest.window(WINDOW)?;
     let window = rate::window(measured.seconds, &measured.record);

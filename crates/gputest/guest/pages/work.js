@@ -1,8 +1,11 @@
 // The rate pages' common part. The title says what the page does, for gputest to wait on:
 // `animating` once 60 frames have been drawn since load, `still` once the still picture is laid
 // out. `#still` holds the page at one picture; it still repaints one pixel between two colours a
-// channel apart for 5 s, so the display keeps receiving frames to snapshot, then rests.
+// channel apart for 5 s, so the display keeps receiving frames to snapshot, then rests. `#wheel`
+// draws the page once and leaves its scrolling to the wheel, which Firefox scrolls on its
+// compositor's thread (APZ); its title is `animating` once the page is drawn.
 const still = location.hash == '#still';
+const wheel = location.hash == '#wheel';
 // No scrollbar: one appears at a scroll and fades at its own pace, across the still's snapshot.
 document.documentElement.style.scrollbarWidth = 'none';
 // The same words, pages and pictures at every load: a linear congruential generator.
@@ -27,6 +30,13 @@ function animate(draw, frame) {
           if (t < end) requestAnimationFrame(toggle);
         })(performance.now());
       }));
+    });
+    return;
+  }
+  if (wheel) {
+    addEventListener('load', async () => {
+      await document.fonts.ready;
+      requestAnimationFrame(() => requestAnimationFrame(() => { document.title = 'animating'; }));
     });
     return;
   }

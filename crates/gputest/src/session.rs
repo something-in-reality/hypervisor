@@ -10,6 +10,10 @@ use std::process::{ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use hypervisor_core::display::offscreen::Mode;
+use hypervisor_core::input::Pointer;
+use hypervisor_core::protocol::InputEvent;
+
 /// The Mac's directory of the test guest: the default scratch app, the images in `image/`, the
 /// guest's directory `g`, its home, file, log, pid, what runs it (`what`: image and app) and
 /// snapshot, and each launchd job's file, output and exit status. Short, as a Unix socket's path
@@ -326,6 +330,36 @@ impl Guest {
             })
         });
         parts.ok_or_else(|| Error::NoWindow(lines.lines().next().unwrap_or_default().to_owned()))
+    }
+
+    /// Turns the guest's wheel down a quarter of a detent each refresh of a 120 Hz display for
+    /// `seconds`, after placing the pointer at the middle of display 0 and half a second for the
+    /// compositor to take the device: the Mac writes the events to the guest's input port
+    /// (`hypervisor connect <file> 1025`), as the window's view does, paced on its own clock, and
+    /// the stream ends by itself.
+    pub fn wheel(&self, seconds: f64) -> Result<(), Error> {
+        const RATE: f64 = 120.0;
+        let hex = |events: &[InputEvent]| -> String {
+            events
+                .iter()
+                .flat_map(InputEvent::encode)
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
+        let mut ticks = vec![hex(&Pointer::position(
+            &[Mode::DEFAULT.pixels],
+            0,
+            0.5,
+            0.5,
+        ))];
+        ticks.extend((0..(RATE / 2.0) as usize).map(|_| String::new()));
+        let mut pointer = Pointer::default();
+        ticks.extend((0..(seconds * RATE) as usize).map(|_| hex(&pointer.wheel(0.0, -0.25))));
+        mac(&format!(
+            "cat > {MAC}/wheel.hex <<'HEX'\n{}\nHEX\napp=$(cut -d' ' -f2 {MAC}/what)\nperl -MTime::HiRes=time,sleep -e 'binmode STDOUT; $| = 1; my $t = time; while (<STDIN>) {{ chomp; print pack(\"H*\", $_); $t += 1 / $ARGV[0]; my $d = $t - time; sleep($d) if $d > 0 }}' {RATE} < {MAC}/wheel.hex | env HOME={MAC}/home \"$app/Contents/MacOS/hypervisor\" connect {MAC}/g.toml 1025 >/dev/null 2>&1 &",
+            ticks.join("\n")
+        ))
+        .map(drop)
     }
 
     /// Stops the guest, unless it is to be kept for the next run.

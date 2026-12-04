@@ -350,9 +350,13 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
     formats carry no modifier: without the WSI patch its swapchain takes Venus's prime blit,
     whose row pitch is not the one niri imports (see "Display"); a windowed one has modifier 0
     and the linear path. Full screen at 3600 pixels is the case the prime blit broke;
-  - `rate-<work>`: a workload full screen, Firefox in kiosk mode on `guest/pages/<work>.html`
-    (`text`, a long article scrolled; `webgl`, 20,000 instanced triangles; `heavy`, cards of
-    backdrop filters, shadows, gradients and canvases under a blurred header, scrolled) or foot
+  - `rate-<work>`: a workload full screen, Firefox in kiosk mode on a page of `guest/pages/`
+    (`text-script`, a long article that its own script scrolls with `scrollTo` each frame, on
+    Firefox's main thread; `text-wheel`, the same article scrolled by the wheel, a quarter of a
+    detent each 120 Hz refresh written by the Mac to the guest's input port as the window's view
+    writes a trackpad's scrolling, which Firefox scrolls on its compositor's thread (APZ): a
+    user's scrolling; `webgl`, 20,000 instanced triangles; `heavy`, cards of backdrop filters,
+    shadows, gradients and canvases under a blurred header, scrolled by its script) or foot
     printing numbers (`terminal`). Its speed is the frames the presenter showed (`shown` events
     of `HYPERVISOR_RECORD`) in 5 s of the Mac's clock, begun 2 s after the page's title says it
     has drawn 60 frames (2 s after the terminal's window opens), with the frames the guest
@@ -363,10 +367,10 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
     hypervisor, render server and workers, and its virtual machine's process) and the rest of
     the Mac's. A rate measured while the rest kept more than 2 CPUs busy (`rate::LOADED`) says
     `measured under load`: another guest's build takes the CPUs and the GPU's clock the rate
-    depends on, and the row's verdict does not change. Its verdict is its still picture (`#still`, the same
-    page held at one frame) on zink and Venus against the same picture drawn on the CPU, taken
+    depends on, and the row's verdict does not change. Its verdict is its still picture
+    (`#still`, the same page held at one frame) on zink and Venus against the same picture drawn on the CPU, taken
     first (WebRender's software renderer presenting shared memory, WebGL on llvmpipe; foot draws
-    on the CPU either way), under its bound in `guest/rates.list`: glyph edges for `text`, edge
+    on the CPU either way), under its bound in `guest/rates.list`: glyph edges for the text rows, edge
     pixels for `webgl`, and for `heavy` a coarse bound, as the two blend its gradients and
     translucent layers a step or two apart across most of the page. llvmpipe's own buffers are
     dma-bufs niri scans out full screen and the device cannot show.
@@ -484,7 +488,7 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   gives each of them a Metal pass; none follows another on the same target. A native
   `WKWebView` (WebKit, a different renderer) shows the same page at 52 rising to 73 frames/s
   with the GPU as busy, at 6 to 9 W.
-- gputest's text page misses a refresh where Firefox dispatches a frame callback late (measured
+- gputest's text page scrolled by its script (`rate-text-script`) misses a refresh where Firefox dispatches a frame callback late (measured
   from its Wayland log, `WAYLAND_DEBUG=1`, the Mac otherwise idle, 2026-12-04): niri sends the
   callbacks 8 ms apart by their own times, Firefox commits 1.8 ms after it dispatches one
   (4.6 ms at the 99th percentile), and two to five times in 8 s it dispatches one 20 to 40 ms
