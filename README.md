@@ -17,8 +17,9 @@ side. The owner logs in to macOS and is in the guest seconds later.
 - **Memory**: a guest has its configured memory as its limit, changed live; memory it has touched
   stays the guest's until it stops. Running guests share the Mac's memory by rule, and macOS keeps
   two cores and 2 GiB.
-- **Display**: a full-screen niri session at the panel's resolution, scale and refresh rate, with GPU
-  acceleration and more than one display.
+- **Display**: up to sixteen displays per guest, each an ordinary Mac window opened and closed
+  while the guest runs, its mode the window's size at its screen's scale and refresh rate, with
+  GPU acceleration; macOS's full screen makes one a full-screen session.
 - **Keyboard and pointer**: every key, including Command; the Mac's own cursor is the guest's
   pointer, with the guest's cursor shapes, and scrolls as it does on the Mac.
 - **Sound**: the Mac's speakers and microphone, with latency low enough for voice input.
@@ -42,20 +43,22 @@ home = true
 path = "/Users/dyl/Downloads"
 ```
 
-Four commands:
+`run` and `plan` take the file; the others name a running guest:
 
 ```sh
 hypervisor run work.toml       # run the guest; the launchd agent's command. Re-reads the file on change.
 hypervisor plan work.toml      # for a candidate file: per property, live, at restart, or refused
-hypervisor console work.toml   # the guest's serial console; Control-] detaches
-hypervisor connect work.toml   # join standard input and output to the guest's sshd
+hypervisor list                # the running guests and their open displays
+hypervisor display work        # open a display in a new window; also `close <n>`, `list`
+hypervisor console work        # the guest's serial console; Control-] detaches
+hypervisor connect work        # join standard input and output to the guest's sshd
 ```
 
 ssh reaches the guest's own sshd over virtio-vsock:
 
 ```
 Host work
-  ProxyCommand ~/Applications/Hypervisor.app/Contents/MacOS/hypervisor connect ~/work.toml
+  ProxyCommand ~/Applications/Hypervisor.app/Contents/MacOS/hypervisor connect work
   Ciphers aes128-gcm@openssh.com
   ServerAliveInterval 15
 ```
@@ -81,7 +84,8 @@ That creates the signing identity (a self-signed certificate and its key, in fil
 `~/Library/Application Support/hypervisor/identity/`) when it is missing, and places
 `~/Applications/Hypervisor.app` signed with it, so that every later build has the same designated
 requirement and macOS permissions are granted once. The guest imports `nixosModules.guest` (sshd,
-the agent, the home export and, in a Wayland session, the clipboard, each on virtio-vsock) and sets
+the agent, the home export and, in a Wayland session, the clipboard and the displays' layout, each
+on virtio-vsock) and sets
 `hypervisor.home = "<user>"`.
 
 ## Development

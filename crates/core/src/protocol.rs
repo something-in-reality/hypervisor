@@ -93,7 +93,8 @@ pub enum ToHost {
 /// its uinput keyboard and pointer.
 pub const INPUT_PORT: u32 = 1025;
 
-/// The largest value of the pointer's axes, which span the guest's displays from 0.
+/// The largest value of the pointer's axes, from 0, which a compositor maps over its layout's
+/// bounding box (`input::Pointer::position`).
 pub const POINTER: i32 = 65_535;
 
 /// The guest's input devices.

@@ -9,9 +9,9 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
 | Crate | What | Builds on |
 |---|---|---|
 | `core` | Configuration (`Config`, `Hardware`, the derivations), `plan` (live / at restart / refused), `memory` (the limit among peers), the agent `protocol`, `clipboard`'s connection, `input` mapping, `display` (the guest's mode on a screen, the frame mailbox, frame figures) | Linux and Mac |
-| `vz` | Everything that touches macOS: `Machine` over objc2-virtualization, the pasteboard, IOKit power, notifications, display windows and the custom GPU device (feature `gpu`) | Mac |
-| `hypervisor` | The binary: `run` (one wait for a signal or the machine's stop, beside a 2 s tick on its own thread; also `plan`), `console`, `connect`; `stop` (a stop's sequence within 50 s), `agent` (the tick's exchange with the guest), `ticker` (the tick's thread), `control` (the socket), `home` (the mount), `forward`, `reconcile`, `clipboard` | Mac (its modules but `run` and `clipboard` test on Linux) |
-| `agent` | The guest side: sync, clock, battery, notifications, uinput devices, the session clipboard | Linux |
+| `vz` | Everything that touches macOS: `Machine` over objc2-virtualization, the pasteboard, IOKit power, notifications, display windows and the custom GPU device | Mac |
+| `hypervisor` | The binary: `run` (one wait for a signal or the machine's stop, beside a 2 s tick on its own thread; also `plan`), `list`, `display`, `console`, `connect`; `stop` (a stop's sequence within 50 s), `agent` (the tick's exchange with the guest), `ticker` (the tick's thread), `control` (the socket), `home` (the mount), `forward`, `reconcile`, `session` (the session agent's connection) | Mac (its modules but `run` and `session` test on Linux) |
+| `agent` | The guest side: sync, clock, battery, notifications, uinput devices, the session's clipboard and outputs | Linux |
 | `gputest` | The GPU path's checks in a test guest on the Mac, run from dev (`cargo run --release -p gputest -- change`), one table; see "GPU tests" | Linux |
 | `devices` | The virtio-gpu device's state machine over a `gpu::Renderer`, tested with a recording one; `gpu::Venus` (feature `gpu`) is rutabaga and virglrenderer | Linux and Mac; `Venus` links on the Mac |
 
@@ -34,7 +34,7 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
 - Derived, never configured: cpus (the Mac's less two), MAC `02` + sha256(name)[0..5], virtiofs
   tags sha256(path)[0..36], memory default (the Mac's less 2 GiB).
 - Host↔guest is virtio-vsock only, dialled by the hypervisor: 22 sshd, 1024 agent, 1025 input,
-  1026 session clipboard, 445 the home over SMB; `[[forward]]` reaches any other port.
+  1026 the session (clipboard, outputs), 445 the home over SMB; `[[forward]]` reaches any other port.
 - Stop (SIGTERM) ends within 50 s, because launchd caps `ExitTimeOut` at 60 s (the agent sets 60;
   without the key launchd allows 5 s) and then sends SIGKILL. The thread that waits for SIGTERM
   and for the machine's stop does nothing else. The ticks run on a thread of their own
@@ -115,7 +115,6 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   sound = { output = true, input = true }   # default both false
   nested_virtualization = true              # /dev/kvm in the guest; default false
   rosetta = true                            # x86-64 binaries through Rosetta, where installed; default false
-  displays = 1                              # Mac windows, one per guest display; default 0, headless
 
   [[share]]                                 # a folder of the Mac, a virtiofs device; `read_only` optional
   path = "/Users/dyl/code"
@@ -129,7 +128,20 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   ```
 
   The directory is the owner's. The hypervisor writes `efi-variables`, `machine-identifier`,
-  `console.log` and `control.sock` in it, and expects `disk.raw`: it installs no system.
+  `console.log` and `control.sock` in it, and expects `disk.raw`: it installs no system. The
+  file says nothing of displays: every guest has the display device, and a start opens no window
+  ("Display").
+- **A running guest is named.** A running hypervisor links its control socket at
+  `~/Library/Application Support/hypervisor/running/<name>`; `list`, `display`, `console` and
+  `connect` find a guest there by name, and fail with one line (``guest `<name>` does not run``) when it does not run. `run` and `plan` take the file. Each command is one request on
+  the guest's socket, so anything else on the Mac (a shell alias, a launcher, a key binding) is a
+  caller of the same.
+- **`hypervisor list`** prints a line per running guest: its name, then its open displays'
+  numbers.
+- **`hypervisor display <guest> [open | close <n> | list]`**, `open` by default: `open` opens the
+  lowest display that is off in a new window and prints its number; `close <n>` closes one;
+  `list` prints a line per open display, `<n> <width>x<height> <hz> Hz <screen>`. A request the
+  guest cannot meet (`every display is open`, `display <n> is not open`) fails with one line.
 - **The launchd agent**, one per guest, in the owner's login session (`gui/<uid>`, where
   windows, sound and permission prompts live): `ProgramArguments`
   `~/Applications/Hypervisor.app/Contents/MacOS/hypervisor run <file>`, `RunAtLoad`,
@@ -149,13 +161,13 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   each session bus, so a guest runs no other. Without the module a guest boots and lacks ssh
   over vsock, the home, the clock step after the Mac sleeps, and the rest of "Invariants" that
   names a guest unit.
-- **ssh on the Mac.** `hypervisor connect <file> [port]` joins its standard streams to that
+- **ssh on the Mac.** `hypervisor connect <guest> [port]` joins its standard streams to that
   vsock port (default 22), and fails with one line when the guest does not run or does not
   answer:
 
   ```
   Host dev
-    ProxyCommand ~/Applications/Hypervisor.app/Contents/MacOS/hypervisor connect <file>
+    ProxyCommand ~/Applications/Hypervisor.app/Contents/MacOS/hypervisor connect dev
     Ciphers aes128-gcm@openssh.com
     ServerAliveInterval 15
   ```
@@ -189,94 +201,10 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   (`local.hypervisor.scratch`) needs its own consent. The commands are run as the app's, never
   with responsibility disclaimed: that would pass by the owner's consent.
 
-## Displays as windows (design, not built)
+## Display timing (design, not built)
 
 This section is the design the next display work builds; "Display" below describes the code as it
 is. When a step lands, its paragraph moves into "Display" in the present tense.
-
-### The model
-
-- Every guest has the GPU device, with the sixteen scanouts virtio-gpu allows
-  (`VIRTIO_GPU_MAX_SCANOUTS`). The file has no key for it: `displays` goes, and nothing says how
-  many windows are open or whether there may be any.
-- No guest is saved. Virtualization.framework refuses to save a machine with the device, so a stop
-  powers the guest off and a start boots it.
-- A **display** is one scanout. It is either off, which the guest sees as a connector with nothing
-  plugged in, or shown in exactly one Mac window. Opening a window plugs the display in; closing
-  the window unplugs it. The guest keeps running with every display off.
-- The window is an ordinary one: titled, resizable, movable, miniaturizable, with macOS's own full
-  screen. Its title is `<guest> <n>`. Nothing chooses a screen for it.
-- The display's mode is the window's content size in pixels. The guest learns it as virtio-gpu
-  defines: the device raises `VIRTIO_GPU_EVENT_DISPLAY`, and the guest reads the display's enabled
-  flag and its EDID. The EDID carries one mode at the refresh rate of the screen the window is on,
-  the physical size that mode covers on that screen (so the guest's compositor derives its scale),
-  and an identity per display: the serial number is the scanout's index and the name is the
-  window's title. The identity is how a compositor tells two displays of one guest apart and keeps
-  its settings for each.
-- The mode changes when a resize ends (`windowDidEndLiveResize`), when the window enters or leaves
-  full screen, and when it moves to a screen of another scale or refresh rate. During a drag the
-  layer scales the last frame. The rule in "Display" for the pixel grid (resampled at most once)
-  applies to the window's size as it does to a screen's.
-- In the guest, niri is one compositor with one output per open display. Its own bindings move
-  focus, windows and workspaces between outputs.
-- A new window opens as macOS places a document window: its content two thirds of the visible
-  frame of the screen with the key window, cascaded from the last one.
-
-### Control
-
-- The control socket gains one request beside `State`, `Console` and `Connect`:
-  `Display(Open | Close { display } | List)`. `Open` plugs in the lowest display that is off and
-  answers its index; `Close` unplugs one; `List` answers each open display's index, mode and
-  screen. A window's close button is `Close` for its display.
-- `hypervisor display <guest> [open | close <n> | list]`, `open` by default, finds the guest by
-  name among the running ones (`<running>/<name>`, as `peers` does) and sends the request. It
-  fails with one line when the guest does not run.
-- The app is an accessory, without a Dock icon, while no display is open, and regular while one
-  is. `Open` activates the app and makes the new window key: the user asked for it at that moment.
-  Nothing else takes focus. A guest's start opens no window.
-
-### Commands
-
-- A running guest is named, not pointed at by its file: `hypervisor list` prints the running
-  guests with their open displays; `display`, `console` and `connect` take `<guest>`. `run` and
-  `plan` take the file, as what starts a guest and what compares a candidate do. `display` shows a
-  guest, `console` is its serial console for a guest that does not answer otherwise, and `connect`
-  is the transport another program's ssh runs over (locket's `locket ssh`), not a way in of its
-  own. There is no interactive mode: each command is one request on a guest's control socket, so anything else on
-  the Mac (a shell alias, a launcher, a key binding) is a caller of the same.
-
-### The guest
-
-What `nixosModules.guest` provides for the device: its side of the model and nothing a user
-chooses.
-
-- The device's driver stack: Mesa with Venus and zink, as in "Display", and the kernel with the
-  patch of "Timing".
-- `hypervisor-agent input` (vsock 1025): the keyboard and the one absolute pointer, uinput.
-- `hypervisor-agent session` (vsock 1026, in a graphical session): the clipboard, and the
-  outputs' geometry by which the pointer is placed.
-- The package of niri with the cursor plane's hot spot, as the default `programs.niri.package`.
-
-Which compositor and applications the guest runs is the guest's own configuration. A guest with
-the device and no compositor shows its console in a window. Nothing in the guest is configured
-per display, and nothing in it names a count of displays.
-
-### Input
-
-- The pointer is the Mac's cursor, as now, and goes to the guest as one absolute pointer. Its
-  position is given to the agent as a display's index and a point within that display; the agent's
-  session side places it by that output's geometry in the compositor's layout, read over Wayland
-  (`wl_output` and `xdg-output`, matched by the EDID's serial). So the pointer is right wherever
-  the compositor puts an output, and a display that opens or closes moves nothing else.
-- A view tracks the pointer whenever the cursor is over it, key window or not
-  (`NSTrackingArea`, active always).
-- Keys go to the guest while one of its windows is key. Capturing the system's keys (the tap) is
-  explicit and is released by the chord, as now, and is one state per guest, not per window.
-
-### Presentation
-
-- A presenter per open display, created with its window and ended with it. What a presenter does
-  with a frame is unchanged.
 
 ### Timing
 
@@ -298,41 +226,62 @@ per display, and nothing in it names a count of displays.
 - QEMU answers a GL scanout's flush when its UI has shown it (`virtio_gpu_handle_gl_flushed`);
   this is the same idiom with the answer on the display's tick.
 
-### What goes
-
-- `displays` in the file, `Hardware`'s display count, and "one borderless window covers a screen".
-- Saving and restoring: `saved`, `machine.vzsave` and `machine.json`, `plan::unsaved` and the
-  plan's lines about a stop, the stop's sync-and-save branch and its 49 s limit, and the clock step
-  after a restore.
-- The click that covers the screen again, and the release chord's uncover.
-- `HYPERVISOR_TEST_SCREEN=built-in`: a scratch guest's display is an ordinary window opened without
-  activation. `offscreen` stays, as the display without a window that tests run on.
-- The pointer's axes spanning the displays left to right.
-
 ### The path
 
-Each step lands with its tests green; the next starts from it.
+Each step lands with its tests green; the next starts from it. Steps 1 to 5 (the displays as
+windows) are in "Display".
 
 | Step | What | Checkpoint |
 |---|---|---|
-| 1 | `devices`: sixteen scanouts, each on or off; per-display EDID with identity; the display event on a change | Device tests on Linux: a driver sees a display plugged in, its mode changed, unplugged |
-| 2 | `gputest`, offscreen, the Mac's screen untouched: niri starts with every display off; a display plugged in becomes an output; a changed mode is followed; a second display is a second output; unplugged, its windows move | The table's new rows pass. A row that fails here changes the model before any window is written (a display niri needs at start stays on without a window, on the offscreen presenter) |
-| 3 | `vz`: windows and presenters made and ended with their displays; the ordinary window; resize, full screen and screen change set the mode | A scratch guest on the built-in panel: open, resize, full screen, close, open two |
-| 4 | The `Display` request, `hypervisor display` and `list`, commands by guest name, the app's presence; `displays` leaves the file; saving and restoring are deleted | `hypervisor display <guest>` opens a window on a running guest; the guest runs on after the last closes |
-| 5 | The pointer by output geometry; tracking over a window that is not key | Two displays arranged in niri against their order: the pointer lands where the cursor is |
 | 6 | Timing on the host: the feature bit, the answering rule (tick or deadline) in `core::display`, the offscreen presenter answering on its clock | Replay tests on Linux; an unpatched gputest guest keeps today's figures, offscreen |
 | 7 | The guest kernel patch | A patched gputest guest, offscreen at 60 and at 120 Hz, flushes exactly that many times a second |
 | 8 | The window presenter answers at the link's tick | Terminal and webgl pages on the built-in panel against the figures in "Display": flushes a refresh apart; flush to screen in a window and in full screen; an occluded window holds nothing; two screens of different rates |
 
-Not verified, and what steps 2, 5, 7 and 8 are for: that niri runs with no output and takes one
-later, that it follows a connector's changed preferred mode without being told, that it places an
-absolute pointer over the whole layout, that an interrupt reaches an idle guest CPU sooner than
-its own timer does, and what a composited window adds to flush to screen.
+Not verified, and what steps 7 and 8 are for: that an interrupt reaches an idle guest CPU sooner
+than its own timer does, and what a composited window adds to flush to screen.
 
 ## Display
 
-- One borderless window per guest display covers a Mac screen. The GPU device (`devices::gpu`
-  over rutabaga and virglrenderer) runs on one renderer thread; a presenter thread per display
+- Every guest has the GPU device (`devices::gpu` over rutabaga and virglrenderer), with the
+  sixteen scanouts virtio-gpu allows (`VIRTIO_GPU_MAX_SCANOUTS`); the file has no key for it. A
+  **display** is one scanout. It is either off, which the guest sees as a connector with nothing
+  plugged in, or open, shown in exactly one Mac window: opening a window plugs the display in,
+  closing it unplugs it. A start opens no window, and the guest runs on with every display off.
+- The guest learns a change as virtio-gpu defines: the device raises `VIRTIO_GPU_EVENT_DISPLAY`,
+  and the guest reads the display's enabled flag and its EDID. The EDID carries one mode, the
+  window's content size in pixels at the refresh rate of the screen the window is on, the
+  physical size that mode covers on that screen (so the guest's compositor derives its scale),
+  and an identity per display: the maker `HVZ` (a PNP ID neither the registry nor the hwdb's
+  list of it assigns, so a compositor shows no company's name), the name `<guest> <n>`, which is
+  the window's title, and the serial number `<n>`, the scanout's index. The identity is how a
+  compositor tells two displays of one guest apart and keeps its settings for each.
+- The window is an ordinary one: titled, resizable, movable, miniaturizable, with macOS's own full
+  screen and no tabs. It opens as macOS places a document window: its content two thirds of the
+  visible frame of the screen with the key window, centred, cascaded from the last one. The mode
+  changes when a resize ends (`windowDidEndLiveResize`, or a resize without a live one: a zoom
+  or a tile), when the window enters or leaves full screen, and when it moves to another screen
+  or its screen's scale or refresh rate changes. During a drag the layer scales the last frame.
+- In the guest, niri is one compositor with one output per open display (measured with gputest's
+  `displays` rows: it starts with every display off, takes a display as an output when it opens,
+  and moves a closed output's windows to another). Its own bindings move focus, windows and
+  workspaces between outputs.
+- The control socket's `Display(Open | Close { display } | List)` is what `hypervisor display`
+  sends: `Open` plugs in the lowest display that is off and answers its index, `Close` unplugs
+  one, `List` answers each open display's index, mode, refresh rate and screen; a request the
+  guest cannot meet answers why. A window's close button is `Close` for its display. AppKit's
+  part of a request runs on the main thread, which the control thread waits for.
+- A presenter per open display is made with its window and ended with it. Flushes are numbered
+  per display, not per presenter: closing answers every flush staged for the display, and the
+  next presenter of it numbers on from there (`core::display::Mailbox`), so no flush waits on a
+  window that is gone.
+- The app is an accessory, without a Dock icon, while no display is open, and regular while one
+  is. `Open` activates the app and makes the new window key: the user asked for it at that moment.
+  Nothing else takes focus.
+- A scratch app (`vz::scratch`: the bundle identifier `local.hypervisor.scratch`) takes nothing of
+  the owner's session: its windows open on the built-in panel, ordered front without activating
+  the app or becoming key, it never taps the keys, it has no clipboard, and its notifications
+  are logged, not shown.
+- The device runs on one renderer thread; a presenter thread per display
   waits for a flushed frame, then for the `CAMetalLayer`'s next drawable, copies the newest frame
   staged by then (a blob's host memory, or a 2D resource's pixels) into it and presents it at
   once; a flush is answered once the GPU has copied its frame. A Linux guest's kernel waits for
@@ -394,14 +343,11 @@ its own timer does, and what a composited window adds to flush to screen.
   PNG whenever the file is not there (`core::display::snapshot`): removing the file asks for the
   next frame. It is the guest's picture as the device handed it over, before the layer scales it.
 - `HYPERVISOR_TEST_SCREEN=offscreen[:<width>x<height>@<hz>]` (default 3600x2338@120, the built-in
-  panel's scaled mode) gives each guest display that mode and no window: no screen, focus or
+  panel's scaled mode) opens each display in that mode and without a window: no screen, focus or
   pointer is touched, and runs go on with the Mac's screen locked. The presenter copies frames
   into textures as into a layer's drawables, one frame a refresh of its own clock
   (`core::display::offscreen`), records them, answers flushes and offers snapshots the same way.
-  A guest on a test screen, offscreen or `built-in`, is a scratch guest (`core::display::scratch`):
-  it takes nothing of the owner's login session, so it has no clipboard and its notifications are
-  logged, not shown.
-  Input reaches such a guest through `hypervisor connect <file> 1025`.
+  Input reaches such a guest through `hypervisor connect <guest> 1025`.
 - A guest client that renders without waiting for the compositor (glmark2, 1,700 frames/s) fills
   the GPU's queue: the copy waits 27 to 35 ms for the GPU behind the client's frames, as the
   guest compositor's pass does before it, and the layer's drawables at that latency bound the rate.
@@ -411,17 +357,25 @@ its own timer does, and what a composited window adds to flush to screen.
   frames a presenter logs their rate and, as mean/max, flush to drawable, the copy's wait for
   the GPU, the copy, and flush to screen. The threads between a key and its frame are spawned
   by `qos::interactive`.
-- The windows open while the app is an accessory (macOS shows a regular app's windows only once
-  it has been active, and refuses activation while the user types); then the app becomes
-  regular and asks for activation once. Scratch guests stay accessories on the built-in panel.
 - The guest's mode is the pixel grid that reaches the panel resampled at most once: the panel's
   native mode where the screen's backing store is a whole multiple of it (the layer draws each
   guest pixel as a block, which macOS scales back exactly), else the backing store's size, drawn
   1:1 (a scaled mode, which macOS resamples once for every app). The layer is tagged sRGB. The
   guest's compositor picks its scale from the panel's size in the EDID.
-- The pointer is the Mac's cursor. Its position over the view goes to the guest as an absolute
-  pointer (`hypervisor pointer`, uinput; axes span the displays left to right) with buttons and
-  high-resolution wheels; macOS's scrolling, momentum included, is the wheel. Its image over
+- The pointer is the Mac's cursor. Its position over a view goes to the guest as one absolute
+  pointer (`hypervisor pointer`, uinput) with buttons and high-resolution wheels; macOS's
+  scrolling, momentum included, is the wheel. A compositor maps the pointer's axes over its
+  layout's bounding box, so the view gives its point as a share of that box by its display's
+  output in the layout: `hypervisor-agent session` reports each output's place in logical pixels
+  (`wl_output` and `xdg-output`, the output matched to its display by the model, the EDID's name,
+  as Wayland carries no serial) whenever the layout changes, and the hypervisor logs it
+  (`layout: display 0 at 0,0 1512x982, …`). So the pointer lands where the cursor is wherever
+  the compositor puts an output and at any scale; a display not yet reported spans the axes,
+  which is right while it is the only one. A view tracks the pointer whenever the cursor is over
+  it, its window key or not (`NSTrackingArea`, active always).
+- Keys go to the guest while one of its windows is key. The keys macOS keeps for itself (Command-Tab,
+  Mission Control) go to it through an event tap from an `Open` or a click in one of its windows
+  until Control-Option-Command-Escape: one state per guest, not per window. Its image over
   the view is the guest's cursor plane image and hot spot (`UPDATE_CURSOR`); `MOVE_CURSOR` is
   answered on the device's queue and dropped. So the pointer never waits for a guest frame, and
   pointer motion costs the renderer nothing.
@@ -496,6 +450,14 @@ its own timer does, and what a composited window adds to flush to screen.
     pixels for `webgl`, and for `heavy` a coarse bound, as the two blend its gradients and
     translucent layers a step or two apart across most of the page. llvmpipe's own buffers are
     dma-bufs niri scans out full screen and the device cannot show.
+  - `displays-<row>`, last, as each starts from the state the one before leaves (`displays.rs`):
+    niri restarted with every display closed stays up with no output (`start-off`); the display
+    `Open` opens is display 0, an output with its EDID's identity and the offscreen mode
+    (`open`); a second is display 1, a second output (`second`); with display 1's output put
+    left of display 0's in niri, against their order, the hypervisor logs that layout from the
+    guest's session and a click at the middle of each display, placed by it, focuses the
+    maximized window on that display's output (`pointer`); display 1 closed, its window moves to
+    display 0's output (`closed`). Then display 0 alone, at niri's own place, without windows.
   A row's speed is printed only when every check of the gate ran in the run and passed:
   otherwise it says `speed withheld`.
 - The rates are of the offscreen display, which shows at most one frame each refresh of a fixed
@@ -522,7 +484,7 @@ its own timer does, and what a composited window adds to flush to screen.
   branch). A branch is judged by its own tree's image and app: the image follows the guest's code
   alone, as the agent builds from `agent` and `core` over crane's dummy workspace.
 - Each run starts the guest from a clone of the image, offscreen (`HYPERVISOR_TEST_SCREEN`), under
-  the Mac's lock, and stops it by its own pid; the Mac stops a guest 300 s after its start
+  the Mac's lock, opens display 0 through the control socket, and stops the guest by its own pid; the Mac stops a guest 300 s after its start
   whatever became of the run (`session::LIMIT`). Frames and scenes are kept on dev in
   `$TMPDIR/gputest-frames/`.
 - The hypervisor and the native rows' programs run as launchd jobs of the owner's login session
@@ -547,14 +509,14 @@ its own timer does, and what a composited window adds to flush to screen.
 - Build on dev (aarch64-linux) in the flake's shell (direnv, or `nix develop -c`), under `nice`,
   one worktree per branch (each has its own cargo build directory) and at most two builds at once.
 - A branch's gate: `cargo fmt --check`, `cargo clippy --workspace --all-targets`,
-  `cargo clippy -p vz -p hypervisor --target aarch64-apple-darwin --features vz/gpu` (the Mac
+  `cargo clippy -p vz -p hypervisor --target aarch64-apple-darwin` (the Mac
   code, type-checked on dev: rutabaga's build script asks pkg-config for virglrenderer, which the
   shell answers for that target with the version alone) and `cargo test --workspace`.
 - Tests are in-process Rust tests of logic, with property tests (proptest) where a law holds:
   configuration and its errors, plans, the memory limit, a stop's sequence and budget, the
   agent's exchange and wire, reconcile, the control socket, forwards, the console, the
   clipboard's connection, input mapping, the display's model. The suite runs in under a second. What
-  touches Virtualization.framework, AppKit or IOKit (`vz`, and `run` and `clipboard` of the
+  touches Virtualization.framework, AppKit or IOKit (`vz`, and `run` and `session` of the
   binary) has no tests: what it decides is a function of `core` or of a module above.
 - One quiet benchmark, the same clean release build of nixpkgs' ripgrep source with nixpkgs'
   toolchain, run unchanged on the Mac and in a guest with nothing else running:
@@ -649,7 +611,9 @@ its own timer does, and what a composited window adds to flush to screen.
   `nix run .#install -- --identity /tmp/hv/identity --destination /tmp/hv --identifier local.hypervisor.scratch`.
 - A scratch guest: `nix build .#packages.aarch64-linux.scratch` on dev, its `disk.raw` copied to
   the Mac, and a file with `directory` under `/tmp/hv/<run>/` (a Unix socket's path is at most 104
-  bytes), run as `HOME=/tmp/hv/<run>/home /tmp/hv/Hypervisor.app/Contents/MacOS/hypervisor run <file>`.
+  bytes), run as `HOME=/tmp/hv/<run>/home /tmp/hv/Hypervisor.app/Contents/MacOS/hypervisor run <file>`
+  in a launchd job of the login session, as gputest runs one (`session::job`), and shown with
+  `HOME=/tmp/hv/<run>/home /tmp/hv/Hypervisor.app/Contents/MacOS/hypervisor display <name>`.
 
 ## Mac rules
 

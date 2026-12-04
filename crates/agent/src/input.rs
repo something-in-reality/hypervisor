@@ -47,7 +47,7 @@ fn keyboard() -> io::Result<VirtualDevice> {
         .build()
 }
 
-/// An absolute pointer whose axes span the guest's displays, with five buttons and vertical and
+/// An absolute pointer whose axes the compositor maps over its layout, with five buttons and vertical and
 /// horizontal wheels in high resolution: the Mac's cursor, as a compositor's pointer.
 fn pointer() -> io::Result<VirtualDevice> {
     let keys: AttributeSet<KeyCode> = [
