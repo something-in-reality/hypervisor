@@ -252,7 +252,7 @@ define_class!(
             let ivars = self.ivars();
             let now = CACurrentMediaTime();
             let quiet = ivars.screens.screen(ivars.index).is_none_or(|screen| {
-                screen.presenter.tick(now);
+                screen.presenter.refreshed(link.timestamp());
                 screen.refresh.lock().unwrap().tick(now)
             });
             if quiet {

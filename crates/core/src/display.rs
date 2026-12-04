@@ -26,40 +26,40 @@ pub fn mode(backing: (u32, u32), native: Option<(u32, u32)>) -> (u32, u32) {
         .unwrap_or(backing)
 }
 
-/// A display's refreshes as its presenter knows them, by which a paced answer is timed.
+/// A display's refreshes, by which a paced answer is timed: one every period of its mode, in the
+/// phase of the last refresh its presenter was told of (its window's display-link tick), or of 0
+/// on the presenter's clock (offscreen).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Clock {
-    /// A Mac screen's, refreshing every `period` seconds: the presenter is told of each refresh
-    /// (its display link's tick) while the screen refreshes the window, and of none while it is
-    /// occluded or miniaturized.
-    Screen { period: f64 },
-    /// The presenter's own (offscreen): a refresh every `period` seconds from 0 on its clock.
-    Own { period: f64 },
+pub struct Clock {
+    period: f64,
+    phase: f64,
 }
 
 impl Clock {
-    /// A Mac screen's clock at `hz` refreshes a second.
-    pub fn screen(hz: u32) -> Self {
-        Clock::Screen {
+    /// A clock of `hz` refreshes a second, one of them at 0.
+    pub fn new(hz: u32) -> Self {
+        Self {
             period: 1.0 / f64::from(hz.max(1)),
+            phase: 0.0,
         }
     }
 
-    /// An offscreen display's own clock at `hz` refreshes a second.
-    pub fn own(hz: u32) -> Self {
-        Clock::Own {
-            period: 1.0 / f64::from(hz.max(1)),
+    /// The clock at `hz` refreshes a second, in its phase.
+    pub fn at_rate(self, hz: u32) -> Self {
+        Self {
+            phase: self.phase,
+            ..Self::new(hz)
         }
     }
 
-    /// When a paced answer for a frame copied at `copied` is given at the latest: at the first
-    /// refresh after the copy on an own clock; one period after it on a screen's, whose tick
-    /// answers sooner while the screen refreshes the window.
-    pub fn deadline(&self, copied: f64) -> f64 {
-        match *self {
-            Clock::Screen { period } => copied + period,
-            Clock::Own { period } => ((copied / period).floor() + 1.0) * period,
-        }
+    /// The clock in the phase of a refresh at `at`.
+    pub fn refreshed(self, at: f64) -> Self {
+        Self { phase: at, ..self }
+    }
+
+    /// The first refresh after `at`: one period after it at most.
+    pub fn next(&self, at: f64) -> f64 {
+        self.phase + (((at - self.phase) / self.period).floor() + 1.0) * self.period
     }
 }
 
@@ -68,8 +68,8 @@ impl Clock {
 /// copied, such as a flush's answer.
 ///
 /// What waits is answered once its frame or a later one is copied, or, paced, at the display's
-/// first refresh after that copy: a tick of its [`Clock`], and never later than the clock's
-/// [`deadline`](Clock::deadline), so a display nobody sees holds nothing longer than a refresh.
+/// first refresh after that copy by its [`Clock`], so a display nobody sees holds nothing longer
+/// than a refresh.
 pub struct Mailbox<F, D> {
     frame: Option<(u64, F)>,
     staged: u64,
@@ -99,9 +99,14 @@ impl<F, D> Mailbox<F, D> {
         }
     }
 
-    /// The display's refreshes are now `clock`'s.
-    pub fn set_clock(&mut self, clock: Clock) {
-        self.clock = clock;
+    /// The display refreshes `hz` times a second.
+    pub fn set_rate(&mut self, hz: u32) {
+        self.clock = self.clock.at_rate(hz);
+    }
+
+    /// The display refreshed at `at`.
+    pub fn refreshed(&mut self, at: f64) {
+        self.clock = self.clock.refreshed(at);
     }
 
     /// Stages `frame` in place of one not yet taken and returns its number, from 1 after the
@@ -181,31 +186,21 @@ impl<F, D> Mailbox<F, D> {
         ready
     }
 
-    /// The display refreshed at `now`: returns the paced answers whose frame was copied by then.
-    pub fn tick(&mut self, now: f64) -> Vec<D> {
-        self.answer(|copied, _| copied <= now)
-    }
-
-    /// Returns the paced answers whose deadline is `now` or before.
-    pub fn expired(&mut self, now: f64) -> Vec<D> {
-        self.answer(|copied, clock| clock.deadline(copied) <= now)
-    }
-
-    /// The earliest deadline of a paced answer.
-    pub fn deadline(&self) -> Option<f64> {
-        self.due
-            .iter()
-            .map(|(copied, _)| self.clock.deadline(*copied))
-            .min_by(f64::total_cmp)
-    }
-
-    /// Returns the paced answers whose copy time and the clock answer `now`.
-    fn answer(&mut self, now: impl Fn(f64, &Clock) -> bool) -> Vec<D> {
+    /// Returns the paced answers whose refresh is `now` or before.
+    pub fn due(&mut self, now: f64) -> Vec<D> {
         let (ready, due) = std::mem::take(&mut self.due)
             .into_iter()
-            .partition(|(copied, _)| now(*copied, &self.clock));
+            .partition(|(copied, _)| self.clock.next(*copied) <= now);
         self.due = due;
         ready.into_iter().map(|(_, done)| done).collect()
+    }
+
+    /// The refresh of the earliest paced answer.
+    pub fn next(&self) -> Option<f64> {
+        self.due
+            .iter()
+            .map(|(copied, _)| self.clock.next(*copied))
+            .min_by(f64::total_cmp)
     }
 }
 
@@ -550,6 +545,8 @@ pub fn recording(text: &str) -> Vec<(f64, Event)> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -567,10 +564,8 @@ mod tests {
         assert_eq!(mode((3600, 2338), Some((0, 0))), (3600, 2338));
     }
 
-    const SCREEN: Clock = Clock::Screen { period: 0.01 };
-
     fn mailbox<F>() -> Mailbox<F, u32> {
-        Mailbox::numbered_from(0, SCREEN)
+        Mailbox::numbered_from(0, Clock::new(100))
     }
 
     #[test]
@@ -611,46 +606,53 @@ mod tests {
     }
 
     #[test]
-    fn a_paced_answer_waits_for_the_first_tick_after_its_copy() {
+    fn a_paced_answer_waits_for_the_first_refresh_after_its_copy() {
         let mut mailbox = mailbox::<()>();
+        mailbox.refreshed(0.003);
         mailbox.stage(());
         assert_eq!(mailbox.after(1, true, 10), None);
-        assert!(mailbox.tick(0.5).is_empty(), "not copied yet");
+        assert_eq!(mailbox.next(), None, "not copied yet");
         assert!(mailbox.copied(1, 1.0).is_empty());
-        assert!((mailbox.deadline().unwrap() - 1.01).abs() < 1e-9);
-        assert!(mailbox.tick(0.999).is_empty(), "a tick before the copy");
-        assert_eq!(mailbox.tick(1.004), [10]);
-        assert_eq!(mailbox.deadline(), None);
+        assert!((mailbox.next().unwrap() - 1.003).abs() < 1e-9);
+        assert!(mailbox.due(1.0029).is_empty());
+        assert_eq!(mailbox.due(1.003), [10]);
+        assert_eq!(mailbox.next(), None);
         // An answer asked for after its frame's copy is paced from the copy.
         assert_eq!(mailbox.after(1, true, 11), None);
-        assert_eq!(mailbox.tick(1.006), [11]);
+        assert_eq!(mailbox.due(1.003), [11]);
     }
 
     #[test]
-    fn a_paced_answer_is_given_at_its_deadline_without_a_tick() {
+    fn a_refresh_moves_the_phase_and_the_rate_the_period() {
         let mut mailbox = mailbox::<()>();
-        mailbox.stage(());
-        mailbox.after(1, true, 10);
-        mailbox.copied(1, 1.0);
-        assert!(mailbox.expired(1.009).is_empty());
-        assert_eq!(mailbox.expired(1.01), [10]);
-    }
-
-    #[test]
-    fn an_own_clock_answers_at_its_refresh_after_the_copy() {
-        let mut mailbox = Mailbox::<(), u32>::numbered_from(0, Clock::own(100));
         mailbox.stage(());
         mailbox.after(1, true, 10);
         mailbox.copied(1, 1.0137);
-        assert!((mailbox.deadline().unwrap() - 1.02).abs() < 1e-9);
-        assert!(mailbox.expired(1.0199).is_empty());
-        assert_eq!(mailbox.expired(1.02), [10]);
-        // The clock follows the display's mode.
-        mailbox.set_clock(Clock::screen(50));
+        assert!((mailbox.next().unwrap() - 1.02).abs() < 1e-9);
+        mailbox.refreshed(1.0171);
+        assert!((mailbox.next().unwrap() - 1.0171).abs() < 1e-9);
+        assert_eq!(mailbox.due(1.0171), [10]);
+        mailbox.set_rate(50);
         mailbox.stage(());
         mailbox.after(2, true, 20);
         mailbox.copied(2, 2.0);
-        assert!((mailbox.deadline().unwrap() - 2.02).abs() < 1e-9);
+        assert!((mailbox.next().unwrap() - 2.0171).abs() < 1e-9);
+    }
+
+    proptest! {
+        #[test]
+        fn an_answer_is_at_a_refresh_within_a_period_after_its_copy(
+            hz in 1u32..240,
+            phase in -10.0f64..10.0,
+            copied in 0.0f64..10.0,
+        ) {
+            let clock = Clock::new(hz).refreshed(phase);
+            let next = clock.next(copied);
+            let period = 1.0 / f64::from(hz);
+            prop_assert!(next > copied && next - copied <= period + 1e-9);
+            let refreshes = (next - phase) / period;
+            prop_assert!((refreshes - refreshes.round()).abs() < 1e-6);
+        }
     }
 
     #[test]
@@ -667,7 +669,7 @@ mod tests {
         assert!(first.copied(2, 1.1).is_empty() && first.ended());
         // A frame staged into the ended mailbox's display numbers on in the next one, and an
         // answer for a frame of the ended one is given at once there, paced or not.
-        let mut next = Mailbox::<(), u32>::numbered_from(first.staged(), SCREEN);
+        let mut next = Mailbox::<(), u32>::numbered_from(first.staged(), Clock::new(100));
         assert!(!next.ended());
         assert_eq!(next.after(1, true, 12), Some(12));
         assert_eq!(next.stage(()), 3);

@@ -173,7 +173,7 @@ impl Presenter {
                     index,
                     destination: Destination::Offscreen(Offscreen::new(device, refresh)),
                     queue,
-                    mailbox: Mutex::new(Mailbox::numbered_from(staged, Clock::own(refresh))),
+                    mailbox: Mutex::new(Mailbox::numbered_from(staged, Clock::new(refresh))),
                     staged: Condvar::new(),
                     due: Condvar::new(),
                     frames: Mutex::default(),
@@ -212,7 +212,7 @@ impl Presenter {
             index,
             destination: Destination::Layer(layer),
             queue,
-            mailbox: Mutex::new(Mailbox::numbered_from(staged, Clock::screen(refresh))),
+            mailbox: Mutex::new(Mailbox::numbered_from(staged, Clock::new(refresh))),
             staged: Condvar::new(),
             due: Condvar::new(),
             frames: Mutex::new(frames),
@@ -221,7 +221,7 @@ impl Presenter {
     }
 
     /// Starts `presenter`'s thread, and the thread that gives its paced answers at their
-    /// deadlines: a time-constraint one, which macOS wakes on time.
+    /// refreshes: a time-constraint one, which macOS wakes on time.
     fn start(presenter: Self) -> Arc<Self> {
         let index = presenter.index;
         let presenter = Arc::new(presenter);
@@ -318,36 +318,31 @@ impl Presenter {
 
     /// The window's screen refreshes `refresh` times a second.
     pub(super) fn set_refresh(&self, refresh: u32) {
-        self.mailbox
-            .lock()
-            .unwrap()
-            .set_clock(Clock::screen(refresh));
+        self.mailbox.lock().unwrap().set_rate(refresh);
         self.due.notify_one();
     }
 
-    /// The window's screen refreshed at `now`: the paced answers whose frame is copied are
-    /// given.
-    pub(super) fn tick(&self, now: f64) {
-        let ready = self.mailbox.lock().unwrap().tick(now);
-        ready.into_iter().for_each(|then| then());
+    /// The window's screen refreshed at `at`, on the clock of `CACurrentMediaTime`.
+    pub(super) fn refreshed(&self, at: f64) {
+        self.mailbox.lock().unwrap().refreshed(at);
     }
 
-    /// The answering thread: gives each paced answer at its deadline, unless a tick gave it
-    /// before; until the presenter is ended.
+    /// The answering thread: gives each paced answer at its frame's refresh; until the
+    /// presenter is ended.
     fn answer(self: Arc<Self>) {
         let mut mailbox = self.mailbox.lock().unwrap();
         while !mailbox.ended() {
             let now = CACurrentMediaTime();
-            let ready = mailbox.expired(now);
+            let ready = mailbox.due(now);
             if !ready.is_empty() {
                 drop(mailbox);
                 ready.into_iter().for_each(|then| then());
                 mailbox = self.mailbox.lock().unwrap();
                 continue;
             }
-            mailbox = match mailbox.deadline() {
-                Some(deadline) => {
-                    let wait = Duration::from_secs_f64((deadline - now).max(0.0));
+            mailbox = match mailbox.next() {
+                Some(refresh) => {
+                    let wait = Duration::from_secs_f64((refresh - now).max(0.0));
                     self.due.wait_timeout(mailbox, wait).unwrap().0
                 }
                 None => self.due.wait(mailbox).unwrap(),
