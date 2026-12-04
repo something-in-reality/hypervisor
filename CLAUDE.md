@@ -235,6 +235,8 @@ is. When a step lands, its paragraph moves into "Display" in the present tense.
   applies to the window's size as it does to a screen's.
 - In the guest, niri is one compositor with one output per open display. Its own bindings move
   focus, windows and workspaces between outputs.
+- A new window opens as macOS places a document window: its content two thirds of the visible
+  frame of the screen with the key window, cascaded from the last one.
 
 ### Control
 
@@ -248,6 +250,28 @@ is. When a step lands, its paragraph moves into "Display" in the present tense.
 - The app is an accessory, without a Dock icon, while no display is open, and regular while one
   is. `Open` activates the app and makes the new window key: the user asked for it at that moment.
   Nothing else takes focus. A guest's start opens no window.
+
+### Commands
+
+- A running guest is named, not pointed at by its file: `hypervisor list` prints the running
+  guests with their open displays; `display`, `console` and `connect` take `<guest>`. `run` and
+  `plan` take the file, as what starts a guest and what compares a candidate do. There is no
+  interactive mode: each command is one request on a guest's control socket, so anything else on
+  the Mac (a shell alias, a launcher, a key binding) is a caller of the same.
+
+### The guest
+
+What `nixosModules.guest` provides when the guest's file has `gpu = true`, each a part of the
+model above and not a setting:
+
+- The device's driver stack: Mesa with Venus and zink, as in "Display".
+- The compositor: niri with the cursor plane's hot spot, started for the guest's user at boot with
+  no output, and the cursor theme. Its outputs are the open displays.
+- `hypervisor-agent input` (vsock 1025): the keyboard and the one absolute pointer, uinput.
+- `hypervisor-agent session` (vsock 1026, in the graphical session): the clipboard, and the
+  outputs' geometry by which the pointer is placed.
+
+Nothing in the guest is configured per display, and nothing in it names a count of displays.
 
 ### Input
 
