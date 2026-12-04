@@ -474,7 +474,10 @@ impl InputView {
             return None;
         }
         // Scanout pixels to the view's points; the frame fills the view.
-        let width = ivars.screens.size(ivars.index).pixels.0;
+        let width = ivars
+            .screens
+            .size(ivars.index)
+            .map_or(0, |size| size.pixels.0);
         let scale = self.bounds().size.width / f64::from(width.max(1));
         let side = hypervisor_core::display::cursor_points(CURSOR, width, self.bounds().size.width);
         let size = CGSize::new(side, side);

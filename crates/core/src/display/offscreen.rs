@@ -1,9 +1,10 @@
 //! A display no screen shows, for tests: `HYPERVISOR_TEST_SCREEN=offscreen[:<width>x<height>@<hz>]`
 //! gives each guest display that mode, and its frames are copied into textures at a refresh rate
-//! of its own instead of into a window.
+//! of its own instead of into a window. A test plugs such a display in with a mode of its own,
+//! changes its mode and unplugs it with the control socket's `display` request.
 
 /// An offscreen display's mode: its size in pixels and refresh rate in hertz.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Mode {
     pub pixels: (u32, u32),
     pub refresh: u32,

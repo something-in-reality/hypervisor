@@ -23,6 +23,10 @@ impl Screens {
     pub fn on_input(&self, _: impl Fn(&[hypervisor_core::protocol::InputEvent]) + Send + 'static) {
         match *self {}
     }
+
+    pub fn set(&self, _: usize, _: Option<hypervisor_core::display::offscreen::Mode>) -> bool {
+        match *self {}
+    }
 }
 
 use std::fs;

@@ -21,10 +21,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use dispatch2::DispatchQueue;
-use hypervisor_core::display::offscreen::mode as offscreen_mode;
+use hypervisor_core::display::offscreen::{Mode as OffscreenMode, mode as offscreen_mode};
 use hypervisor_core::display::{Event, Refresh};
 use hypervisor_core::protocol::InputEvent;
 use hypervisor_devices::gpu::{Cursor, Display, Frame};
+use hypervisor_devices::virtio_gpu::MAX_SCANOUTS;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -54,17 +55,17 @@ struct Shared {
     input: Mutex<Option<mpsc::Sender<Vec<InputEvent>>>>,
 }
 
-/// Called with a display's new size.
-type Resized = Box<dyn Fn(Display) + Send>;
+/// Called with a display's new mode, `None` when it is unplugged.
+type Changed = Box<dyn Fn(Option<Display>) + Send>;
 
 struct Screen {
     presenter: Arc<Presenter>,
     /// When the guest last reported its pointer moving, on the media clock.
     moved: Mutex<f64>,
-    /// The view's size.
-    size: Mutex<Display>,
-    /// Called with the new size when the view's size in pixels changes.
-    resized: Mutex<Option<Resized>>,
+    /// The display's mode while it is plugged in: its view's size, or the offscreen mode.
+    size: Mutex<Option<Display>>,
+    /// Called with the display's new mode when it changes.
+    changed: Mutex<Option<Changed>>,
     /// The request for the Mac display's full refresh rate while the guest is in use.
     refresh: Mutex<Refresh>,
 }
@@ -89,21 +90,47 @@ impl Screens {
         self.0.screens.len()
     }
 
-    /// The size of display `index`.
-    pub fn size(&self, index: usize) -> Display {
+    /// The mode of display `index`; `None` while it is unplugged.
+    pub fn size(&self, index: usize) -> Option<Display> {
         *self.0.screens[index].size.lock().unwrap()
     }
 
-    /// The displays' sizes in pixels.
+    /// The displays' sizes in pixels, an unplugged one's 0 by 0.
     fn sizes(&self) -> Vec<(u32, u32)> {
         (0..self.count())
-            .map(|index| self.size(index).pixels)
+            .map(|index| self.size(index).map_or((0, 0), |size| size.pixels))
             .collect()
     }
 
-    /// Calls `resized` with the new size whenever display `index`'s window changes it.
-    pub fn on_resize(&self, index: usize, resized: impl Fn(Display) + Send + 'static) {
-        *self.0.screens[index].resized.lock().unwrap() = Some(Box::new(resized));
+    /// Calls `changed` with display `index`'s new mode whenever it changes: plugged in or a new
+    /// mode (`Some`), or unplugged (`None`).
+    pub fn on_change(&self, index: usize, changed: impl Fn(Option<Display>) + Send + 'static) {
+        *self.0.screens[index].changed.lock().unwrap() = Some(Box::new(changed));
+    }
+
+    /// Sets display `index`'s mode, telling `on_change`'s callback when it is a new one.
+    fn change(&self, index: usize, mode: Option<Display>) {
+        let screen = &self.0.screens[index];
+        if std::mem::replace(&mut *screen.size.lock().unwrap(), mode) != mode
+            && let Some(changed) = &*screen.changed.lock().unwrap()
+        {
+            changed(mode);
+        }
+    }
+
+    /// Plugs offscreen display `index` in with `mode`, changes its mode, or with `None` unplugs
+    /// it; `false` when it is not an offscreen display, whose mode is its window's. Its presenter
+    /// keeps the refresh rate of `HYPERVISOR_TEST_SCREEN`.
+    pub fn set(&self, index: usize, mode: Option<OffscreenMode>) -> bool {
+        let offscreen = self
+            .0
+            .screens
+            .get(index)
+            .is_some_and(|screen| screen.presenter.layer().is_none());
+        if offscreen {
+            self.change(index, mode.map(offscreen_display));
+        }
+        offscreen
     }
 
     /// Sends the windows' keyboard and pointer events to `input`.
@@ -184,6 +211,15 @@ impl Screens {
     }
 }
 
+/// An offscreen display of `mode`.
+fn offscreen_display(mode: OffscreenMode) -> Display {
+    Display {
+        pixels: mode.pixels,
+        millimetres: mode.millimetres(),
+        refresh: mode.refresh,
+    }
+}
+
 /// Runs `body` on a new thread while the main thread shows `displays` windows titled `title`,
 /// each full screen, and returns what `body` returns once it has, with the windows closed.
 pub fn run<T: Send + 'static>(
@@ -209,17 +245,22 @@ pub fn run<T: Send + 'static>(
     let built_in = macs
         .iter()
         .find(|mac| CGDisplayIsBuiltin(screen_number(mac)));
-    for index in 0..displays as usize {
+    // Offscreen, every scanout has a display, the first `displays` plugged in and the others
+    // off until `Screens::set` plugs them in.
+    let count = match offscreen {
+        Some(_) => MAX_SCANOUTS,
+        None => displays as usize,
+    };
+    for index in 0..count {
         if let Some(mode) = offscreen {
-            let size = Display {
-                pixels: mode.pixels,
-                millimetres: mode.millimetres(),
-                refresh: mode.refresh,
-            };
-            eprintln!(
-                "display {index} is offscreen, {}x{} pixels at {} Hz",
-                size.pixels.0, size.pixels.1, size.refresh
-            );
+            let size = offscreen_display(mode);
+            let plugged = index < displays as usize;
+            if plugged {
+                eprintln!(
+                    "display {index} is offscreen, {}x{} pixels at {} Hz",
+                    size.pixels.0, size.pixels.1, size.refresh
+                );
+            }
             screens.push(Screen {
                 presenter: Presenter::new(
                     index,
@@ -228,8 +269,8 @@ pub fn run<T: Send + 'static>(
                     },
                 ),
                 moved: Mutex::new(0.0),
-                size: Mutex::new(size),
-                resized: Mutex::new(None),
+                size: Mutex::new(plugged.then_some(size)),
+                changed: Mutex::new(None),
                 refresh: Mutex::default(),
             });
             continue;
@@ -271,8 +312,8 @@ pub fn run<T: Send + 'static>(
                 },
             ),
             moved: Mutex::new(0.0),
-            size: Mutex::new(size),
-            resized: Mutex::new(None),
+            size: Mutex::new(Some(size)),
+            changed: Mutex::new(None),
             refresh: Mutex::default(),
         });
         windows.push(window);
@@ -292,7 +333,8 @@ pub fn run<T: Send + 'static>(
         view.setLayer(screen.presenter.layer().map(|layer| &**layer));
         window.setContentView(Some(&view));
         window.makeFirstResponder(Some(&view));
-        view.request_refresh(screen.size.lock().unwrap().refresh as f32);
+        let refresh = screen.size.lock().unwrap().map_or(60, |size| size.refresh);
+        view.request_refresh(refresh as f32);
     }
     if !scratch {
         input::tap_keys();

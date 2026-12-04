@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use hypervisor_core::display::offscreen::Mode;
 use hypervisor_core::memory::Peer;
 use hypervisor_core::plan::Running;
 use rustix::net::{
@@ -31,6 +32,10 @@ pub enum Request {
     /// Answered with a connection to this vsock port in the guest, as a descriptor
     /// (`send_descriptor`); closed without one when the guest does not answer.
     Connect { port: u32 },
+    /// Plugs offscreen display `index` in with `mode`, changes its mode, or with no mode unplugs
+    /// it: a test's hook for the displays of `HYPERVISOR_TEST_SCREEN=offscreen`. Answered with
+    /// `ok`, or `refused` where the display is not offscreen, as one line.
+    Display { index: usize, mode: Option<Mode> },
 }
 
 /// A listening control socket and its link in the running directory. Dropping it removes both.
@@ -301,6 +306,23 @@ mod tests {
             (Request::State, r#""state""#),
             (Request::Console, r#""console""#),
             (Request::Connect { port: 22 }, r#"{"connect":{"port":22}}"#),
+            (
+                Request::Display {
+                    index: 1,
+                    mode: Some(Mode {
+                        pixels: (1366, 768),
+                        refresh: 60,
+                    }),
+                },
+                r#"{"display":{"index":1,"mode":{"pixels":[1366,768],"refresh":60}}}"#,
+            ),
+            (
+                Request::Display {
+                    index: 1,
+                    mode: None,
+                },
+                r#"{"display":{"index":1,"mode":null}}"#,
+            ),
         ] {
             assert_eq!(serde_json::to_string(&request).unwrap(), line);
             assert_eq!(serde_json::from_str::<Request>(line).unwrap(), request);

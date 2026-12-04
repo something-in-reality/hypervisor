@@ -341,7 +341,7 @@ fn guest(
         )
     };
     let _control = {
-        let (guest, machine) = (guest.clone(), machine.clone());
+        let (guest, machine, displays) = (guest.clone(), machine.clone(), screens.clone());
         control::serve(
             &config.control_socket(),
             &registry,
@@ -353,6 +353,10 @@ fn guest(
                 }
                 Request::Console => console.attach(stream),
                 Request::Connect { port } => carry(&machine, port, &stream),
+                Request::Display { index, mode } => {
+                    let set = displays.as_ref().is_some_and(|s| s.set(index, mode));
+                    let _ = writeln!(stream, "{}", if set { "ok" } else { "refused" });
+                }
             },
         )
         .map_err(file(&config.control_socket()))?

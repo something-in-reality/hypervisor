@@ -158,12 +158,12 @@ impl log::Log for RendererLog {
 }
 
 impl GpuDevice {
-    /// The device with a display plugged in for each of `screens`; `None` without displays.
+    /// The device with the displays of `screens` that are plugged in; `None` without displays.
     pub(crate) fn new(screens: Option<Screens>) -> Result<Option<Retained<Self>>, Error> {
         let Some(screens) = screens else {
             return Ok(None);
         };
-        let displays: Vec<Display> = (0..screens.count())
+        let displays: Vec<Option<Display>> = (0..screens.count())
             .map(|index| screens.size(index))
             .collect();
         let guest = screens.guest().to_owned();
@@ -216,7 +216,9 @@ impl GpuDevice {
                 }
             };
             for (index, display) in displays.into_iter().enumerate() {
-                gpu.display(index, Some(display));
+                if display.is_some() {
+                    gpu.display(index, display);
+                }
             }
             let _ = made.send(Ok(gpu.config()));
             render(gpu, received, replies);
@@ -271,9 +273,9 @@ impl GpuDevice {
         let device = Arc::new(OnQueue(this.clone()));
         for index in 0..screens.count() {
             let (device, queue) = (Arc::clone(&device), this.ivars().queue.clone());
-            screens.on_resize(index, move |size| {
+            screens.on_change(index, move |mode| {
                 let device = Arc::clone(&device);
-                queue.exec_async(move || device.0.job(Job::Display(index, Some(size))));
+                queue.exec_async(move || device.0.job(Job::Display(index, mode)));
             });
         }
         Ok(Some(this))

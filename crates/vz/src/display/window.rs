@@ -195,11 +195,6 @@ impl WindowDelegate {
         if let Some(layer) = screen.presenter.layer() {
             layer.setContentsScale(window.backingScaleFactor());
         }
-        let size = display(&window);
-        if std::mem::replace(&mut *screen.size.lock().unwrap(), size) != size
-            && let Some(resized) = &*screen.resized.lock().unwrap()
-        {
-            resized(size);
-        }
+        screens.change(*index, Some(display(&window)));
     }
 }
