@@ -255,23 +255,27 @@ is. When a step lands, its paragraph moves into "Display" in the present tense.
 
 - A running guest is named, not pointed at by its file: `hypervisor list` prints the running
   guests with their open displays; `display`, `console` and `connect` take `<guest>`. `run` and
-  `plan` take the file, as what starts a guest and what compares a candidate do. There is no
-  interactive mode: each command is one request on a guest's control socket, so anything else on
+  `plan` take the file, as what starts a guest and what compares a candidate do. `display` shows a
+  guest, `console` is its serial console for a guest that does not answer otherwise, and `connect`
+  is the transport another program's ssh runs over (locket's `locket ssh`), not a way in of its
+  own. There is no interactive mode: each command is one request on a guest's control socket, so anything else on
   the Mac (a shell alias, a launcher, a key binding) is a caller of the same.
 
 ### The guest
 
-What `nixosModules.guest` provides when the guest's file has `gpu = true`, each a part of the
-model above and not a setting:
+What `nixosModules.guest` provides when the guest's file has `gpu = true`: the device's side of the
+model and nothing a user chooses.
 
-- The device's driver stack: Mesa with Venus and zink, as in "Display".
-- The compositor: niri with the cursor plane's hot spot, started for the guest's user at boot with
-  no output, and the cursor theme. Its outputs are the open displays.
+- The device's driver stack: Mesa with Venus and zink, as in "Display", and the kernel with the
+  patch of "Timing".
 - `hypervisor-agent input` (vsock 1025): the keyboard and the one absolute pointer, uinput.
-- `hypervisor-agent session` (vsock 1026, in the graphical session): the clipboard, and the
+- `hypervisor-agent session` (vsock 1026, in a graphical session): the clipboard, and the
   outputs' geometry by which the pointer is placed.
+- The package of niri with the cursor plane's hot spot, as the default `programs.niri.package`.
 
-Nothing in the guest is configured per display, and nothing in it names a count of displays.
+Which compositor and applications the guest runs is the guest's own configuration. A guest with
+the device and no compositor shows its console in a window. Nothing in the guest is configured
+per display, and nothing in it names a count of displays.
 
 ### Input
 
