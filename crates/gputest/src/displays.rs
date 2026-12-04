@@ -1,7 +1,7 @@
-//! The `displays` check: how niri in the test guest takes the device's displays as the offscreen
-//! presenter plugs them in, changes their mode and unplugs them at runtime (the control socket's
-//! `display` request). A row each, in order, each with what niri showed; the rows stop at the
-//! first that does not pass, as the next starts from its state.
+//! The `displays` check: how niri in the test guest takes the device's displays as the control
+//! socket's `display` request opens and closes them offscreen, and where the pointer lands on
+//! outputs niri arranges against their order. A row each, in order, each with what niri showed;
+//! the rows stop at the first that does not pass, as the next starts from its state.
 
 use std::collections::BTreeMap;
 use std::thread;
@@ -9,26 +9,12 @@ use std::time::{Duration, Instant};
 
 use hypervisor_core::chain;
 use hypervisor_core::display::offscreen::Mode;
-use hypervisor_core::input::Pointer;
+use hypervisor_core::input::{Output as Placed, Pointer};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::session::Guest;
 use crate::{Outcome, Verdict};
-
-/// Display 1's mode when it is plugged in, its changed mode, and display 2's.
-const FIRST: Mode = Mode {
-    pixels: (1920, 1200),
-    refresh: 60,
-};
-const CHANGED: Mode = Mode {
-    pixels: (1600, 1000),
-    refresh: 60,
-};
-const SECOND: Mode = Mode {
-    pixels: (1280, 800),
-    refresh: 60,
-};
 
 /// How long a row waits for niri to follow a change.
 const WAIT: Duration = Duration::from_secs(10);
@@ -84,16 +70,15 @@ type Row = Result<(Verdict, String), String>;
 /// What runs a row.
 type Step = fn(&Guest) -> Row;
 
-/// The rows, run in order until one does not pass, then the guest's display 0 plugged in again
-/// with the default mode and its windows closed.
+/// The rows, run in order until one does not pass, then the guest as it started: display 0 open
+/// alone, without windows.
 pub fn check(guest: &Guest) -> Vec<Outcome> {
-    let rows: [(&str, Step); 6] = [
+    let rows: [(&str, Step); 5] = [
         ("displays-start-off", start_off),
-        ("displays-plugged", plugged),
-        ("displays-mode", mode),
+        ("displays-open", opened),
         ("displays-second", second),
         ("displays-pointer", pointer),
-        ("displays-unplugged", unplugged),
+        ("displays-closed", closed),
     ];
     let mut outcomes = Vec::new();
     for (row, run) in rows {
@@ -111,7 +96,7 @@ pub fn check(guest: &Guest) -> Vec<Outcome> {
 
 /// niri started with every display off stays up, with no output.
 fn start_off(guest: &Guest) -> Row {
-    set(guest, 0, None)?;
+    close(guest, 0)?;
     let pid = shell(guest, "restart", &[])?;
     thread::sleep(Duration::from_secs(3));
     let now = shell(guest, "pid", &[])?;
@@ -132,9 +117,10 @@ fn start_off(guest: &Guest) -> Row {
     ))
 }
 
-/// Display 1 plugged in becomes an output with its EDID's identity and mode.
-fn plugged(guest: &Guest) -> Row {
-    set(guest, 1, Some(FIRST))?;
+/// The display `open` opens, the lowest that is off, becomes an output with its EDID's identity
+/// and the offscreen mode.
+fn opened(guest: &Guest) -> Row {
+    let index = open(guest)?;
     let laid = until(|| {
         let outputs: Outputs = msg(guest, "outputs")?;
         Ok(outputs
@@ -147,73 +133,29 @@ fn plugged(guest: &Guest) -> Row {
         return Ok((
             Verdict::Fail,
             format!(
-                "no output in the layout {} s after display 1 was plugged in; outputs: {}; niri's log: {}",
+                "no output in the layout {} s after display {index} opened; outputs: {}; niri's log: {}",
                 WAIT.as_secs(),
                 listed(&outputs),
                 shell(guest, "log", &[])?
             ),
         ));
     };
-    let pass = outputs.len() == 1
-        && display(&outputs, 1).is_some_and(|(_, output)| output.is(1) && output.shows(FIRST));
+    let pass = index == 0
+        && outputs.len() == 1
+        && display(&outputs, 0)
+            .is_some_and(|(_, output)| output.is(0) && output.shows(Mode::DEFAULT));
     Ok((
         verdict(pass),
-        format!("after {seconds:.1} s: {}", listed(&outputs)),
-    ))
-}
-
-/// Display 1's changed mode is niri's without `niri msg output … mode`. Where it is not, the
-/// connector's modes in sysfs and an unplug and plug-in again with that mode say where it stops
-/// and what would make niri follow.
-fn mode(guest: &Guest) -> Row {
-    set(guest, 1, Some(CHANGED))?;
-    let shows = || {
-        let outputs: Outputs = msg(guest, "outputs")?;
-        Ok(display(&outputs, 1)
-            .filter(|(_, output)| output.shows(CHANGED))
-            .map(|(name, output)| describe(name, output)))
-    };
-    if let Some((described, seconds)) = until(shows)? {
-        return Ok((
-            Verdict::Pass,
-            format!("followed after {seconds:.1} s: {described}"),
-        ));
-    }
-    let outputs: Outputs = msg(guest, "outputs")?;
-    let (stays, connector) = match display(&outputs, 1) {
-        Some((name, output)) => (
-            describe(name, output),
-            run(guest, &format!("cat /sys/class/drm/card*-{name}/modes"))?.replace('\n', " "),
-        ),
-        None => ("no output of display 1".into(), "unknown".into()),
-    };
-    set(guest, 1, None)?;
-    let gone = until(|| {
-        let outputs: Outputs = msg(guest, "outputs")?;
-        Ok(display(&outputs, 1).is_none().then_some(()))
-    })?;
-    set(guest, 1, Some(CHANGED))?;
-    let replugged = match (gone, until(shows)?) {
-        (None, _) => format!("unplugged, its output stays {} s", WAIT.as_secs()),
-        (Some(_), Some((described, seconds))) => format!(
-            "unplugged and plugged in again with it, it is followed after {seconds:.1} s: {described}"
-        ),
-        (Some(_), None) => {
-            "unplugged and plugged in again with it, it is not followed either".into()
-        }
-    };
-    Ok((
-        Verdict::Fail,
         format!(
-            "{CHANGED:?} not followed in {} s: {stays}; the connector's modes in sysfs: {connector}; {replugged}",
-            WAIT.as_secs()
+            "display {index} opened; after {seconds:.1} s: {}",
+            listed(&outputs)
         ),
     ))
 }
 
-/// Display 2 plugged in becomes a second output beside display 1's.
+/// A second display opened is a second output beside the first.
 fn second(guest: &Guest) -> Row {
-    set(guest, 2, Some(SECOND))?;
+    let index = open(guest)?;
     let laid = until(|| {
         let outputs: Outputs = msg(guest, "outputs")?;
         let laid = outputs.values().filter(|output| output.logical.is_some());
@@ -224,85 +166,119 @@ fn second(guest: &Guest) -> Row {
         return Ok((
             Verdict::Fail,
             format!(
-                "not two outputs in the layout {} s after display 2 was plugged in: {}",
+                "not two outputs in the layout {} s after display {index} opened: {}",
                 WAIT.as_secs(),
                 listed(&outputs)
             ),
         ));
     };
-    let pass = display(&outputs, 1).is_some_and(|(_, output)| output.is(1))
-        && display(&outputs, 2).is_some_and(|(_, output)| output.is(2) && output.shows(SECOND));
+    let pass = index == 1
+        && display(&outputs, 0).is_some_and(|(_, output)| output.is(0))
+        && display(&outputs, 1).is_some_and(|(_, output)| output.is(1));
     Ok((
         verdict(pass),
-        format!("after {seconds:.1} s: {}", listed(&outputs)),
+        format!(
+            "display {index} opened; after {seconds:.1} s: {}",
+            listed(&outputs)
+        ),
     ))
 }
 
-/// With a maximized window on each output, a click halfway down at a quarter and at three
-/// quarters of the absolute pointer's horizontal axis: the windows they focus say whether niri
-/// maps the pointer over the whole layout or onto one output.
+/// With display 1's output put left of display 0's, against their order, and a maximized window
+/// on each: once the hypervisor has logged the layout the guest's session reports, a click at the
+/// middle of each display, placed by that layout, focuses the window on that display's output.
 fn pointer(guest: &Guest) -> Row {
     let outputs: Outputs = msg(guest, "outputs")?;
-    let (Some((one, _)), Some((two, _))) = (display(&outputs, 1), display(&outputs, 2)) else {
-        return Err(format!("not displays 1 and 2: {}", listed(&outputs)));
+    let (Some((zero, first)), Some((one, second))) = (display(&outputs, 0), display(&outputs, 1))
+    else {
+        return Err(format!("not displays 0 and 1: {}", listed(&outputs)));
     };
-    for (output, title) in [(one, "one"), (two, "two")] {
+    let (Some(first), Some(_)) = (&first.logical, &second.logical) else {
+        return Err(format!("not both in the layout: {}", listed(&outputs)));
+    };
+    let width = first.width;
+    shell(guest, "msg", &["output", one, "position", "set", "0", "0"])?;
+    shell(
+        guest,
+        "msg",
+        &["output", zero, "position", "set", &width.to_string(), "0"],
+    )?;
+    let arranged = until(|| {
+        let outputs: Outputs = msg(guest, "outputs")?;
+        let left = |index| {
+            display(&outputs, index)
+                .and_then(|(_, output)| output.logical.as_ref())
+                .map(|logical| logical.x)
+        };
+        Ok((left(1) == Some(0) && left(0) == Some(width as i32)).then_some(outputs))
+    })?;
+    let Some((outputs, _)) = arranged else {
+        let outputs: Outputs = msg(guest, "outputs")?;
+        return Err(format!(
+            "niri did not arrange display 1 left of 0: {}",
+            listed(&outputs)
+        ));
+    };
+    let expected = placed(&outputs);
+    let reported = until(|| {
+        Ok(guest
+            .layout()
+            .map_err(|error| chain(&error))?
+            .and_then(|line| parse_layout(&line))
+            .filter(|layout| same(layout, &expected)))
+    })?;
+    let Some((layout, seconds)) = reported else {
+        let last = guest.layout().map_err(|error| chain(&error))?;
+        return Ok((
+            Verdict::Fail,
+            format!(
+                "the hypervisor's layout is not niri's {} s after the arrangement: it logged {}; niri: {}",
+                WAIT.as_secs(),
+                last.as_deref().unwrap_or("no layout"),
+                listed(&outputs)
+            ),
+        ));
+    };
+    for (output, title) in [(zero, "zero"), (one, "one")] {
         shell(guest, "msg", &["action", "focus-monitor", output])?;
         shell(guest, "foot", &[title])?;
         shell(guest, "msg", &["action", "maximize-column"])?;
     }
     let mut focused = Vec::new();
     for index in [0, 1] {
-        // The axes' quarter and three quarters: the middle of the first or second of two halves.
-        let position = Pointer::position(&[(1, 1), (1, 1)], index, 0.5, 0.5);
+        let position = Pointer::position(&layout, index, 0.5, 0.5);
         guest.click(&position).map_err(|error| chain(&error))?;
         let window: Option<Window> = msg(guest, "focused-window")?;
         focused.push(window.and_then(|window| window.title).unwrap_or_default());
     }
-    // Where the clicks fall if the axes span the layout's bounding box.
-    let titles = |name: Option<&str>| match name {
-        Some(name) if name == one => "one",
-        Some(name) if name == two => "two",
-        _ => "no window",
-    };
-    let whole = [0.25, 0.75].map(|x| titles(under(&outputs, x, 0.5)));
-    let mapped = if focused == whole {
-        Some("over the whole layout")
-    } else if focused[0] == focused[1] {
-        Some("onto one output")
-    } else {
-        None
-    };
     Ok((
-        verdict(mapped.is_some()),
+        verdict(focused == ["zero", "one"]),
         format!(
-            "a click at 1/4 of the axis focused `{}`, at 3/4 `{}`; over the whole layout they fall on `{}` and `{}`: niri maps the absolute pointer {}; {}",
+            "the layout reported {seconds:.1} s after niri's arrangement: {}; a click at the middle of display 0 focused `{}`, of display 1 `{}`; {}",
+            described(&layout),
             focused[0],
             focused[1],
-            whole[0],
-            whole[1],
-            mapped.unwrap_or("neither over the whole layout nor onto one output"),
             listed(&outputs)
         ),
     ))
 }
 
-/// Display 2 unplugged, its window moves to display 1's output.
-fn unplugged(guest: &Guest) -> Row {
+/// Display 1 closed, its window moves to display 0's output.
+fn closed(guest: &Guest) -> Row {
     let outputs: Outputs = msg(guest, "outputs")?;
-    let (Some((one, _)), Some((two, _))) = (display(&outputs, 1), display(&outputs, 2)) else {
-        return Err(format!("not displays 1 and 2: {}", listed(&outputs)));
+    let (Some((zero, _)), Some((one, _))) = (display(&outputs, 0), display(&outputs, 1)) else {
+        return Err(format!("not displays 0 and 1: {}", listed(&outputs)));
     };
-    let was = window_output(guest, "two")?;
-    set(guest, 2, None)?;
+    let was = window_output(guest, "one")?;
+    close(guest, 1)?;
     let moved = until(|| {
         let outputs: Outputs = msg(guest, "outputs")?;
-        let on = window_output(guest, "two")?;
-        Ok((display(&outputs, 2).is_none() && on.as_deref() == Some(one.as_str())).then_some(()))
+        let on = window_output(guest, "one")?;
+        Ok((display(&outputs, 1).is_none() && on.as_deref() == Some(zero.as_str())).then_some(()))
     })?;
     let detail = |now: Option<String>| {
         format!(
-            "window `two` was on {} ({two} is display 2's output), and once display 2 is unplugged it is on {}",
+            "window `one` was on {} ({one} is display 1's output), and once display 1 is closed it is on {}",
             was.as_deref().unwrap_or("no output"),
             now.as_deref().unwrap_or("no output")
         )
@@ -310,31 +286,99 @@ fn unplugged(guest: &Guest) -> Row {
     Ok(match moved {
         Some(((), seconds)) => (
             Verdict::Pass,
-            format!("{} after {seconds:.1} s", detail(Some(one.clone()))),
+            format!("{} after {seconds:.1} s", detail(Some(zero.clone()))),
         ),
         None => (
             Verdict::Fail,
             format!(
                 "{} {} s later",
-                detail(window_output(guest, "two")?),
+                detail(window_output(guest, "one")?),
                 WAIT.as_secs()
             ),
         ),
     })
 }
 
-/// Displays 1 and 2 unplugged, display 0 plugged in with the default mode, and no windows, as
-/// the guest started.
+/// Every display but 0 closed, display 0 open at niri's own place, and no windows, as the guest
+/// started.
 fn restore(guest: &Guest) -> Result<(), String> {
-    set(guest, 1, None)?;
-    set(guest, 2, None)?;
-    set(guest, 0, Some(Mode::DEFAULT))?;
-    until(|| {
+    let _ = guest.close(1);
+    let outputs: Outputs = msg(guest, "outputs")?;
+    if display(&outputs, 0).is_none() {
+        open(guest)?;
+    }
+    let output = until(|| {
         let outputs: Outputs = msg(guest, "outputs")?;
-        Ok(display(&outputs, 0).map(|_| ()))
+        Ok(display(&outputs, 0).map(|(name, _)| name.clone()))
     })?
-    .ok_or("display 0 is no output")?;
+    .ok_or("display 0 is no output")?
+    .0;
+    shell(guest, "msg", &["output", &output, "position", "auto"])?;
     shell(guest, "clear", &[]).map(drop)
+}
+
+/// The layout niri has: each display's output in the layout, by its serial number.
+fn placed(outputs: &Outputs) -> Vec<Placed> {
+    outputs
+        .values()
+        .filter_map(|output| {
+            let logical = output.logical.as_ref()?;
+            Some(Placed {
+                display: output.serial.as_deref()?.parse().ok()?,
+                x: logical.x,
+                y: logical.y,
+                width: logical.width,
+                height: logical.height,
+            })
+        })
+        .collect()
+}
+
+/// Whether two layouts place the same displays alike, in any order.
+fn same(a: &[Placed], b: &[Placed]) -> bool {
+    let sorted = |layout: &[Placed]| {
+        let mut layout = layout.to_vec();
+        layout.sort_by_key(|output| output.display);
+        layout
+    };
+    sorted(a) == sorted(b)
+}
+
+/// The layout in the hypervisor's line `layout: display 0 at 0,0 1512x982, display 1 at …`.
+fn parse_layout(line: &str) -> Option<Vec<Placed>> {
+    let list = line.strip_prefix("layout: ")?;
+    if list.is_empty() {
+        return Some(Vec::new());
+    }
+    list.split(", ")
+        .map(|one| {
+            let rest = one.strip_prefix("display ")?;
+            let (display, rest) = rest.split_once(" at ")?;
+            let (place, size) = rest.split_once(' ')?;
+            let (x, y) = place.split_once(',')?;
+            let (width, height) = size.split_once('x')?;
+            Some(Placed {
+                display: display.parse().ok()?,
+                x: x.parse().ok()?,
+                y: y.parse().ok()?,
+                width: width.parse().ok()?,
+                height: height.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+fn described(layout: &[Placed]) -> String {
+    let placed: Vec<String> = layout
+        .iter()
+        .map(|output| {
+            format!(
+                "display {} at {},{} {}x{}",
+                output.display, output.x, output.y, output.width, output.height
+            )
+        })
+        .collect();
+    placed.join(", ")
 }
 
 impl Output {
@@ -363,32 +407,6 @@ fn display(outputs: &Outputs, index: usize) -> Option<(&String, &Output)> {
     outputs
         .iter()
         .find(|(_, output)| output.serial.as_deref() == Some(&serial))
-}
-
-/// The output under the point `x`, `y` of the layout's bounding box, each from 0 to 1.
-fn under(outputs: &Outputs, x: f64, y: f64) -> Option<&str> {
-    let rects: Vec<(&str, &Logical)> = outputs
-        .iter()
-        .filter_map(|(name, output)| Some((name.as_str(), output.logical.as_ref()?)))
-        .collect();
-    let left = rects.iter().map(|(_, l)| f64::from(l.x)).reduce(f64::min)?;
-    let top = rects.iter().map(|(_, l)| f64::from(l.y)).reduce(f64::min)?;
-    let right = rects
-        .iter()
-        .map(|(_, l)| f64::from(l.x) + f64::from(l.width))
-        .reduce(f64::max)?;
-    let bottom = rects
-        .iter()
-        .map(|(_, l)| f64::from(l.y) + f64::from(l.height))
-        .reduce(f64::max)?;
-    let (px, py) = (left + x * (right - left), top + y * (bottom - top));
-    rects
-        .into_iter()
-        .find(|(_, l)| {
-            (f64::from(l.x)..f64::from(l.x) + f64::from(l.width)).contains(&px)
-                && (f64::from(l.y)..f64::from(l.y) + f64::from(l.height)).contains(&py)
-        })
-        .map(|(name, _)| name)
 }
 
 /// The output of the workspace that holds the window titled `title`.
@@ -451,24 +469,24 @@ fn verdict(pass: bool) -> Verdict {
     if pass { Verdict::Pass } else { Verdict::Fail }
 }
 
-/// Plugs display `index` in with `mode`, changes its mode, or with `None` unplugs it.
-fn set(guest: &Guest, index: usize, mode: Option<Mode>) -> Result<(), String> {
+/// Opens the lowest display that is off; its index.
+fn open(guest: &Guest) -> Result<usize, String> {
     guest
-        .display(index, mode)
-        .map_err(|error| format!("display {index}: {}", chain(&error)))
+        .open()
+        .map_err(|error| format!("open: {}", chain(&error)))
+}
+
+/// Closes display `index`.
+fn close(guest: &Guest, index: usize) -> Result<(), String> {
+    guest
+        .close(index)
+        .map_err(|error| format!("close display {index}: {}", chain(&error)))
 }
 
 /// `guest/guest.sh`'s `action`, its output trimmed.
 fn shell(guest: &Guest, action: &str, args: &[&str]) -> Result<String, String> {
     guest
         .shell(&[], action, args)
-        .map(|output| output.trim().to_owned())
-        .map_err(|error| chain(&error))
-}
-
-fn run(guest: &Guest, command: &str) -> Result<String, String> {
-    guest
-        .run(command, b"")
         .map(|output| output.trim().to_owned())
         .map_err(|error| chain(&error))
 }
@@ -520,7 +538,11 @@ mod tests {
         let outputs: Outputs = serde_json::from_str(OUTPUTS).unwrap();
         let (name, first) = display(&outputs, 1).unwrap();
         assert_eq!(name, "Virtual-2");
-        assert!(first.is(1) && first.shows(FIRST) && !first.shows(CHANGED));
+        let shown = Mode {
+            pixels: (1920, 1200),
+            refresh: 60,
+        };
+        assert!(first.is(1) && first.shows(shown) && !first.shows(Mode::DEFAULT));
         assert!(!first.is(2));
         assert_eq!(display(&outputs, 0).map(|(name, _)| name), None);
         assert_eq!(
@@ -530,13 +552,18 @@ mod tests {
     }
 
     #[test]
-    fn a_point_of_the_layout_falls_on_the_output_under_it() {
+    fn niri_s_layout_reads_as_the_hypervisor_logs_it() {
         let outputs: Outputs = serde_json::from_str(OUTPUTS).unwrap();
-        // The bounding box is 1600x600: a quarter is 400 on the first, three quarters 1200 on the
-        // second, and 1200 halfway down is below the second's 400 lines.
-        assert_eq!(under(&outputs, 0.25, 0.5), Some("Virtual-2"));
-        assert_eq!(under(&outputs, 0.75, 0.25), Some("Virtual-3"));
-        assert_eq!(under(&outputs, 0.75, 0.9), None);
-        assert_eq!(under(&Outputs::new(), 0.5, 0.5), None);
+        let niri = placed(&outputs);
+        let logged =
+            parse_layout("layout: display 2 at 960,0 640x400, display 1 at 0,0 960x600").unwrap();
+        assert!(same(&niri, &logged));
+        assert_eq!(
+            described(&niri),
+            "display 1 at 0,0 960x600, display 2 at 960,0 640x400"
+        );
+        assert!(!same(&niri, &logged[..1]));
+        assert_eq!(parse_layout("layout: "), Some(Vec::new()));
+        assert_eq!(parse_layout("layout: display one at 0,0 1x1"), None);
     }
 }

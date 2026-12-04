@@ -10,7 +10,6 @@ use std::process::{ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use hypervisor_core::display::offscreen::Mode;
 use hypervisor_core::input::{BTN_LEFT, Pointer};
 use hypervisor_core::protocol::InputEvent;
 
@@ -230,7 +229,7 @@ impl Guest {
         std::fs::write(
             &config,
             format!(
-                "Host gputest\n  User root\n  ProxyCommand locket ssh laptop -- env HOME={MAC}/home {app}/Contents/MacOS/hypervisor connect {MAC}/g.toml\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n  PreferredAuthentications none,password\n  ConnectTimeout 20\n  ServerAliveInterval 5\n  ServerAliveCountMax 3\n  ControlMaster auto\n  ControlPath /tmp/gputest-ssh-%C\n  ControlPersist 600\n"
+                "Host gputest\n  User root\n  ProxyCommand locket ssh laptop -- env HOME={MAC}/home {app}/Contents/MacOS/hypervisor connect gputest\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n  PreferredAuthentications none,password\n  ConnectTimeout 20\n  ServerAliveInterval 5\n  ServerAliveCountMax 3\n  ControlMaster auto\n  ControlPath /tmp/gputest-ssh-%C\n  ControlPersist 600\n"
             ),
         )
         .map_err(|source| Error::Spawn {
@@ -335,11 +334,11 @@ impl Guest {
     /// Turns the guest's wheel down a quarter of a detent each refresh of a 120 Hz display for
     /// `seconds`, after placing the pointer at the middle of display 0 and half a second for the
     /// compositor to take the device: the Mac writes the events to the guest's input port
-    /// (`hypervisor connect <file> 1025`), as the window's view does, paced on its own clock, and
+    /// (`hypervisor connect gputest 1025`), as the window's view does, paced on its own clock, and
     /// the stream ends by itself.
     pub fn wheel(&self, seconds: f64) -> Result<(), Error> {
         const RATE: f64 = 120.0;
-        let mut ticks = vec![Pointer::position(&[Mode::DEFAULT.pixels], 0, 0.5, 0.5).to_vec()];
+        let mut ticks = vec![Pointer::position(&[], 0, 0.5, 0.5).to_vec()];
         ticks.extend((0..(RATE / 2.0) as usize).map(|_| Vec::new()));
         let mut pointer = Pointer::default();
         ticks.extend((0..(seconds * RATE) as usize).map(|_| pointer.wheel(0.0, -0.25)));
@@ -356,17 +355,31 @@ impl Guest {
         mac(&input(&ticks, 10.0)).map(drop)
     }
 
-    /// Plugs offscreen display `index` in with `mode`, changes its mode, or with `None` unplugs
-    /// it: the control socket's `display` request.
-    pub fn display(&self, index: usize, mode: Option<Mode>) -> Result<(), Error> {
-        let request = serde_json::json!({ "display": { "index": index, "mode": mode } });
-        let answer = mac(&format!(
-            "printf '%s\\n' '{request}' | /usr/bin/nc -U {MAC}/g/control.sock"
-        ))?;
-        match String::from_utf8_lossy(&answer).trim() {
-            "ok" => Ok(()),
-            other => Err(Error::Answer(other.to_owned())),
+    /// Opens the lowest display that is off and returns its index: the control socket's
+    /// `Display(Open)`, which `hypervisor display gputest` sends.
+    pub fn open(&self) -> Result<usize, Error> {
+        let answer = display(&serde_json::json!("open"))?;
+        answer["opened"]
+            .as_u64()
+            .map(|index| index as usize)
+            .ok_or_else(|| Error::Answer(answer.to_string()))
+    }
+
+    /// Closes display `index`: the control socket's `Display(Close)`.
+    pub fn close(&self, index: usize) -> Result<(), Error> {
+        let answer = display(&serde_json::json!({ "close": { "display": index } }))?;
+        match answer.as_str() {
+            Some("closed") => Ok(()),
+            _ => Err(Error::Answer(answer.to_string())),
         }
+    }
+
+    /// The last layout of the guest's outputs the hypervisor logged, `layout: display 0 at …`;
+    /// none before the guest's session reported one.
+    pub fn layout(&self) -> Result<Option<String>, Error> {
+        let line = mac(&format!("grep '^layout: ' {MAC}/hv.log | tail -1"))?;
+        let line = String::from_utf8_lossy(&line).trim().to_owned();
+        Ok((!line.is_empty()).then_some(line))
     }
 
     /// Stops the guest, unless it is to be kept for the next run.
@@ -409,7 +422,17 @@ exit "$(cat {NATIVE}.status 2>/dev/null || echo 1)"
     }
 }
 
-/// The Mac's script that writes `ticks` to the guest's input port (`hypervisor connect <file>
+/// Sends the control socket's `Display` request with `display`, and returns its answer.
+fn display(display: &serde_json::Value) -> Result<serde_json::Value, Error> {
+    let request = serde_json::json!({ "display": display });
+    let answer = mac(&format!(
+        "printf '%s\\n' '{request}' | /usr/bin/nc -U {MAC}/g/control.sock"
+    ))?;
+    let answer = String::from_utf8_lossy(&answer);
+    serde_json::from_str(answer.trim()).map_err(|_| Error::Answer(answer.trim().to_owned()))
+}
+
+/// The Mac's script that writes `ticks` to the guest's input port (`hypervisor connect gputest
 /// 1025`), as the window's view does, a tick's events every 1/`rate` s of its own clock; the
 /// stream ends after the last.
 fn input(ticks: &[Vec<InputEvent>], rate: f64) -> String {
@@ -424,7 +447,7 @@ fn input(ticks: &[Vec<InputEvent>], rate: f64) -> String {
         })
         .collect();
     format!(
-        "cat > {MAC}/input.hex <<'HEX'\n{}\nHEX\napp=$(cut -d' ' -f2 {MAC}/what)\nperl -MTime::HiRes=time,sleep -e 'binmode STDOUT; $| = 1; my $t = time; while (<STDIN>) {{ chomp; print pack(\"H*\", $_); $t += 1 / $ARGV[0]; my $d = $t - time; sleep($d) if $d > 0 }}' {rate} < {MAC}/input.hex | env HOME={MAC}/home \"$app/Contents/MacOS/hypervisor\" connect {MAC}/g.toml 1025 >/dev/null 2>&1",
+        "cat > {MAC}/input.hex <<'HEX'\n{}\nHEX\napp=$(cut -d' ' -f2 {MAC}/what)\nperl -MTime::HiRes=time,sleep -e 'binmode STDOUT; $| = 1; my $t = time; while (<STDIN>) {{ chomp; print pack(\"H*\", $_); $t += 1 / $ARGV[0]; my $d = $t - time; sleep($d) if $d > 0 }}' {rate} < {MAC}/input.hex | env HOME={MAC}/home \"$app/Contents/MacOS/hypervisor\" connect gputest 1025 >/dev/null 2>&1",
         hex.join("\n")
     )
 }
@@ -523,7 +546,7 @@ free=$(memory_pressure | sed -n 's/.*free percentage: \([0-9]*\)%.*/\1/p')
 rm -rf g home snap.png record pid; mkdir -p g home
 cp -c {image} g/disk.raw
 echo "{what}" > what
-printf 'name = "gputest"\ndirectory = "{MAC}/g"\nmemory = "8GiB"\ndisk_size = "16GiB"\ndisplays = 1\n' > g.toml
+printf 'name = "gputest"\ndirectory = "{MAC}/g"\nmemory = "8GiB"\ndisk_size = "16GiB"\n' > g.toml
 # The guest is on a test screen, so it takes nothing of the login session its job runs in.
 {job}
 # The pid file is written under the lock; the status is there instead when the wait for the lock
@@ -533,6 +556,12 @@ n=0; until [ -s pid ]; do
   [ $n -lt $((({LOCK_WAIT} + 10) * 10)) ] || {{ echo "launchd did not start {GUEST}" >&2; exit 1; }}
   sleep 0.1; n=$((n + 1))
 done
+# Display 0 opens as the guest starts, as `hypervisor display gputest` opens it.
+n=0; until [ -S g/control.sock ]; do
+  [ $n -lt 100 ] || {{ echo "no control socket" >&2; exit 1; }}
+  sleep 0.1; n=$((n + 1))
+done
+printf '{{"display":"open"}}\n' | /usr/bin/nc -U g/control.sock | grep -q '{{"opened":0}}' || {{ echo "display 0 did not open" >&2; exit 1; }}
 # The guest's limit, whatever becomes of the session: TERM at {LIMIT} s, KILL 50 s later, unless
 # the pid file names another guest by then.
 p=$(cat pid)
