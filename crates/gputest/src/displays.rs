@@ -503,12 +503,12 @@ mod tests {
 
     /// Two outputs as niri 25 lists them, side by side.
     const OUTPUTS: &str = r#"{
-        "Virtual-2": {"name":"Virtual-2","make":"HYP","model":"gputest 1","serial":"1",
+        "Virtual-2": {"name":"Virtual-2","make":"HVZ","model":"gputest 1","serial":"1",
             "physical_size":[190,120],
             "modes":[{"width":1920,"height":1200,"refresh_rate":59999,"is_preferred":true}],
             "current_mode":0,"vrr_supported":false,"vrr_enabled":false,
             "logical":{"x":0,"y":0,"width":960,"height":600,"scale":2.0,"transform":"Normal"}},
-        "Virtual-3": {"name":"Virtual-3","make":"HYP","model":"gputest 2","serial":"2",
+        "Virtual-3": {"name":"Virtual-3","make":"HVZ","model":"gputest 2","serial":"2",
             "physical_size":[120,80],
             "modes":[{"width":1280,"height":800,"refresh_rate":59999,"is_preferred":true}],
             "current_mode":0,"vrr_supported":false,"vrr_enabled":false,
@@ -525,7 +525,7 @@ mod tests {
         assert_eq!(display(&outputs, 0).map(|(name, _)| name), None);
         assert_eq!(
             describe(name, first),
-            "Virtual-2 \"HYP gputest 1\" serial 1, 1920x1200@59.999 preferred of [1920x1200@59.999 preferred], 190x120 mm, at 0,0 960x600 scale 2"
+            "Virtual-2 \"HVZ gputest 1\" serial 1, 1920x1200@59.999 preferred of [1920x1200@59.999 preferred], 190x120 mm, at 0,0 960x600 scale 2"
         );
     }
 

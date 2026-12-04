@@ -355,9 +355,10 @@ pub fn edid(
 ) -> [u8; 256] {
     let mut e = [0u8; 256];
     e[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
-    // Manufacturer `HYP` (5-bit letters), product 1, week 1 of 2026, EDID 1.4.
+    // Manufacturer `HVZ` (5-bit letters), an ID neither the PNP registry nor the hwdb's list of
+    // it assigns, so a compositor names no company; product 1, week 1 of 2026, EDID 1.4.
     let id = |c: u8| u16::from(c - b'A' + 1);
-    let maker = id(b'H') << 10 | id(b'Y') << 5 | id(b'P');
+    let maker = id(b'H') << 10 | id(b'V') << 5 | id(b'Z');
     e[8..10].copy_from_slice(&maker.to_be_bytes());
     e[10] = 1;
     e[12..16].copy_from_slice(&serial.to_le_bytes());
@@ -481,6 +482,8 @@ mod tests {
         assert_eq!(&e[72..90], b"\0\0\0\xfc\0dev 1\n       ");
         assert_eq!(&e[90..108], b"\0\0\0\xff\x001\n           ");
         assert_eq!(&e[12..16], &[1, 0, 0, 0]);
+        // `HVZ`: 8, 22, 26 in five bits each.
+        assert_eq!(&e[8..10], &[0x22, 0xda]);
         // 3024 and 1964 less one, and the pixel clock: 3184 × 2004 × 120 Hz in 10 kHz units.
         let t = &e[136..156];
         assert_eq!(u16::from_le_bytes([t[4], t[5]]), 3023);
