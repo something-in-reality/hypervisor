@@ -21,11 +21,18 @@
 #                            the two renderer lines
 #   deqp <suite>             deqp-runner's suite <suite>.toml, two at a time (the Mac's GPU is
 #                            also its screen's); its unexpected results
+#   msg <argument…>          `niri msg <argument…>`
+#   pid                      niri's process id, 0 when it does not run
+#   restart                  niri ended and started again by greetd, as a log out and in; its pid
+#   foot <title>             a foot window titled <title> on the focused output
+#   log                      niri's last lines in the journal
 #
 # GPUTEST_ENV, `VAR=value` words, is the environment of every program the actions start.
 set -eu
 D=/tmp/gputest
-niri() { runuser -u scratch -- env NIRI_SOCKET="$(ls /run/user/1000/niri.*.sock | head -1)" niri msg "$@"; }
+user() { runuser -u scratch -- env XDG_RUNTIME_DIR=/run/user/1000 "$@"; }
+pid() { user systemctl --user show -p MainPID --value niri.service; }
+niri() { user env NIRI_SOCKET="$(ls /run/user/1000/niri.*."$(pid)".sock)" niri msg "$@"; }
 title() { niri focused-window 2>/dev/null | sed -n 's/^ *Title: "\(.*\)"$/\1/p'; }
 windows() { niri -j windows | grep -o '"id":[0-9]*' | cut -d: -f2; }
 # Waits up to 30 s for the focused window's title to begin with $1.
@@ -121,4 +128,18 @@ case $1 in
     env ${GPUTEST_ENV:-} deqp-runner suite --suite "$D/$2.toml" --output $D/deqp --jobs 2 >$D/deqp.log 2>&1 || true
     grep -E '^(Pass|Fail|Crash|Skip|Flake|Warn|Missing|ExpectedFail|UnexpectedPass|UnexpectedImprovement|Timeout)[a-zA-Z()]*:' $D/deqp.log | tail -1
     cat $D/deqp/failures.csv 2>/dev/null || { tail -n 5 $D/deqp.log; exit 1; } ;;
+  msg) shift; niri "$@" ;;
+  pid) pid ;;
+  restart)
+    old=$(pid)
+    user systemctl --user stop niri.service
+    n=0
+    until new=$(pid) && [ "$new" != 0 ] && [ "$new" != "$old" ] && ls /run/user/1000/niri.*."$new".sock >/dev/null 2>&1; do
+      sleep 0.2; n=$((n + 1)); [ $n -le 150 ] || { echo "niri did not start again in 30 s: $(journalctl _SYSTEMD_USER_UNIT=niri.service -n 5 -o cat --no-pager)"; exit 1; }
+    done
+    echo "$new" ;;
+  foot)
+    niri action spawn -- foot --title="$2" sleep 1000
+    n=0; until niri -j windows | grep -q "\"title\":\"$2\""; do sleep 0.2; n=$((n + 1)); [ $n -le 150 ] || { echo "no window titled $2"; exit 1; }; done ;;
+  log) journalctl _SYSTEMD_USER_UNIT=niri.service -n 15 -o cat --no-pager ;;
 esac

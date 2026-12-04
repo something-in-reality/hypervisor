@@ -11,7 +11,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use hypervisor_core::display::offscreen::Mode;
-use hypervisor_core::input::Pointer;
+use hypervisor_core::input::{BTN_LEFT, Pointer};
 use hypervisor_core::protocol::InputEvent;
 
 /// The Mac's directory of the test guest: the default scratch app, the images in `image/`, the
@@ -339,27 +339,34 @@ impl Guest {
     /// the stream ends by itself.
     pub fn wheel(&self, seconds: f64) -> Result<(), Error> {
         const RATE: f64 = 120.0;
-        let hex = |events: &[InputEvent]| -> String {
-            events
-                .iter()
-                .flat_map(InputEvent::encode)
-                .map(|byte| format!("{byte:02x}"))
-                .collect()
-        };
-        let mut ticks = vec![hex(&Pointer::position(
-            &[Mode::DEFAULT.pixels],
-            0,
-            0.5,
-            0.5,
-        ))];
-        ticks.extend((0..(RATE / 2.0) as usize).map(|_| String::new()));
+        let mut ticks = vec![Pointer::position(&[Mode::DEFAULT.pixels], 0, 0.5, 0.5).to_vec()];
+        ticks.extend((0..(RATE / 2.0) as usize).map(|_| Vec::new()));
         let mut pointer = Pointer::default();
-        ticks.extend((0..(seconds * RATE) as usize).map(|_| hex(&pointer.wheel(0.0, -0.25))));
-        mac(&format!(
-            "cat > {MAC}/wheel.hex <<'HEX'\n{}\nHEX\napp=$(cut -d' ' -f2 {MAC}/what)\nperl -MTime::HiRes=time,sleep -e 'binmode STDOUT; $| = 1; my $t = time; while (<STDIN>) {{ chomp; print pack(\"H*\", $_); $t += 1 / $ARGV[0]; my $d = $t - time; sleep($d) if $d > 0 }}' {RATE} < {MAC}/wheel.hex | env HOME={MAC}/home \"$app/Contents/MacOS/hypervisor\" connect {MAC}/g.toml 1025 >/dev/null 2>&1 &",
-            ticks.join("\n")
-        ))
-        .map(drop)
+        ticks.extend((0..(seconds * RATE) as usize).map(|_| pointer.wheel(0.0, -0.25)));
+        mac(&format!("{} &", input(&ticks, RATE))).map(drop)
+    }
+
+    /// Clicks the left button with the pointer at `position` (`Pointer::position`'s events),
+    /// half a second after the compositor takes the device, and returns once the stream ends.
+    pub fn click(&self, position: &[InputEvent]) -> Result<(), Error> {
+        let button = |down| Pointer::button(BTN_LEFT, down).to_vec();
+        let mut ticks = vec![Vec::new(); 5];
+        ticks.extend([position.to_vec(), Vec::new(), button(true), button(false)]);
+        ticks.extend([Vec::new(), Vec::new()]);
+        mac(&input(&ticks, 10.0)).map(drop)
+    }
+
+    /// Plugs offscreen display `index` in with `mode`, changes its mode, or with `None` unplugs
+    /// it: the control socket's `display` request.
+    pub fn display(&self, index: usize, mode: Option<Mode>) -> Result<(), Error> {
+        let request = serde_json::json!({ "display": { "index": index, "mode": mode } });
+        let answer = mac(&format!(
+            "printf '%s\\n' '{request}' | /usr/bin/nc -U {MAC}/g/control.sock"
+        ))?;
+        match String::from_utf8_lossy(&answer).trim() {
+            "ok" => Ok(()),
+            other => Err(Error::Answer(other.to_owned())),
+        }
     }
 
     /// Stops the guest, unless it is to be kept for the next run.
@@ -400,6 +407,26 @@ exit "$(cat {NATIVE}.status 2>/dev/null || echo 1)"
         Err(Error::Failed { output, .. }) => Ok((output, false)),
         Err(error) => Err(error),
     }
+}
+
+/// The Mac's script that writes `ticks` to the guest's input port (`hypervisor connect <file>
+/// 1025`), as the window's view does, a tick's events every 1/`rate` s of its own clock; the
+/// stream ends after the last.
+fn input(ticks: &[Vec<InputEvent>], rate: f64) -> String {
+    let hex: Vec<String> = ticks
+        .iter()
+        .map(|events| {
+            events
+                .iter()
+                .flat_map(InputEvent::encode)
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        })
+        .collect();
+    format!(
+        "cat > {MAC}/input.hex <<'HEX'\n{}\nHEX\napp=$(cut -d' ' -f2 {MAC}/what)\nperl -MTime::HiRes=time,sleep -e 'binmode STDOUT; $| = 1; my $t = time; while (<STDIN>) {{ chomp; print pack(\"H*\", $_); $t += 1 / $ARGV[0]; my $d = $t - time; sleep($d) if $d > 0 }}' {rate} < {MAC}/input.hex | env HOME={MAC}/home \"$app/Contents/MacOS/hypervisor\" connect {MAC}/g.toml 1025 >/dev/null 2>&1",
+        hex.join("\n")
+    )
 }
 
 /// Stops the test guest that is up, by its pid, waiting up to 50 s for its stop, and removes its

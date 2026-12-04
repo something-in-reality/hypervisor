@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use hypervisor_core::chain;
 
+mod displays;
 mod image;
 mod pattern;
 mod rate;
@@ -33,8 +34,9 @@ enum Command {
     /// Mac, GL uploads, the scenes against llvmpipe, dEQP-VK's copies between buffers and
     /// images, Firefox's frames compared with the pattern they draw, windowed and full screen,
     /// and the speed: the driver's replay of Firefox's frames and the frames presented of five
-    /// workloads, whose pictures are compared with llvmpipe's. A speed is printed only when every
-    /// check passed in the same run.
+    /// workloads, whose pictures are compared with llvmpipe's; then niri's outputs as displays are
+    /// plugged in, changed and unplugged. A speed is printed only when every check passed in the
+    /// same run.
     Change {
         /// Only the checks whose names begin with one of these.
         #[arg(long)]
@@ -105,8 +107,9 @@ struct Row {
 const NATIVE: [&str; 2] = ["gpu-check", "replay"];
 
 /// The checks of gate 1 in the guest, in the order they run: Firefox's windowed widths come
-/// before its full screen, which is the state the last leaves.
-const CHANGE: [&str; 11] = [
+/// before its full screen, which is the state the last leaves; the displays come last, as they
+/// restart the guest's session.
+const CHANGE: [&str; 12] = [
     "upload",
     "scenes",
     "vk-copy",
@@ -118,6 +121,7 @@ const CHANGE: [&str; 11] = [
     "rate-webgl",
     "rate-heavy",
     "rate-terminal",
+    "displays",
 ];
 
 /// The Firefox checks, which the acceptance runs.
@@ -461,6 +465,7 @@ fn run(
 ) -> Result<Vec<Outcome>, session::Error> {
     match check {
         "scenes" => scenes(guest, variant),
+        "displays" => Ok(displays::check(guest)),
         _ => match check.strip_prefix("rate-") {
             Some(work) => Ok(vec![rate(guest, variant, check, work)?]),
             None => one(guest, variant, check, fresh)
