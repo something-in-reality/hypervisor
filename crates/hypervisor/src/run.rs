@@ -141,10 +141,10 @@ pub fn run(path: &Path) -> Result<ExitCode, Error> {
 /// Answers `Request::Display` from the guest's displays.
 fn answer(screens: &Screens, display: Display) -> Displayed {
     match display {
-        Display::Open => screens.open().map_or_else(
-            || Displayed::Refused("every display is open".into()),
-            Displayed::Opened,
-        ),
+        Display::Open => match screens.open() {
+            Ok(index) => Displayed::Opened(index),
+            Err(unopened) => Displayed::Refused(unopened.to_string()),
+        },
         Display::Close { display } if screens.close(display) => Displayed::Closed,
         Display::Close { display } => Displayed::Refused(format!("display {display} is not open")),
         Display::List => Displayed::Open(

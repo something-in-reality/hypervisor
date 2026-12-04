@@ -79,13 +79,23 @@ struct Slot {
     staged: u64,
 }
 
+/// Why a display did not open.
+#[derive(Debug, thiserror::Error)]
+pub enum Unopened {
+    #[error("every display is open")]
+    Full,
+    /// A scratch app's window would have been on another screen than the built-in panel.
+    #[error("a scratch window would open on {0}, not the built-in panel")]
+    NotBuiltIn(String),
+}
+
 /// An open display.
 struct Screen {
     presenter: Arc<Presenter>,
     /// The display's mode: its view's size, or the offscreen mode.
     size: Mutex<Display>,
     /// When the guest last reported its pointer moving, on the media clock.
-    moved: Mutex<f64>,
+    moved: Mutex<Option<f64>>,
     /// The request for the Mac display's full refresh rate while the guest is in use.
     refresh: Mutex<Refresh>,
 }
@@ -179,10 +189,10 @@ impl Screens {
         }
     }
 
-    /// Opens the lowest display that is off, in a new window, and returns its index; `None` when
-    /// every display is open. The window of an app that is not a scratch one is made key and the
-    /// app activated: the user asked for it.
-    pub fn open(&self) -> Option<usize> {
+    /// Opens the lowest display that is off, in a new window, and returns its index. The window
+    /// of an app that is not a scratch one is made key and the app activated: the user asked for
+    /// it.
+    pub fn open(&self) -> Result<usize, Unopened> {
         run_on_main(|mtm| self.open_on_main(mtm))
     }
 
@@ -216,8 +226,10 @@ impl Screens {
         })
     }
 
-    fn open_on_main(&self, mtm: MainThreadMarker) -> Option<usize> {
-        let index = (0..MAX_SCANOUTS).find(|&index| self.screen(index).is_none())?;
+    fn open_on_main(&self, mtm: MainThreadMarker) -> Result<usize, Unopened> {
+        let index = (0..MAX_SCANOUTS)
+            .find(|&index| self.screen(index).is_none())
+            .ok_or(Unopened::Full)?;
         let staged = self.0.slots[index].lock().unwrap().staged;
         let (presenter, mode) = match self.0.offscreen {
             Some(mode) => {
@@ -229,12 +241,12 @@ impl Screens {
                     offscreen_display(mode),
                 )
             }
-            None => window::open(mtm, self, index, staged),
+            None => window::open(mtm, self, index, staged).map_err(Unopened::NotBuiltIn)?,
         };
         let screen = Screen {
             presenter,
             size: Mutex::new(mode),
-            moved: Mutex::new(0.0),
+            moved: Mutex::new(None),
             refresh: Mutex::default(),
         };
         self.0.slots[index].lock().unwrap().screen = Some(Arc::new(screen));
@@ -249,7 +261,7 @@ impl Screens {
                 self.0.captured.store(true, Ordering::Relaxed);
             }
         }
-        Some(index)
+        Ok(index)
     }
 
     /// Display `index` is closed: its presenter ends, answering every flush it holds, and the
@@ -359,14 +371,18 @@ impl Screens {
         };
         let now = CACurrentMediaTime();
         let mut moved = screen.moved.lock().unwrap();
-        if now - *moved >= 1.0 {
-            eprintln!(
-                "display {index}: guest pointer moved after {:.1} s at {:.3}",
-                now - *moved,
+        match moved.map(|moved| now - moved) {
+            Some(still) if still < 1.0 => {}
+            Some(still) => eprintln!(
+                "display {index}: guest pointer moved after {still:.1} s at {:.3}",
                 wall(now)
-            );
+            ),
+            None => eprintln!(
+                "display {index}: guest pointer moved first at {:.3}",
+                wall(now)
+            ),
         }
-        *moved = now;
+        *moved = Some(now);
     }
 }
 

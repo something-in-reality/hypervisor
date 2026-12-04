@@ -8,7 +8,7 @@ mod gpu;
 pub mod pasteboard;
 mod qos;
 
-pub use display::{Open, Screens};
+pub use display::{Open, Screens, Unopened};
 
 use std::fs;
 use std::io;

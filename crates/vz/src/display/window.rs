@@ -39,7 +39,7 @@ thread_local! {
         RefCell::new(std::array::from_fn(|_| None));
     /// The top left the next window cascades from; the origin, where none is open, leaves the
     /// first where it was made.
-    static CASCADE: Cell<CGPoint> = const { Cell::new(CGPoint::new(0.0, 0.0)) };
+    static CASCADE: Cell<Option<CGPoint>> = const { Cell::new(None) };
 }
 
 /// Display `index`'s view, while it has a window.
@@ -70,34 +70,41 @@ fn placed_on(mtm: MainThreadMarker, scratch: bool) -> Retained<NSScreen> {
 
 /// Makes display `index`'s window, its view showing a new presenter's layer whose frames number
 /// on from `staged`, as macOS places a document window: its content two thirds of the visible
-/// frame of its screen, cascaded from the last one. Returns the presenter and the display's mode;
-/// the window is not shown until [`show`].
+/// frame of its screen, centred, and each further window cascaded from the last. Returns the
+/// presenter and the display's mode; the window is not shown until [`show`]. A scratch app's
+/// window that is not on the built-in panel is refused, before it is ever shown, with the name
+/// of the screen it is on.
 pub(super) fn open(
     mtm: MainThreadMarker,
     screens: &Screens,
     index: usize,
     staged: u64,
-) -> (Arc<Presenter>, Display) {
-    let visible = placed_on(mtm, screens.0.scratch).visibleFrame();
+) -> Result<(Arc<Presenter>, Display), String> {
+    let scratch = screens.0.scratch;
+    let screen = placed_on(mtm, scratch);
+    let (frame, visible) = (screen.frame(), screen.visibleFrame());
     let size = CGSize::new(
         (visible.size.width * 2.0 / 3.0).round(),
         (visible.size.height * 2.0 / 3.0).round(),
     );
+    // Relative to the screen's origin, as the initializer given a screen takes it: without one
+    // the rectangle is constrained to the main screen.
     let origin = CGPoint::new(
-        visible.origin.x + ((visible.size.width - size.width) / 2.0).round(),
-        visible.origin.y + ((visible.size.height - size.height) / 2.0).round(),
+        visible.origin.x - frame.origin.x + ((visible.size.width - size.width) / 2.0).round(),
+        visible.origin.y - frame.origin.y + ((visible.size.height - size.height) / 2.0).round(),
     );
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
         | NSWindowStyleMask::Miniaturizable
         | NSWindowStyleMask::Resizable;
     let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
+        NSWindow::initWithContentRect_styleMask_backing_defer_screen(
             NSWindow::alloc(mtm),
             CGRect::new(origin, size),
             style,
             NSBackingStoreType::Buffered,
             false,
+            Some(&screen),
         )
     };
     unsafe { window.setReleasedWhenClosed(false) };
@@ -105,7 +112,24 @@ pub(super) fn open(
     window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
     // Each display a window of its own, whatever the owner's preference for tabs.
     window.setTabbingMode(NSWindowTabbingMode::Disallowed);
-    CASCADE.set(window.cascadeTopLeftFromPoint(CASCADE.get()));
+    // The first window cascades from its own top left, which leaves it in place on its screen;
+    // each next one from the point the last returned.
+    let from = CASCADE.get().unwrap_or_else(|| {
+        let frame = window.frame();
+        CGPoint::new(frame.origin.x, frame.origin.y + frame.size.height)
+    });
+    CASCADE.set(Some(window.cascadeTopLeftFromPoint(from)));
+    if scratch
+        && !window
+            .screen()
+            .is_some_and(|screen| CGDisplayIsBuiltin(screen_number(&screen)))
+    {
+        let on = window.screen().map_or("no screen".into(), |screen| {
+            screen.localizedName().to_string()
+        });
+        window.close();
+        return Err(on);
+    }
 
     let target = Target::Layer {
         scale: window.backingScaleFactor(),
@@ -137,7 +161,7 @@ pub(super) fn open(
             _delegate: delegate,
         });
     });
-    (presenter, mode)
+    Ok((presenter, mode))
 }
 
 /// Shows display `index`'s window in front, even while another app is active. With `activate`
@@ -190,7 +214,7 @@ pub(super) fn closed(mtm: MainThreadMarker, index: usize, regular: bool) {
     let closing = MainThreadBound::new(closing, mtm);
     DispatchQueue::main().exec_async(move || drop(closing));
     if !open {
-        CASCADE.set(CGPoint::new(0.0, 0.0));
+        CASCADE.set(None);
         if regular {
             NSApplication::sharedApplication(mtm)
                 .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
