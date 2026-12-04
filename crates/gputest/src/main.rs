@@ -77,6 +77,12 @@ struct Target {
     /// Leave the test guest up for the next run.
     #[arg(long)]
     keep: bool,
+    /// Open display 0 in a window of the scratch app, on the built-in panel, instead of
+    /// offscreen: the rates are then the screen's pacing, the window server's composition in it.
+    /// `--host-env HYPERVISOR_TEST_SCREEN=offscreen:<width>x<height>@<hz>` is another offscreen
+    /// mode.
+    #[arg(long)]
+    window: bool,
     /// The commit whose native programs run on the Mac, on a branch of dev's repository
     /// (default: this tree's HEAD).
     #[arg(long)]
@@ -279,7 +285,15 @@ fn session(
         },
     };
     let up = Instant::now();
-    let guest = Guest::up(&image, &target.app, &target.host_env)
+    // Offscreen in the default mode, unless the run asks for a window or a mode of its own.
+    let screen = (!target.window
+        && !target
+            .host_env
+            .iter()
+            .any(|var| var.starts_with("HYPERVISOR_TEST_SCREEN=")))
+    .then(|| "HYPERVISOR_TEST_SCREEN=offscreen".to_owned());
+    let host_env: Vec<String> = screen.into_iter().chain(target.host_env.clone()).collect();
+    let guest = Guest::up(&image, &target.app, &host_env)
         .map_err(|error| eprintln!("gputest: {}", chain(&error)))
         .ok()?;
     rows.extend(match prepare(&guest) {

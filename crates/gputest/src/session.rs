@@ -1,7 +1,7 @@
-//! The test guest on the Mac, driven from dev: a scratch hypervisor with an offscreen display in
-//! [`MAC`], reached through `locket ssh laptop`, and the guest's root shell through the
-//! hypervisor's vsock connection. The guest is a clone of an image [`crate::image::place`] put on
-//! the Mac, run by a given scratch app.
+//! The test guest on the Mac, driven from dev: a scratch hypervisor with an offscreen display,
+//! or one window, in [`MAC`], reached through `locket ssh laptop`, and the guest's root shell
+//! through the hypervisor's vsock connection. The guest is a clone of an image
+//! [`crate::image::place`] put on the Mac, run by a given scratch app.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::ExitStatusExt;
@@ -222,8 +222,9 @@ pub struct Guest {
 impl Guest {
     /// The test guest: the one up in [`MAC`] if it runs `image` (a Mac path) with `app` (a
     /// Hypervisor.app on the Mac) under `env` (`VAR=value` each, the hypervisor's environment and
-    /// so its render server's), or a new one started from a clone of `image`, offscreen, under
-    /// the Mac's lock for scratch guests, which it holds while it runs.
+    /// so its render server's, `HYPERVISOR_TEST_SCREEN` among them for an offscreen display), or
+    /// a new one started from a clone of `image`, under the Mac's lock for scratch guests, which
+    /// it holds while it runs.
     pub fn up(image: &str, app: &str, env: &[String]) -> Result<Guest, Error> {
         let config = std::env::temp_dir().join("gputest-ssh");
         std::fs::write(
@@ -518,7 +519,6 @@ fn start(image: &str, app: &str, env: &[String]) -> String {
     let env = [
         &[
             format!("HOME={MAC}/home"),
-            "HYPERVISOR_TEST_SCREEN=offscreen".to_owned(),
             format!("HYPERVISOR_SNAPSHOT={MAC}/snap.png"),
             format!("HYPERVISOR_RECORD={MAC}/record"),
         ],
@@ -547,7 +547,8 @@ rm -rf g home snap.png record pid; mkdir -p g home
 cp -c {image} g/disk.raw
 echo "{what}" > what
 printf 'name = "gputest"\ndirectory = "{MAC}/g"\nmemory = "8GiB"\ndisk_size = "16GiB"\n' > g.toml
-# The guest is on a test screen, so it takes nothing of the login session its job runs in.
+# A scratch app's guest takes nothing of the login session its job runs in: an offscreen
+# display, or a window on the built-in panel that takes no focus.
 {job}
 # The pid file is written under the lock; the status is there instead when the wait for the lock
 # ran out or the hypervisor did not start.
