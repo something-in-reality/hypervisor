@@ -5,10 +5,10 @@ RESOURCE_FLUSH at the display's first refresh after it has taken the
 frame, one period of the display's mode later at most. The primary
 plane's every flush is then fenced, on a fence context of its output's
 own, and the commit does not wait for it: the CRTC's atomic flush hands
-the commit's event to the fence, and sends it when the device answers.
-A commit whose plane update sent no flush keeps the vblank timer's
-event, and the timer stays for clients that wait on vblanks. Without
-the feature nothing changes.
+the commit's event to the fence, and sends it when the device answers,
+stamped with the time of the answer. A commit whose plane update sent
+no flush keeps the vblank timer's event, and the timer stays for
+clients that wait on vblanks. Without the feature nothing changes.
 
 This is the shape of "drm/virtgpu: Make vblank event dependent on the
 external sync" (v4, dri-devel, 2025), which sends the event at the
@@ -18,7 +18,15 @@ answer and the flush fenced for every buffer.
 diff --git a/drivers/gpu/drm/virtio/virtgpu_display.c b/drivers/gpu/drm/virtio/virtgpu_display.c
 --- a/drivers/gpu/drm/virtio/virtgpu_display.c
 +++ b/drivers/gpu/drm/virtio/virtgpu_display.c
-@@ -125,12 +125,59 @@
+@@ -28,6 +28,7 @@
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_damage_helper.h>
+ #include <drm/drm_edid.h>
++#include <drm/drm_file.h>
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_gem_framebuffer_helper.h>
+ #include <drm/drm_print.h>
+@@ -125,12 +126,67 @@
  	return 0;
  }
  
@@ -29,14 +37,22 @@ diff --git a/drivers/gpu/drm/virtio/virtgpu_display.c b/drivers/gpu/drm/virtio/v
 +	struct drm_pending_vblank_event *event;
 +};
 +
++/* Sends the commit's event, stamped with the time the device answered. */
 +static void virtio_gpu_flip_done(struct dma_fence *f, struct dma_fence_cb *cb)
 +{
 +	struct virtio_gpu_flip *flip = container_of(cb, struct virtio_gpu_flip, cb);
++	struct drm_pending_vblank_event *e = flip->event;
 +	struct drm_device *dev = flip->crtc->dev;
++	ktime_t now = ktime_get();
++	struct timespec64 tv = ktime_to_timespec64(now);
 +	unsigned long flags;
 +
++	e->pipe = drm_crtc_index(flip->crtc);
++	e->event.vbl.sequence = drm_crtc_vblank_count(flip->crtc);
++	e->event.vbl.tv_sec = tv.tv_sec;
++	e->event.vbl.tv_usec = tv.tv_nsec / NSEC_PER_USEC;
 +	spin_lock_irqsave(&dev->event_lock, flags);
-+	drm_crtc_send_vblank_event(flip->crtc, flip->event);
++	drm_send_event_timestamp_locked(dev, &e->base, now);
 +	spin_unlock_irqrestore(&dev->event_lock, flags);
 +	kfree(flip);
 +}
@@ -78,7 +94,7 @@ diff --git a/drivers/gpu/drm/virtio/virtgpu_display.c b/drivers/gpu/drm/virtio/v
  	struct drm_pending_vblank_event *event;
  
  	/*
-@@ -142,12 +189,20 @@
+@@ -142,12 +198,20 @@
  	if (drm_atomic_crtc_needs_modeset(crtc_state))
  		output->needs_modeset = true;
  
@@ -100,7 +116,7 @@ diff --git a/drivers/gpu/drm/virtio/virtgpu_display.c b/drivers/gpu/drm/virtio/v
  		if (drm_crtc_vblank_get(crtc) == 0)
  			drm_crtc_arm_vblank_event(crtc, event);
  		else
-@@ -155,6 +210,22 @@
+@@ -155,6 +219,22 @@
  	}
  
  	spin_unlock_irq(&dev->event_lock);
@@ -123,7 +139,7 @@ diff --git a/drivers/gpu/drm/virtio/virtgpu_display.c b/drivers/gpu/drm/virtio/v
  }
  
  static const struct drm_crtc_helper_funcs virtio_gpu_crtc_helper_funcs = {
-@@ -282,6 +353,7 @@
+@@ -282,6 +362,7 @@
  	int ret;
  
  	output->index = index;
