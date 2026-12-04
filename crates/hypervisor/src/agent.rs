@@ -8,8 +8,6 @@ use hypervisor_core::protocol::{Notification, Power, ToGuest, ToHost};
 /// A connection to the guest's agent, with what was sent over it.
 pub struct Agent<S> {
     stream: BufReader<S>,
-    /// Whether the guest's clock was stepped over this connection.
-    stepped: bool,
     /// The power last sent over this connection.
     power: Option<Power>,
 }
@@ -18,7 +16,6 @@ impl<S: Read + Write> Agent<S> {
     pub fn new(stream: S) -> Agent<S> {
         Agent {
             stream: BufReader::new(stream),
-            stepped: false,
             power: None,
         }
     }
@@ -41,7 +38,7 @@ impl<S: Read + Write> Agent<S> {
     /// Brings the agent up to date at `now` and returns the notifications posted in the guest
     /// since the last exchange.
     ///
-    /// The guest's clock is stepped on a new connection and when the Mac `slept`. The Mac's
+    /// The guest's clock is stepped when the Mac `slept`. The Mac's
     /// `power` is sent on a new connection and when it changes. The notifications are asked for
     /// every time, so an exchange that returns shows the agent alive; an agent that answers
     /// with anything else, as one without the request does, has none.
@@ -55,13 +52,12 @@ impl<S: Read + Write> Agent<S> {
         slept: bool,
         power: Power,
     ) -> io::Result<Vec<Notification>> {
-        if slept || !self.stepped {
+        if slept {
             let realtime_ns = now
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos() as u64;
             self.ask(&ToGuest::Clock { realtime_ns })?;
-            self.stepped = true;
         }
         if self.power != Some(power) {
             if let ToHost::Error { message } = self.ask(&ToGuest::Power(power))? {
@@ -146,18 +142,22 @@ mod tests {
     }
 
     #[test]
-    fn a_new_connection_steps_the_clock_and_sends_the_power() {
+    fn a_new_connection_sends_the_power_and_a_sleep_steps_the_clock() {
         let (mut agent, requests) = healthy();
         let now = UNIX_EPOCH + Duration::from_nanos(1_764_720_000_123_456_789);
         let notifications = agent.exchange(now, false, power(80)).unwrap();
         assert_eq!(notifications, [notification("1 new")]);
         assert_eq!(
             requests.try_iter().collect::<Vec<_>>(),
+            [ToGuest::Power(power(80)), ToGuest::Notifications]
+        );
+        agent.exchange(now, true, power(80)).unwrap();
+        assert_eq!(
+            requests.try_iter().collect::<Vec<_>>(),
             [
                 ToGuest::Clock {
                     realtime_ns: 1_764_720_000_123_456_789
                 },
-                ToGuest::Power(power(80)),
                 ToGuest::Notifications,
             ]
         );
@@ -203,7 +203,7 @@ mod tests {
         assert_eq!(agent.exchange(now, false, power(80)).unwrap(), []);
         // The power is not sent again until it changes.
         assert_eq!(agent.exchange(now, false, power(80)).unwrap(), []);
-        assert_eq!(requests.try_iter().count(), 3 + 1);
+        assert_eq!(requests.try_iter().count(), 2 + 1);
     }
 
     #[test]

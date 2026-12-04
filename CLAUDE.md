@@ -8,9 +8,9 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
 
 | Crate | What | Builds on |
 |---|---|---|
-| `core` | Configuration (`Config`, `Hardware`, the derivations), `plan` (live / at restart / refused, and whether a stop saves and a start restores), `memory` (the limit among peers), the agent `protocol`, `clipboard`'s connection, `input` mapping, `display` (the guest's mode on a screen, the frame mailbox, frame figures) | Linux and Mac |
+| `core` | Configuration (`Config`, `Hardware`, the derivations), `plan` (live / at restart / refused), `memory` (the limit among peers), the agent `protocol`, `clipboard`'s connection, `input` mapping, `display` (the guest's mode on a screen, the frame mailbox, frame figures) | Linux and Mac |
 | `vz` | Everything that touches macOS: `Machine` over objc2-virtualization, the pasteboard, IOKit power, notifications, display windows and the custom GPU device (feature `gpu`) | Mac |
-| `hypervisor` | The binary: `run` (one wait for a signal or the machine's stop, beside a 2 s tick on its own thread; also `plan`), `console`, `connect`; `stop` (a stop's sequence within 50 s), `saved` (the saved state and its record), `agent` (the tick's exchange with the guest), `ticker` (the tick's thread), `control` (the socket), `home` (the mount), `forward`, `reconcile`, `clipboard` | Mac (its modules but `run` and `clipboard` test on Linux) |
+| `hypervisor` | The binary: `run` (one wait for a signal or the machine's stop, beside a 2 s tick on its own thread; also `plan`), `console`, `connect`; `stop` (a stop's sequence within 50 s), `agent` (the tick's exchange with the guest), `ticker` (the tick's thread), `control` (the socket), `home` (the mount), `forward`, `reconcile`, `clipboard` | Mac (its modules but `run` and `clipboard` test on Linux) |
 | `agent` | The guest side: sync, clock, battery, notifications, uinput devices, the session clipboard | Linux |
 | `gputest` | The GPU path's checks in a test guest on the Mac, run from dev (`cargo run --release -p gputest -- change`), one table; see "GPU tests" | Linux |
 | `devices` | The virtio-gpu device's state machine over a `gpu::Renderer`, tested with a recording one; `gpu::Venus` (feature `gpu`) is rutabaga and virglrenderer | Linux and Mac; `Venus` links on the Mac |
@@ -44,18 +44,12 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
   that, the home's command that is running is killed, and the end waits up to 6 s for any other
   act (a connection waits 5 s for the guest, the agent 2 s per answer). A tick kept waiting
   outside an act, by a peer or a file, is not waited for and has nothing left to act on.
-  `Running` is locked only for a decision, never across a request, a command or a file. The home is unmounted first, within 11 s. If the file's
-  hardware matches the running machine, and the machine has neither nested virtualization nor a
-  display (`plan::unsaved`), the guest is synced and its state saved; the state is restored once, only if the hardware
-  record and the disk's inode, size and mtime match (`Saved::restores`). Otherwise the power
-  button is pressed. A guest that has not powered off by 45 s, or whose save has not finished by
-  49 s, is stopped by force, logged `FORCED STOP` with why (`stop::stop`). Memory lowered in the
-  file is live and is also other hardware: that guest is powered off at its stop and boots with
-  the smaller machine, and its plan says so (`Effect::Lowered`). A guest with `displays` is never
-  saved: Virtualization.framework refuses the save of a machine with the display's device
-  ("Invalid virtual machine configuration. Unsupported custom virtio device in configuration."),
-  so its stop presses the power button without trying, and its start, its plan and its stop each
-  log why.
+  `Running` is locked only for a decision, never across a request, a command or a file. The home
+  is unmounted first, within 11 s, then the power button is pressed. A guest that has not powered
+  off by 45 s is synced and stopped by force, logged `FORCED STOP` with why (`stop::stop`). No
+  guest is saved: Virtualization.framework refuses the save of a machine with the display's
+  device ("Invalid virtual machine configuration. Unsupported custom virtio device in
+  configuration."), which every guest has, so every start is a boot.
 - Replacing the app (copy to `.new`, `rm -rf`, rename) and renaming in a new file never stop a
   running guest; hardware changes apply at the next start, live properties within 2 s.
 - Disk: virtio-blk, caching `cached`, synchronization `full` (a guest flush is an `F_FULLFSYNC`).
@@ -84,8 +78,7 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
   unmount has succeeded when the point is no longer listed; otherwise it fails with what
   `diskutil` said, which the stop logs as `stopping: home not unmounted after <s> s: …`.
 - The home is unmounted while the guest answers and its SMB forward is served: the unmount is
-  the first step of the stop (`stop::stop`), before the sync, and so before the save pauses the
-  machine or the power button is pressed; the forward is held by `run::guest` and closed after
+  the first step of the stop (`stop::stop`), before the power button is pressed; the forward is held by `run::guest` and closed after
   the stop, whatever becomes of the ticks. It also runs after the ticker's end, so after a
   `mount_smbfs` the end killed has died (waited for 3 s). After the machine stopped by itself
   the same unmount clears a mount without its server (1 s by hand). Before a mount, a file
@@ -117,10 +110,10 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   name = "dev"                              # the guest's host name; required
   directory = "/var/lib/locket/guests/dev"  # holds disk.raw; default ~/Library/Application Support/hypervisor/<name>
   disk_size = "200GiB"                      # disk.raw grows to at least this at a start
-  memory = "12GiB"                          # the machine's memory; default the Mac's less 2 GiB; at least 2GiB
+  memory = "12GiB"                          # the machine's memory; default the Mac's less 2 GiB; at least 2GiB; lowered live
   home = true                               # the guest's home mounted at ~/<name>; default false
   sound = { output = true, input = true }   # default both false
-  nested_virtualization = true              # /dev/kvm in the guest; default false; never saved with it
+  nested_virtualization = true              # /dev/kvm in the guest; default false
   rosetta = true                            # x86-64 binaries through Rosetta, where installed; default false
   displays = 1                              # Mac windows, one per guest display; default 0, headless
 
@@ -136,19 +129,17 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   ```
 
   The directory is the owner's. The hypervisor writes `efi-variables`, `machine-identifier`,
-  `machine.vzsave`, `machine.json`, `console.log` and `control.sock` in it, and expects
-  `disk.raw`: it installs no system.
+  `console.log` and `control.sock` in it, and expects `disk.raw`: it installs no system.
 - **The launchd agent**, one per guest, in the owner's login session (`gui/<uid>`, where
   windows, sound and permission prompts live): `ProgramArguments`
   `~/Applications/Hypervisor.app/Contents/MacOS/hypervisor run <file>`, `RunAtLoad`,
   `KeepAlive.PathState.<directory>/disk.raw`, `ExitTimeOut = 60`, `ProcessType = Interactive`
   (without it launchd throttles the job) and `StandardErrorPath`, which receives all logging.
   A guest that powers itself off ends the process with status 0, and `KeepAlive` starts it
-  again. `launchctl bootout` returns while the stop still saves or shuts down: the disk is
-  free once the label is gone.
-- **A stop and the next start** are the "Stop" invariant above. For whoever writes the disk: a
-  saved state is restored only onto a `disk.raw` untouched since, so a deploy that writes the
-  disk makes the next start a boot.
+  again. `launchctl bootout` returns while the guest still shuts down: the disk is free once the
+  label is gone.
+- **A stop and the next start** are the "Stop" invariant above: a stop powers the guest off and
+  a start boots it.
 - **The guest** imports `nixosModules.guest` and sets `hypervisor.home = "<user>"` (unset, no
   export). `networking.hostName` equals `name`: the SMB share is named for it. The module
   configures `services.samba` itself. Its sshd is the unit `hypervisor-ssh@` behind
@@ -156,7 +147,7 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   configuration and host keys; replacing its `ExecStart` with another `sshd -i` is supported,
   and is what locket does. Its notification server owns `org.freedesktop.Notifications` on
   each session bus, so a guest runs no other. Without the module a guest boots and lacks ssh
-  over vsock, the home, the clock step after a restore, and the rest of "Invariants" that
+  over vsock, the home, the clock step after the Mac sleeps, and the rest of "Invariants" that
   names a guest unit.
 - **ssh on the Mac.** `hypervisor connect <file> [port]` joins its standard streams to that
   vsock port (default 22), and fails with one line when the guest does not run or does not
@@ -177,18 +168,9 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   then `live`, `at restart`, `reduced: <why>` or `refused: <why>`; no such line when nothing
   changes; `<name> starts` when the guest does not run. It exits 1 when a line is refused, and
   a running hypervisor applies nothing of a refused file. A line `at restart` is a change that
-  needs the guest restarted. Two lines about memory:
-  - `memory 16GiB -> 14GiB live: the next stop powers off instead of saving`, for as long as
-    the file asks for less than the machine was started with (after `reduced: <why>` the same
-    words follow a `;`);
-  - `memory 8GiB -> 1GiB refused: below the minimum 2GiB`, for a file that asks for less than
-    a guest runs with: a running guest keeps the memory it has, and none starts. A stop under a
-    refused file saves the machine as it runs (`Running::asked`).
-
-  After these, a file whose machine no stop saves has the line `a stop powers off instead of
-  saving: <why>`, changed or not: `a machine with a display cannot be saved` or `a machine with
-  nested virtualization cannot be restored`. `hypervisor run` logs the same at the start, and
-  the stop logs `stopping: asking the guest to power off (<why>)`.
+  needs the guest restarted. Memory below the machine's size is `live` (the balloon), above it
+  `at restart`; `memory 8GiB -> 1GiB refused: below the minimum 2GiB` is a file that asks for
+  less than a guest runs with: a running guest keeps the memory it has, and none starts.
 - **Permissions**, each given once per signing identity by the owner: the microphone at the
   start of a guest with `sound.input`, notifications at a guest's first, and files on network
   volumes for the home.
@@ -569,8 +551,8 @@ its own timer does, and what a composited window adds to flush to screen.
   code, type-checked on dev: rutabaga's build script asks pkg-config for virglrenderer, which the
   shell answers for that target with the version alone) and `cargo test --workspace`.
 - Tests are in-process Rust tests of logic, with property tests (proptest) where a law holds:
-  configuration and its errors, plans, the memory limit, a stop's sequence and budget, the saved
-  state, the agent's exchange and wire, reconcile, the control socket, forwards, the console, the
+  configuration and its errors, plans, the memory limit, a stop's sequence and budget, the
+  agent's exchange and wire, reconcile, the control socket, forwards, the console, the
   clipboard's connection, input mapping, the display's model. The suite runs in under a second. What
   touches Virtualization.framework, AppKit or IOKit (`vz`, and `run` and `clipboard` of the
   binary) has no tests: what it decides is a function of `core` or of a module above.

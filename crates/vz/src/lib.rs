@@ -35,8 +35,8 @@ use std::mem::ManuallyDrop;
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
 
 use block2::{DynBlock, RcBlock};
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
@@ -68,10 +68,6 @@ pub enum Error {
         operation: &'static str,
         message: String,
     },
-    /// Virtualization.framework had not answered the operation by its deadline; the operation
-    /// may still be running.
-    #[error("{operation}: not finished in time")]
-    TimedOut { operation: &'static str },
     /// An operation on the file at `path` failed.
     #[error("`{path}`")]
     File {
@@ -170,14 +166,6 @@ pub struct Serial {
     pub output: OwnedFd,
 }
 
-/// How a machine starts.
-pub enum Start<'a> {
-    /// A cold boot from the disk, with the EFI variable store created anew.
-    Boot,
-    /// From the machine state saved at this path, with the EFI variable store as it is.
-    Restore(&'a Path),
-}
-
 /// Why a machine stopped by itself.
 #[derive(Debug)]
 pub enum Stopped {
@@ -192,8 +180,6 @@ pub struct Machine {
     queue: DispatchRetained<DispatchQueue>,
     /// Released on `queue` when the machine is dropped.
     objects: ManuallyDrop<Arc<OnQueue<Objects>>>,
-    /// Why the configuration's state cannot be saved, if it cannot.
-    unsaveable: Option<String>,
 }
 
 /// The machine and its delegate, which the machine holds weakly.
@@ -269,7 +255,7 @@ mod delegate {
 use delegate::Delegate;
 
 impl Machine {
-    /// Builds the machine `hardware` describes (`configuration`) and starts it as `start` says.
+    /// Builds the machine `hardware` describes (`configuration`) and boots it.
     ///
     /// The machine identifier is read from `machine_identifier`, created when missing.
     /// `stopped` is called once, on the machine's queue, if the machine stops by itself. With an
@@ -277,36 +263,25 @@ impl Machine {
     ///
     /// # Errors
     ///
-    /// A configuration the framework refuses, a file it cannot use, or a start or restore that
-    /// fails; nothing keeps running then.
+    /// A configuration the framework refuses, a file it cannot use, or a start that fails;
+    /// nothing keeps running then.
     #[expect(unsafe_code, reason = "VZVirtualMachine calls on its own queue")]
     pub fn start(
         hardware: &Hardware,
         efi_variables: &Path,
         machine_identifier: &Path,
         serial: Serial,
-        start: Start<'_>,
         screens: Option<Screens>,
         stopped: impl Fn(Stopped) + Send + 'static,
     ) -> Result<Machine, Error> {
-        let boot = matches!(start, Start::Boot);
         if hardware.sound.input {
             request_microphone();
         }
         let gpu = gpu(screens)?;
         let custom: Vec<_> = gpu.iter().map(|(_, c)| c.clone()).collect();
-        let configuration = configuration(
-            hardware,
-            efi_variables,
-            machine_identifier,
-            serial,
-            boot,
-            &custom,
-        )?;
+        let configuration =
+            configuration(hardware, efi_variables, machine_identifier, serial, &custom)?;
         let gpu = gpu.map(|(device, _)| device);
-        let unsaveable = unsafe { configuration.validateSaveRestoreSupportWithError() }
-            .err()
-            .map(|error| message(&error));
         let delegate = Delegate::new(Box::new(stopped));
         let queue = DispatchQueue::new("hypervisor.machine", DispatchQueueAttr::SERIAL);
         let (sender, receiver) = mpsc::channel();
@@ -336,58 +311,11 @@ impl Machine {
         let machine = Machine {
             queue,
             objects: ManuallyDrop::new(Arc::new(objects)),
-            unsaveable,
         };
-        match start {
-            Start::Boot => machine.complete("start", |vm, handler| unsafe {
-                vm.startWithCompletionHandler(handler)
-            })?,
-            Start::Restore(path) => {
-                let url = url(path)?;
-                machine.complete("restore", move |vm, handler| unsafe {
-                    vm.restoreMachineStateFromURL_completionHandler(&url, handler)
-                })?;
-                machine.complete("resume", |vm, handler| unsafe {
-                    vm.resumeWithCompletionHandler(handler)
-                })?;
-            }
-        }
-        Ok(machine)
-    }
-
-    /// Pauses the machine and saves its state to `state`, waiting at most `limit` for both. The
-    /// machine stays paused.
-    ///
-    /// # Errors
-    ///
-    /// A configuration that cannot be saved (a custom device without save support) is refused
-    /// before the machine is paused. When saving fails, the machine is resumed. When `limit`
-    /// passes first, `Error::TimedOut`: the framework is still pausing or saving, the machine is
-    /// left to it, and the file at `state` is incomplete.
-    #[expect(unsafe_code, reason = "VZVirtualMachine calls on its own queue")]
-    pub fn save(&self, state: &Path, limit: Duration) -> Result<(), Error> {
-        if let Some(message) = &self.unsaveable {
-            return Err(Error::Framework {
-                operation: "save",
-                message: message.clone(),
-            });
-        }
-        let url = url(state)?;
-        let deadline = Some(Instant::now() + limit);
-        self.complete_by("pause", deadline, |vm, handler| unsafe {
-            vm.pauseWithCompletionHandler(handler)
+        machine.complete("start", |vm, handler| unsafe {
+            vm.startWithCompletionHandler(handler)
         })?;
-        self.complete_by("save", deadline, move |vm, handler| unsafe {
-            vm.saveMachineStateToURL_completionHandler(&url, handler)
-        })
-        .inspect_err(|error| {
-            // A save that failed leaves a paused machine to resume; one still running does not.
-            if !matches!(error, Error::TimedOut { .. }) {
-                let _ = self.complete("resume", |vm, handler| unsafe {
-                    vm.resumeWithCompletionHandler(handler)
-                });
-            }
-        })
+        Ok(machine)
     }
 
     /// Asks the guest to power off; `stopped` reports `Stopped::Guest` when it has.
@@ -530,24 +458,13 @@ impl Machine {
     }
 
     /// Calls `method` with a completion handler and waits for the handler.
-    fn complete(
-        &self,
-        operation: &'static str,
-        method: impl FnOnce(&VZVirtualMachine, &DynBlock<dyn Fn(*mut NSError)>) + Send + 'static,
-    ) -> Result<(), Error> {
-        self.complete_by(operation, None, method)
-    }
-
-    /// Calls `method` with a completion handler and waits for the handler, until `deadline` when
-    /// there is one: then `Error::TimedOut`, and the handler's answer is dropped when it comes.
     #[expect(
         unsafe_code,
         reason = "the completion handler's error is null or valid"
     )]
-    fn complete_by(
+    fn complete(
         &self,
         operation: &'static str,
-        deadline: Option<Instant>,
         method: impl FnOnce(&VZVirtualMachine, &DynBlock<dyn Fn(*mut NSError)>) + Send + 'static,
     ) -> Result<(), Error> {
         let answer = self.call(move |vm, sender| {
@@ -560,14 +477,7 @@ impl Machine {
             });
             method(vm, &handler);
         });
-        let Some(deadline) = deadline else {
-            return answer.recv().unwrap_or_else(|_| Err(unanswered(operation)));
-        };
-        match answer.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => Err(Error::TimedOut { operation }),
-            Err(RecvTimeoutError::Disconnected) => Err(unanswered(operation)),
-        }
+        answer.recv().unwrap_or_else(|_| Err(unanswered(operation)))
     }
 }
 
@@ -653,7 +563,7 @@ impl Drop for Machine {
 /// The machine's configuration, validated: the EFI boot loader, virtio-blk on the disk, a USB
 /// controller for `Machine::attach`, NAT under the derived MAC, the serial console, entropy, the
 /// memory balloon, the custom devices, vsock, one virtio-fs device per share and one for
-/// Rosetta, and the sound streams. A cold `boot` creates the EFI variable store anew.
+/// Rosetta, and the sound streams. The EFI variable store is created anew.
 #[expect(
     unsafe_code,
     reason = "configuration objects built on one thread before any machine uses them; the \
@@ -664,7 +574,6 @@ fn configuration(
     efi_variables: &Path,
     machine_identifier: &Path,
     serial: Serial,
-    boot: bool,
     custom: &[Retained<custom::VZCustomVirtioDeviceConfiguration>],
 ) -> Result<Retained<VZVirtualMachineConfiguration>, Error> {
     let configuration = unsafe { VZVirtualMachineConfiguration::new() };
@@ -679,16 +588,12 @@ fn configuration(
         configuration.setPlatform(&platform);
 
         let store_url = url(efi_variables)?;
-        let store = if boot {
-            VZEFIVariableStore::initCreatingVariableStoreAtURL_options_error(
-                VZEFIVariableStore::alloc(),
-                &store_url,
-                VZEFIVariableStoreInitializationOptions::AllowOverwrite,
-            )
-            .map_err(|error| framework("efi variable store", &error))?
-        } else {
-            VZEFIVariableStore::initWithURL(VZEFIVariableStore::alloc(), &store_url)
-        };
+        let store = VZEFIVariableStore::initCreatingVariableStoreAtURL_options_error(
+            VZEFIVariableStore::alloc(),
+            &store_url,
+            VZEFIVariableStoreInitializationOptions::AllowOverwrite,
+        )
+        .map_err(|error| framework("efi variable store", &error))?;
         let loader = VZEFIBootLoader::new();
         loader.setVariableStore(Some(&store));
         configuration.setBootLoader(Some(&loader));

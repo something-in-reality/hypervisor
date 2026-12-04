@@ -20,7 +20,6 @@ mod home;
 mod reconcile;
 #[cfg(target_os = "macos")]
 mod run;
-mod saved;
 mod stop;
 mod ticker;
 

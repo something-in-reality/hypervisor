@@ -3,7 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,14 +12,14 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use hypervisor_core::config::{self, Bytes, Config, Hardware, Host};
+use hypervisor_core::config::{self, Bytes, Config, Host};
 use hypervisor_core::display;
 use hypervisor_core::memory;
 use hypervisor_core::plan::{self, Running, Stamp};
 use hypervisor_core::protocol::{self, ToGuest, ToHost};
 use rustix::net::sockopt::{Timeout, set_socket_timeout};
 use rustix::process::{Resource, getrlimit, setrlimit};
-use vz::{Connection, Machine, Screens, Serial, Start, Stopped};
+use vz::{Connection, Machine, Screens, Serial, Stopped};
 
 use crate::agent::{self, Agent};
 use crate::clipboard::Clipboard;
@@ -28,9 +28,9 @@ use crate::control::{self, Request};
 use crate::forward::{self, Forward, Listen};
 use crate::home::{self, Home};
 use crate::reconcile::reconcile;
-use crate::stop::{self, End, Save};
+use crate::stop::{self, End};
 use crate::ticker::{Handle, Ticker};
-use crate::{Error, chain, file, read, saved};
+use crate::{Error, chain, file, read};
 
 /// How often the balloon's target is decided and the agent asked; a changed configuration file
 /// runs the tick at once.
@@ -44,11 +44,6 @@ const ENDS: Duration = Duration::from_secs(6);
 
 /// The most open descriptors macOS grants a process: `OPEN_MAX`, as setrlimit(2) has it.
 const DESCRIPTORS: u64 = 10240;
-
-/// What a stop spends before `stop::stop`, on the tick and the home, leaves the save its time.
-const _: () = assert!(
-    ENDS.as_secs() + home::UNMOUNT.as_secs() + stop::SAVE.as_secs() < stop::LIMIT.as_secs()
-);
 
 /// Prints the plan of the candidate file against the running guest; fails when it is refused.
 pub fn plan(path: &Path) -> Result<ExitCode, Error> {
@@ -132,49 +127,6 @@ struct Ticks {
     exchanged: SystemTime,
     /// The guest's input devices, which the windows write into; connected once they answer.
     input: Option<Arc<Mutex<Option<Connection>>>>,
-}
-
-/// Starts the machine: from the saved state when it matches the hardware and the disk, else by a
-/// cold boot. The saved state is removed either way.
-fn start(
-    config: &Config,
-    hardware: &Hardware,
-    reads: &OwnedFd,
-    writes: &OwnedFd,
-    events: &mpsc::Sender<Event>,
-    screens: Option<Screens>,
-) -> Result<Machine, Error> {
-    let state = config.saved_state();
-    let launch = |start: Start<'_>| -> Result<Machine, Error> {
-        let serial = Serial {
-            input: reads.try_clone().map_err(file(&config.console_log()))?,
-            output: writes.try_clone().map_err(file(&config.console_log()))?,
-        };
-        let events = events.clone();
-        Ok(Machine::start(
-            hardware,
-            &config.efi_variables(),
-            &config.machine_identifier(),
-            serial,
-            start,
-            screens.clone(),
-            move |stopped| drop(events.send(Event::Stopped(stopped))),
-        )?)
-    };
-    let restored = saved::restorable(config, hardware).then(|| launch(Start::Restore(&state)));
-    // A state is restored once.
-    saved::discard(config);
-    match restored {
-        Some(Ok(machine)) => {
-            eprintln!("restored the saved machine state");
-            Ok(machine)
-        }
-        Some(Err(error)) => {
-            eprintln!("saved machine state not restored: {}", chain(&error));
-            launch(Start::Boot)
-        }
-        None => launch(Start::Boot),
-    }
 }
 
 /// Runs the guest of the file at `path` until it stops; with displays, its windows run on this
@@ -286,15 +238,21 @@ fn guest(
     let (sender, events) = mpsc::channel();
     let hardware = config.hardware(&host);
     let started = Instant::now();
-    let machine = Arc::new(start(
-        &config,
-        &hardware,
-        &reads,
-        &writes,
-        &sender,
-        screens.clone(),
-    )?);
-    drop((reads, writes));
+    let serial = Serial {
+        input: reads,
+        output: writes,
+    };
+    let machine = {
+        let events = sender.clone();
+        Arc::new(Machine::start(
+            &hardware,
+            &config.efi_variables(),
+            &config.machine_identifier(),
+            serial,
+            screens.clone(),
+            move |stopped| drop(events.send(Event::Stopped(stopped))),
+        )?)
+    };
     machine.set_memory(plan.memory);
     eprintln!(
         "guest `{}` runs: {} cpus, memory {}",
@@ -302,9 +260,6 @@ fn guest(
         hardware.cpus,
         Bytes(plan.memory)
     );
-    if let Some(why) = plan.unsaved {
-        eprintln!("a stop powers the guest off instead of saving: {why}");
-    }
 
     let mut signals = signal_hook::iterator::Signals::new([
         signal_hook::consts::SIGTERM,
@@ -651,21 +606,15 @@ struct Stopping<'a> {
 }
 
 impl Stopping<'_> {
-    /// Stops the guest (`stop::stop`): its home is unmounted, then its machine state is saved
-    /// when the file still asks for the hardware it runs on and that hardware can be restored
-    /// (`plan::unsaved`), and otherwise the guest is asked to power off.
+    /// Stops the guest (`stop::stop`): its home is unmounted, then it is asked to power off.
     fn stop(&mut self) -> ExitCode {
         let answering = self
             .ticks
             .as_ref()
             .is_some_and(|ticks| ticks.agent.is_some());
-        let guest = &self.guest;
-        let candidate = read(&guest.path).ok().map(|(candidate, _)| candidate);
-        let asked = self.running.asked(candidate.as_ref(), &guest.host);
-        let unsaved = plan::unsaved(&self.running.hardware, &asked);
-        let name = guest.name.clone();
-        match stop::stop(self, &name, unsaved, answering) {
-            End::Saved | End::PoweredOff => ExitCode::SUCCESS,
+        let name = self.guest.name.clone();
+        match stop::stop(self, &name, answering) {
+            End::PoweredOff => ExitCode::SUCCESS,
             End::Forced => ExitCode::FAILURE,
         }
     }
@@ -708,34 +657,6 @@ impl stop::Guest for Stopping<'_> {
             Some(Ok(answer)) => eprintln!("guest not synced: the agent answered `{answer:?}`"),
             Some(Err(error)) => eprintln!("guest not synced: {error}"),
             None => eprintln!("guest not synced: no agent"),
-        }
-    }
-
-    /// The state is written beside the disk and then its record (`saved`); a state that was not
-    /// saved whole is removed.
-    fn save(&mut self, limit: Duration) -> Result<(), Save> {
-        let Running {
-            config, hardware, ..
-        } = &self.running;
-        let machine = &self.machine;
-        match machine.save(&config.saved_state(), limit) {
-            Ok(()) => {
-                if let Err(error) = machine.stop() {
-                    eprintln!("{}", chain(&error));
-                }
-                if let Err(error) = saved::record(config, hardware) {
-                    eprintln!("the saved state has no record, so the next start boots: {error}");
-                }
-                Ok(())
-            }
-            Err(error) => {
-                saved::discard(config);
-                let cause = chain(&error);
-                Err(match error {
-                    vz::Error::TimedOut { .. } => Save::Unfinished(cause),
-                    _ => Save::Failed(cause),
-                })
-            }
         }
     }
 

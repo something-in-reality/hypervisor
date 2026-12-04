@@ -16,7 +16,7 @@ pub enum ToGuest {
     Clock { realtime_ns: u64 },
     /// Sets the guest's `test_power` supplies to the Mac's power.
     Power(Power),
-    /// Writes the guest's dirty data to its disks (`sync(2)`), before its machine state is saved.
+    /// Writes the guest's dirty data to its disks (`sync(2)`), before its power is cut.
     Sync,
     /// Asks for the notifications posted in the guest since the last ask.
     Notifications,

@@ -6,7 +6,7 @@ Apple's Virtualization.framework (macOS 27), written in Rust, packaged with Nix,
 certificate the owner holds, so macOS permissions are granted once and survive releases.
 
 Each guest is one configuration file and one process, and guests are peers: two can run side by
-side. The owner logs in to macOS and is in the guest seconds later, where he left it.
+side. The owner logs in to macOS and is in the guest seconds later.
 
 ## What living in the guest means
 
@@ -23,8 +23,8 @@ side. The owner logs in to macOS and is in the guest seconds later, where he lef
   pointer, with the guest's cursor shapes, and scrolls as it does on the Mac.
 - **Sound**: the Mac's speakers and microphone, with latency low enough for voice input.
 - **Clipboard**: text, images and files in both directions.
-- **Continuity**: configuration changes apply live where the platform allows it; stopping saves the
-  machine, so hypervisor upgrades and Mac restarts keep the session.
+- **Continuity**: configuration changes apply live where the platform allows it; replacing the app
+  leaves running guests alone.
 - **The rest**: a disk close to the Mac's SSD speed; shared Mac folders; USB disk images; correct
   time after sleep; battery state; notifications; ports reachable from the Mac and the LAN;
   Rosetta; KVM inside the guest.
@@ -62,8 +62,8 @@ Host work
 
 The machine has the Mac's cores less two and its `memory`, which a change to the file sets live
 through a memory balloon; that is the guest's limit, and memory the guest has touched is not
-returned to the Mac. Stopping (`SIGTERM`) unmounts the guest's home and saves the machine; the next
-`run` restores it.
+returned to the Mac. Stopping (`SIGTERM`) unmounts the guest's home and powers the guest off; the
+next `run` boots it.
 
 ## History
 

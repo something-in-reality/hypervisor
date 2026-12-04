@@ -195,8 +195,7 @@ pub struct Config {
     pub sound: Sound,
     /// Whether the guest's home is mounted at `<home>/<name>` on the Mac.
     pub home: bool,
-    /// Whether the guest has `/dev/kvm`. A machine with it is not saved on stop: its saved state
-    /// restores into a guest that does not run.
+    /// Whether the guest has `/dev/kvm`.
     pub nested_virtualization: bool,
     /// Whether the guest runs x86-64 binaries through Rosetta.
     #[serde(default)]
@@ -231,8 +230,7 @@ pub struct Host {
     pub rosetta: bool,
 }
 
-/// The virtual hardware of a guest: what the machine is built from, and what a saved state
-/// depends on. Two equal values restore into each other.
+/// The virtual hardware of a guest: what the machine is built from at its start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hardware {
     pub cpus: usize,
@@ -334,14 +332,6 @@ impl Config {
     /// `<directory>/machine-identifier`
     pub fn machine_identifier(&self) -> PathBuf {
         self.directory.join("machine-identifier")
-    }
-    /// `<directory>/machine.vzsave`, the saved machine state.
-    pub fn saved_state(&self) -> PathBuf {
-        self.directory.join("machine.vzsave")
-    }
-    /// `<directory>/machine.json`, the `plan::Saved` record beside the saved state.
-    pub fn saved_record(&self) -> PathBuf {
-        self.directory.join("machine.json")
     }
     /// `<directory>/console.log`
     pub fn console_log(&self) -> PathBuf {

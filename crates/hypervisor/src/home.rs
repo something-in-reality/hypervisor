@@ -17,8 +17,6 @@ const MOUNT: Duration = Duration::from_secs(10);
 const UNMOUNTS: Duration = Duration::from_secs(5);
 /// How long each other command may take: `mount`, `ls`, `mkdir` and `rmdir`.
 const LIST: Duration = Duration::from_secs(2);
-/// How long `Home::unmount` may take: two listings, the unmount and `rmdir`.
-pub const UNMOUNT: Duration = Duration::from_secs(3 * LIST.as_secs() + UNMOUNTS.as_secs());
 /// How often a running command is asked whether it has ended.
 const POLL: Duration = Duration::from_millis(5);
 /// How long a killed command is waited for, so that what it did is in the Mac's listing.
@@ -321,8 +319,8 @@ impl Home {
         }
     }
 
-    /// Unmounts the point (`clear`) and removes the empty mount point, within `UNMOUNT`. The
-    /// Mac does not list the point afterwards.
+    /// Unmounts the point (`clear`) and removes the empty mount point, within two listings, the
+    /// unmount and `rmdir` (11 s). The Mac does not list the point afterwards.
     ///
     /// # Errors
     ///
