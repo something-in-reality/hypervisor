@@ -485,7 +485,10 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   tiles' passes begun again with their contents loaded. The 64 canvases are another commit of
   65 passes (2.2 ms) and 25 commits of one pass. At 25 to 29 µs a pass before it draws, the
   frame's 290 passes cost 7.3 to 8.4 ms, a 120 Hz refresh's whole time, on any driver that
-  gives each of them a Metal pass; none follows another on the same target. A native
+  gives each of them a Metal pass; none follows another on the same target. The cost is the
+  GPU's for any pass: in a Metal program, passes of one small draw each, back to back in one
+  command buffer, take 25 to 31 µs a pass on targets of 256x256 to 3600x2338, whether their
+  colour is loaded and stored or neither (2026-12-04), so only fewer passes lower it. A native
   `WKWebView` (WebKit, a different renderer) shows the same page at 52 rising to 73 frames/s
   with the GPU as busy, at 6 to 9 W.
 - gputest's text page scrolled by its script (`rate-text-script`) misses a refresh where Firefox dispatches a frame callback late (measured
@@ -503,12 +506,18 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   90th percentile) with the GPU half busy, so below its highest clock. The same draw in a Metal
   program takes 0.6 to 0.9 ms when drawn back to back, of which storing the depth attachment is
   0.3 ms, and 1.6 ms when drawn once a refresh; the driver's shaders for it are the page's own
-  arithmetic.
+  arithmetic. Firefox invalidates the canvas's attachments (`InvalidateFramebuffer`) after its
+  copy, once zink's threaded context has ended the canvas's pass with its depth stored: zink
+  discards the depth only when the invalidate comes within the pass.
 - gputest's terminal page is bound by the guest's CPUs (measured, 9 CPUs, 88 frames/s with the
   Mac otherwise idle): `seq` takes 77% of a CPU, foot's main thread 71% and its nine render
   threads 17% each, the kernel's pty workers 35% together, and niri 27%, which is 3 ms a frame
   to upload the 33.6 MB buffer. niri commits 9.2 ms after a flush, its GPU work (the upload's
-  copy and one pass) ends 1.9 ms later, and it flushes 0.2 ms after that.
+  copy and one pass) ends 1.9 ms later, and it flushes 0.2 ms after that. A scroll changes every
+  row and niri uploads only the damage (Smithay's `import_shm_buffer`), so the whole buffer is
+  the frame's change. A `wl_shm` buffer is guest memory, which the render server cannot import,
+  so it reaches the Mac's GPU only as that copy; foot draws only into `wl_shm` buffers, and the
+  image has no terminal that draws with the GPU.
 - `nix run .#gpu-check`, on the Mac with no guest: `nix/gpu-check/unroll.c` draws three
   flat-shaded triangles with last-vertex provoking from one index range, across a copy into the
   index buffer and a change of vertex offset, reads the target back and exits 0 when each has its
