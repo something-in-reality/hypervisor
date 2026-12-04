@@ -21,10 +21,10 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSCursor, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSResponder,
-    NSView,
+    NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_core_foundation::{
-    CFData, CFMachPort, CFRetained, CFRunLoop, CGPoint, CGSize, kCFRunLoopCommonModes,
+    CFData, CFMachPort, CFRetained, CFRunLoop, CGPoint, CGRect, CGSize, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGEvent, CGEventField,
@@ -365,7 +365,8 @@ define_class!(
 );
 
 impl InputView {
-    /// The view of display `index`.
+    /// The view of display `index`. It is sent the pointer's moves over it whether or not its
+    /// window is key or its app active: a tracking area of its visible rectangle.
     pub(super) fn new(mtm: MainThreadMarker, screens: Screens, index: usize) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ViewIvars {
             screens,
@@ -375,7 +376,22 @@ impl InputView {
             held: RefCell::default(),
             link: OnceCell::new(),
         });
-        unsafe { msg_send![super(this), init] }
+        let view: Retained<Self> = unsafe { msg_send![super(this), init] };
+        // The view, which implements `mouseMoved:`, owns the area; `InVisibleRect` keeps the area
+        // the view's visible rectangle, whatever the rectangle given.
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                CGRect::ZERO,
+                NSTrackingAreaOptions::MouseMoved
+                    | NSTrackingAreaOptions::ActiveAlways
+                    | NSTrackingAreaOptions::InVisibleRect,
+                Some(&view),
+                None,
+            )
+        };
+        view.addTrackingArea(&area);
+        view
     }
 
     /// Makes the view's request for `rate` refreshes a second of its display, which begins
@@ -479,8 +495,8 @@ impl InputView {
     }
 
     /// The pointer's position at `event`: the Mac cursor's place in the view, or on its nearest
-    /// edge while `held` there by a button. `None` where the cursor is outside the view: the key
-    /// window is sent the cursor's moves over the whole screen.
+    /// edge while `held` there by a button, placed by the display's output in the guest's layout.
+    /// `None` where the cursor is outside the view.
     fn position(&self, event: &NSEvent, held: bool) -> Option<[InputEvent; 3]> {
         let ivars = self.ivars();
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
@@ -491,7 +507,7 @@ impl InputView {
             1.0 - point.y / size.height.max(1.0),
         );
         let inside = (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y);
-        (inside || held).then(|| Pointer::position(&ivars.screens.sizes(), ivars.index, x, y))
+        (inside || held).then(|| Pointer::position(&ivars.screens.layout(), ivars.index, x, y))
     }
 
     /// A button of the mouse or the trackpad, pressed or released where the cursor is.

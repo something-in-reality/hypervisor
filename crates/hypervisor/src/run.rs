@@ -21,12 +21,12 @@ use rustix::process::{Resource, getrlimit, setrlimit};
 use vz::{Connection, Machine, Screens, Serial, Stopped};
 
 use crate::agent::{self, Agent};
-use crate::clipboard::Clipboard;
 use crate::console::Console;
 use crate::control::{self, Display, Displayed, OpenDisplay, Request};
 use crate::forward::{self, Forward, Listen};
 use crate::home::{self, Home};
 use crate::reconcile::reconcile;
+use crate::session::Session;
 use crate::stop::{self, End};
 use crate::ticker::{Handle, Ticker};
 use crate::{Error, chain, file, read};
@@ -120,8 +120,9 @@ struct Ticks {
     /// Whether this is a scratch app (`vz::scratch`): the guest has no clipboard, and its
     /// notifications are not shown.
     scratch: bool,
-    /// The guest session's clipboard; none for a scratch guest or outside the login session.
-    clipboard: Option<Clipboard>,
+    /// The guest's session: its clipboard, off for a scratch guest or outside the login session,
+    /// and its layout of the displays.
+    session: Session,
     /// The wall clock at the last exchange with the agent.
     exchanged: SystemTime,
     /// The guest's input devices, which the windows write into; connected once they answer.
@@ -347,16 +348,15 @@ fn guest(path: &Path, config: Config, home: PathBuf, screens: Screens) -> Result
     if scratch {
         eprintln!("a scratch guest: the clipboard is off and notifications are not shown");
     }
+    let session = {
+        let screens = screens.clone();
+        Session::new(&guest.home, !scratch, move |outputs| {
+            screens.lay_out(outputs)
+        })
+    };
     let ticks = Ticks {
         scratch,
-        clipboard: if scratch {
-            None
-        } else {
-            Clipboard::new(&guest.home).or_else(|| {
-                eprintln!("no pasteboard outside the login session: the clipboard is off");
-                None
-            })
-        },
+        session,
         machine: machine.clone(),
         agent: None,
         smb: smb.clone(),
@@ -503,11 +503,7 @@ impl Watch {
         // machine's footprint, so a lower target returns nothing to the Mac.
         ticks.with(|ticks| ticks.machine.set_memory(limit))?;
         ticks.with(Ticks::input)?;
-        ticks.with(|ticks| {
-            if let Some(clipboard) = &mut ticks.clipboard {
-                clipboard.connect(&ticks.machine);
-            }
-        })?;
+        ticks.with(|ticks| ticks.session.connect(&ticks.machine))?;
         ticks.with(|held| {
             let run = home::Children(ticks.ended());
             held.mount.tick(wanted, answered, &held.smb, &run);

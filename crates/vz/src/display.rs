@@ -26,6 +26,7 @@ use std::thread;
 use dispatch2::{DispatchQueue, run_on_main};
 use hypervisor_core::display::offscreen::{Mode as OffscreenMode, mode as offscreen_mode};
 use hypervisor_core::display::{Event, Refresh};
+use hypervisor_core::input::Output;
 use hypervisor_core::protocol::InputEvent;
 use hypervisor_devices::gpu::{Cursor, Display, Frame};
 use hypervisor_devices::virtio_gpu::MAX_SCANOUTS;
@@ -60,6 +61,8 @@ struct Shared {
     /// Whether the keys macOS keeps for itself go to the guest while one of its windows is key:
     /// from an `open` or a click in one of its windows until the release chord.
     captured: AtomicBool,
+    /// The guest's outputs as its compositor lays them out, which place the pointer.
+    layout: Mutex<Vec<Output>>,
 }
 
 /// Called with a display's index and its new mode, `None` when it closes.
@@ -126,11 +129,28 @@ impl Screens {
             .map(|screen| *screen.size.lock().unwrap())
     }
 
-    /// The displays' sizes in pixels, one that is off 0 by 0.
-    fn sizes(&self) -> Vec<(u32, u32)> {
-        (0..MAX_SCANOUTS)
-            .map(|index| self.size(index).map_or((0, 0), |size| size.pixels))
-            .collect()
+    /// The guest's outputs as its compositor lays them out.
+    fn layout(&self) -> Vec<Output> {
+        self.0.layout.lock().unwrap().clone()
+    }
+
+    /// The guest reported its outputs' layout, by which the pointer is placed from then on.
+    /// A changed one is logged: `layout: display 0 at 0,0 1512x982, display 1 at …`.
+    pub fn lay_out(&self, outputs: Vec<Output>) {
+        let mut layout = self.0.layout.lock().unwrap();
+        if *layout != outputs {
+            let placed: Vec<String> = outputs
+                .iter()
+                .map(|output| {
+                    format!(
+                        "display {} at {},{} {}x{}",
+                        output.display, output.x, output.y, output.width, output.height
+                    )
+                })
+                .collect();
+            eprintln!("layout: {}", placed.join(", "));
+            *layout = outputs;
+        }
     }
 
     /// Calls `changed` with a display's index and its new mode whenever it changes: opened or a
@@ -377,6 +397,7 @@ pub fn run<T: Send + 'static>(guest: &str, body: impl FnOnce(Screens) -> T + Sen
         changed: Mutex::new(None),
         input: Mutex::new(None),
         captured: AtomicBool::new(false),
+        layout: Mutex::default(),
     }));
     // Each pointer move reaches the guest as it happens.
     NSEvent::setMouseCoalescingEnabled(false);

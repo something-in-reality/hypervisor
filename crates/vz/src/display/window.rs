@@ -116,7 +116,6 @@ pub(super) fn open(
     view.setLayer(presenter.layer().map(|layer| &**layer));
     window.setContentView(Some(&view));
     window.makeFirstResponder(Some(&view));
-    window.setAcceptsMouseMovedEvents(true);
     let mode = display(&window);
     view.request_refresh(mode.refresh as f32);
     let delegate = WindowDelegate::new(mtm, screens.clone(), index);

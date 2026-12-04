@@ -2,6 +2,8 @@
 //! whose position is the Mac cursor's over the guest's displays, with a mouse's buttons and
 //! high-resolution wheels.
 
+use serde::{Deserialize, Serialize};
+
 use crate::protocol::{Device, InputEvent, POINTER};
 
 pub const EV_SYN: u16 = 0x00;
@@ -153,6 +155,23 @@ pub fn press(code: u16, down: bool) -> [InputEvent; 2] {
     ]
 }
 
+/// A display's output in the guest's compositor: where its layout puts the display, in logical
+/// pixels, as the guest's session reports it (`hypervisor-agent session`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Output {
+    pub display: usize,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The display an output of the guest's compositor is, by its model: the name in the display's
+/// EDID, `<guest> <n>`, whose last word is the display's index (`devices::gpu`).
+pub fn display_named(model: &str) -> Option<usize> {
+    model.rsplit_once(' ')?.1.parse().ok()
+}
+
 /// The pointer: the Mac cursor's position over the guest's displays, a mouse's buttons 1 to 5,
 /// and wheels in high-resolution units (120 a detent) with the detents they add up to.
 #[derive(Default)]
@@ -165,30 +184,40 @@ pub struct Pointer {
 
 impl Pointer {
     /// The pointer at `x`, `y` of display `index`, each from 0 at the display's left or top to 1.
-    /// The device's axes span the guest's displays, `displays` their sizes in pixels, as a
-    /// compositor lays them out by default: left to right in order, their tops aligned.
-    pub fn position(displays: &[(u32, u32)], index: usize, x: f64, y: f64) -> [InputEvent; 3] {
-        let width: f64 = displays.iter().map(|&(w, _)| f64::from(w)).sum();
-        let height = displays.iter().map(|&(_, h)| h).max().unwrap_or(0);
-        let left: f64 = displays[..index].iter().map(|&(w, _)| f64::from(w)).sum();
-        let (w, h) = displays[index];
-        let axis = |pixels: f64, span: f64| {
+    ///
+    /// A compositor maps an absolute pointer's axes over its layout's bounding box, so the point
+    /// is placed by display `index`'s output in `layout` and given as its share of the box. A
+    /// display without an output in `layout` (its session has not reported it) is taken to be
+    /// the whole box, which it is when it is the one display.
+    pub fn position(layout: &[Output], index: usize, x: f64, y: f64) -> [InputEvent; 3] {
+        let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+        let edges = |start: fn(&Output) -> i32, length: fn(&Output) -> u32| {
+            let low = layout.iter().map(start).min()?;
+            let high = layout
+                .iter()
+                .map(|output| i64::from(start(output)) + i64::from(length(output)))
+                .max()?;
+            Some((f64::from(low), high as f64 - f64::from(low)))
+        };
+        let placed = layout
+            .iter()
+            .find(|output| output.display == index)
+            .zip(edges(|o| o.x, |o| o.width))
+            .zip(edges(|o| o.y, |o| o.height));
+        let (x, y) = match placed {
+            Some(((output, (left, width)), (top, height))) => (
+                (f64::from(output.x) + x * f64::from(output.width) - left) / width.max(1.0),
+                (f64::from(output.y) + y * f64::from(output.height) - top) / height.max(1.0),
+            ),
+            None => (x, y),
+        };
+        let axis = |share: f64| {
             let units = f64::from(POINTER) + 1.0;
-            ((pixels / span.max(1.0) * units) as i32).clamp(0, POINTER)
+            ((share * units) as i32).clamp(0, POINTER)
         };
         [
-            event(
-                Device::Pointer,
-                EV_ABS,
-                ABS_X,
-                axis(left + x.clamp(0.0, 1.0) * f64::from(w), width),
-            ),
-            event(
-                Device::Pointer,
-                EV_ABS,
-                ABS_Y,
-                axis(y.clamp(0.0, 1.0) * f64::from(h), f64::from(height)),
-            ),
+            event(Device::Pointer, EV_ABS, ABS_X, axis(x)),
+            event(Device::Pointer, EV_ABS, ABS_Y, axis(y)),
             event(Device::Pointer, EV_SYN, 0, 0),
         ]
     }
@@ -271,6 +300,8 @@ fn event(device: Device, kind: u16, code: u16, value: i32) -> InputEvent {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     fn values(events: &[InputEvent], kind: u16, code: u16) -> Vec<i32> {
@@ -289,26 +320,64 @@ mod tests {
         assert_eq!(key(0x3f), None);
     }
 
-    #[test]
-    fn the_pointer_spans_the_displays_left_to_right() {
-        let one = [(3024, 1964)];
-        let centre = Pointer::position(&one, 0, 0.5, 0.5);
-        assert_eq!(values(&centre, EV_ABS, ABS_X), vec![32768]);
-        assert_eq!(values(&centre, EV_ABS, ABS_Y), vec![32768]);
-        assert_eq!(centre[2].kind, EV_SYN);
-        let corner = Pointer::position(&one, 0, 1.0, 1.0);
-        assert_eq!(values(&corner, EV_ABS, ABS_X), vec![POINTER]);
-        assert_eq!(values(&corner, EV_ABS, ABS_Y), vec![POINTER]);
+    fn output(display: usize, x: i32, y: i32, width: u32, height: u32) -> Output {
+        Output {
+            display,
+            x,
+            y,
+            width,
+            height,
+        }
+    }
 
-        // The second of two displays starts where the first ends; a shorter display's bottom
-        // is above the taller one's.
-        let two = [(1000, 500), (3000, 1000)];
-        let second = Pointer::position(&two, 1, 0.0, 1.0);
-        assert_eq!(values(&second, EV_ABS, ABS_X), vec![16384]);
-        assert_eq!(values(&second, EV_ABS, ABS_Y), vec![POINTER]);
-        let first = Pointer::position(&two, 0, 0.5, 1.0);
-        assert_eq!(values(&first, EV_ABS, ABS_X), vec![8192]);
-        assert_eq!(values(&first, EV_ABS, ABS_Y), vec![32768]);
+    fn axes(events: &[InputEvent]) -> (i32, i32) {
+        (
+            values(events, EV_ABS, ABS_X)[0],
+            values(events, EV_ABS, ABS_Y)[0],
+        )
+    }
+
+    #[test]
+    fn an_output_is_its_display_by_its_model() {
+        assert_eq!(display_named("dev 0"), Some(0));
+        assert_eq!(display_named("a-long-gues 15"), Some(15));
+        assert_eq!(display_named("dev"), None);
+        assert_eq!(display_named("Color LCD"), None);
+    }
+
+    #[test]
+    fn one_display_spans_the_axes_with_or_without_its_output() {
+        for layout in [vec![], vec![output(0, 0, 0, 1512, 982)]] {
+            let centre = Pointer::position(&layout, 0, 0.5, 0.5);
+            assert_eq!(axes(&centre), (32768, 32768));
+            assert_eq!(centre[2].kind, EV_SYN);
+            assert_eq!(
+                axes(&Pointer::position(&layout, 0, 1.0, 1.0)),
+                (POINTER, POINTER)
+            );
+        }
+    }
+
+    #[test]
+    fn the_pointer_is_placed_by_its_output_in_the_layout() {
+        // Display 1 left of display 0, at another scale, its top 200 lower: the box is
+        // 2000x1000 logical pixels from -1000,0.
+        let layout = [
+            output(0, 0, 0, 1000, 1000),
+            output(1, -1000, 200, 1000, 500),
+        ];
+        // Display 1's top left is the box's left, a fifth of the way down.
+        assert_eq!(axes(&Pointer::position(&layout, 1, 0.0, 0.0)), (0, 13107));
+        // Display 0's centre is three quarters across, halfway down.
+        assert_eq!(
+            axes(&Pointer::position(&layout, 0, 0.5, 0.5)),
+            (49152, 32768)
+        );
+        // A display the layout does not have spans the axes.
+        assert_eq!(
+            axes(&Pointer::position(&layout, 2, 0.25, 0.25)),
+            (16384, 16384)
+        );
     }
 
     #[test]
@@ -325,5 +394,48 @@ mod tests {
         let mut pointer = Pointer::default();
         pointer.wheel(0.0, 0.5);
         assert_eq!(values(&pointer.wheel(0.0, 0.5), EV_REL, REL_WHEEL), vec![1]);
+    }
+
+    fn layout() -> impl Strategy<Value = Vec<Output>> {
+        proptest::collection::vec(
+            (-4000i32..4000, -4000i32..4000, 1u32..4000, 1u32..4000),
+            1..5,
+        )
+        .prop_map(|places| {
+            places
+                .into_iter()
+                .enumerate()
+                .map(|(display, (x, y, width, height))| output(display, x, y, width, height))
+                .collect()
+        })
+    }
+
+    proptest! {
+        /// A point of a display is where the compositor maps the axes over its layout's bounding
+        /// box: on that display's output, to within a unit of the axes.
+        #[test]
+        fn a_point_lands_on_its_display_s_output(
+            layout in layout(),
+            pick in any::<prop::sample::Index>(),
+            x in 0.0f64..=1.0,
+            y in 0.0f64..=1.0,
+        ) {
+            let output = layout[pick.index(layout.len())];
+            let (ax, ay) = axes(&Pointer::position(&layout, output.display, x, y));
+            let left = layout.iter().map(|o| o.x).min().unwrap();
+            let top = layout.iter().map(|o| o.y).min().unwrap();
+            let right = layout.iter().map(|o| i64::from(o.x) + i64::from(o.width)).max().unwrap();
+            let bottom = layout.iter().map(|o| i64::from(o.y) + i64::from(o.height)).max().unwrap();
+            let units = f64::from(POINTER) + 1.0;
+            // The compositor's mapping of an axis value to the layout, as libinput's.
+            let at = |value: i32, low: i32, span: i64| f64::from(low) + f64::from(value) * span as f64 / units;
+            let (px, py) = (at(ax, left, right - i64::from(left)), at(ay, top, bottom - i64::from(top)));
+            let slack = |span: i64| span as f64 / units + 1e-6;
+            let (sx, sy) = (slack(right - i64::from(left)), slack(bottom - i64::from(top)));
+            prop_assert!(px >= f64::from(output.x) - sx);
+            prop_assert!(px <= f64::from(output.x) + f64::from(output.width) + sx);
+            prop_assert!(py >= f64::from(output.y) - sy);
+            prop_assert!(py <= f64::from(output.y) + f64::from(output.height) + sy);
+        }
     }
 }

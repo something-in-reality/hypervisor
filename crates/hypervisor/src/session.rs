@@ -1,8 +1,10 @@
-//! The guest session's clipboard on the Mac: the pasteboard joined to the session agent's
-//! connection (`hypervisor_core::clipboard`, vsock port 1026).
+//! The guest's session on the Mac: the session agent's connection (`hypervisor_core::clipboard`,
+//! vsock port 1026), which joins the pasteboard to the guest's clipboard and reports where the
+//! guest's compositor lays out its displays.
 //!
 //! The guest's selection is copied to the pasteboard as soon as the agent offers it; the
-//! pasteboard's contents go to the guest when a guest client pastes them.
+//! pasteboard's contents go to the guest when a guest client pastes them. Without the pasteboard
+//! (a scratch app, or outside the login session) the clipboard is off and the layout still comes.
 
 use std::fs::File;
 use std::os::fd::AsFd;
@@ -10,11 +12,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use hypervisor_core::clipboard::{self, COPIES, PNG, Peer, Served, TEXT, URI_LIST};
+use hypervisor_core::input::Output;
 use vz::Machine;
 use vz::pasteboard::{Contents, Kind, Pasteboard};
 
 /// The pasteboard and the session agent's connection, when there is one.
-pub struct Clipboard {
+pub struct Session {
     mac: Arc<Mac>,
     /// Ends the connection when dropped.
     connection: Option<vz::Connection>,
@@ -23,7 +26,10 @@ pub struct Clipboard {
 /// The Mac's side, as the guest reaches it.
 struct Mac {
     this: Weak<Mac>,
-    pasteboard: Pasteboard,
+    /// The pasteboard; none while the clipboard is off.
+    pasteboard: Option<Pasteboard>,
+    /// Takes the guest's layout of its displays.
+    outputs: Box<dyn Fn(Vec<Output>) + Send + Sync>,
     peer: Mutex<Option<Arc<Peer>>>,
     /// The files the last `text/uri-list` given to the guest named.
     served: Served,
@@ -42,32 +48,43 @@ fn mime(kind: Kind) -> &'static str {
     }
 }
 
-impl Clipboard {
-    /// Watches the general pasteboard; `None` outside the login session, which has the
-    /// pasteboard.
-    pub fn new(home: &Path) -> Option<Clipboard> {
+impl Session {
+    /// The session, its clipboard on the general pasteboard when `clipboard` asks for it and the
+    /// process is in the login session, which has the pasteboard. `outputs` takes the guest's
+    /// layout of its displays whenever the guest reports it.
+    pub fn new(
+        home: &Path,
+        clipboard: bool,
+        outputs: impl Fn(Vec<Output>) + Send + Sync + 'static,
+    ) -> Session {
         let owner = Arc::new(OnceLock::<Weak<Mac>>::new());
-        let pasteboard = Pasteboard::open({
-            let owner = Arc::clone(&owner);
-            move |kinds| {
-                if let Some(mac) = owner.get().and_then(Weak::upgrade) {
-                    mac.offer(&kinds);
-                }
-            }
-        })?;
+        let pasteboard = clipboard
+            .then(|| {
+                let owner = Arc::clone(&owner);
+                Pasteboard::open(move |kinds| {
+                    if let Some(mac) = owner.get().and_then(Weak::upgrade) {
+                        mac.offer(&kinds);
+                    }
+                })
+            })
+            .flatten();
+        if clipboard && pasteboard.is_none() {
+            eprintln!("no pasteboard outside the login session: the clipboard is off");
+        }
         let mac = Arc::new_cyclic(|this| Mac {
             this: this.clone(),
             pasteboard,
+            outputs: Box::new(outputs),
             peer: Mutex::new(None),
             served: Served::default(),
             copies: home.join(COPIES),
             copying: Mutex::new(()),
         });
         let _ = owner.set(Arc::downgrade(&mac));
-        Some(Clipboard {
+        Session {
             mac,
             connection: None,
-        })
+        }
     }
 
     /// Connects to the session agent when there is no connection, and offers it the pasteboard.
@@ -78,7 +95,7 @@ impl Clipboard {
             return;
         }
         if self.connection.take().is_some() {
-            eprintln!("the guest session's clipboard is disconnected");
+            eprintln!("the guest's session is disconnected");
         }
         let Ok(connection) = machine.connect(clipboard::PORT) else {
             return;
@@ -92,10 +109,14 @@ impl Clipboard {
         let peer = clipboard::connect(File::from(reader), File::from(writer), self.mac.clone());
         *self.mac.peer.lock().unwrap() = Some(peer);
         self.connection = Some(connection);
-        eprintln!("the guest session's clipboard is connected");
+        eprintln!("the guest's session is connected");
         // Off the tick: the pasteboard's thread may be waiting for the owner to allow a paste.
         let mac = Arc::clone(&self.mac);
-        std::thread::spawn(move || mac.offer(&mac.pasteboard.kinds()));
+        std::thread::spawn(move || {
+            if let Some(pasteboard) = &mac.pasteboard {
+                mac.offer(&pasteboard.kinds());
+            }
+        });
     }
 }
 
@@ -116,7 +137,7 @@ impl Mac {
     /// Copies the guest's selection to the pasteboard: its text, its PNG image, and its files,
     /// each at the same path when the Mac has a file there, else copied.
     fn copy(&self, types: &[String]) -> std::io::Result<()> {
-        let Some(peer) = self.peer() else {
+        let (Some(peer), Some(pasteboard)) = (self.peer(), &self.pasteboard) else {
             return Ok(());
         };
         let _copying = self.copying.lock().unwrap();
@@ -133,7 +154,7 @@ impl Mac {
             contents.files = clipboard::localize(&peer, &paths, &self.copies);
         }
         if contents != Contents::default() {
-            self.pasteboard.write(contents);
+            pasteboard.write(contents);
         }
         Ok(())
     }
@@ -152,24 +173,27 @@ impl clipboard::Clipboard for Mac {
     }
 
     fn data(&self, mime: &str) -> Option<Vec<u8>> {
+        let pasteboard = self.pasteboard.as_ref()?;
         match mime {
             URI_LIST => {
-                let files = self.pasteboard.read(Kind::Files).files;
+                let files = pasteboard.read(Kind::Files).files;
                 let list = clipboard::uri_list(&files);
                 self.served.name(files);
                 Some(list)
             }
-            PNG => self.pasteboard.read(Kind::Png).png,
-            _ if clipboard::text_type(&[mime.to_owned()]).is_some() => self
-                .pasteboard
-                .read(Kind::Text)
-                .text
-                .map(String::into_bytes),
+            PNG => pasteboard.read(Kind::Png).png,
+            _ if clipboard::text_type(&[mime.to_owned()]).is_some() => {
+                pasteboard.read(Kind::Text).text.map(String::into_bytes)
+            }
             _ => None,
         }
     }
 
     fn file(&self, path: &Path) -> Option<File> {
         self.served.open(path)
+    }
+
+    fn outputs(&self, outputs: Vec<Output>) {
+        (self.outputs)(outputs);
     }
 }

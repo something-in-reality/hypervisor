@@ -13,8 +13,6 @@ use hypervisor_core::plan::Plan;
 use control::{Display, Displayed};
 
 mod agent;
-#[cfg(target_os = "macos")]
-mod clipboard;
 mod connect;
 mod console;
 mod control;
@@ -23,6 +21,8 @@ mod home;
 mod reconcile;
 #[cfg(target_os = "macos")]
 mod run;
+#[cfg(target_os = "macos")]
+mod session;
 mod stop;
 mod ticker;
 

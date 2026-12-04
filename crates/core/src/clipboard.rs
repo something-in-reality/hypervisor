@@ -1,9 +1,11 @@
-//! The clipboard between the Mac and a guest's Wayland session, over one vsock connection.
+//! The clipboard between the Mac and a guest's Wayland session, over one vsock connection, which
+//! also carries the session's outputs to the Mac.
 //!
 //! The hypervisor connects to the guest's vsock port `PORT`, where the session's agent listens.
 //! Both sides send the same messages, one JSON object per line; `Data` is followed by its bytes.
 //! A side tells the other when its clipboard changes (`Offer`), and the other asks for the data it
-//! needs (`Want`, `File`). Each side answers the other's requests in order.
+//! needs (`Want`, `File`). Each side answers the other's requests in order. The guest's side
+//! tells the Mac's where its compositor lays out the displays (`Outputs`), whenever that changes.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -14,6 +16,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use serde::{Deserialize, Serialize};
+
+use crate::input::Output;
 
 /// The session agent's vsock port in the guest.
 pub const PORT: u32 = 1026;
@@ -44,6 +48,8 @@ pub enum Message {
     Data { length: u64 },
     /// Answers a request the receiver cannot meet.
     Unavailable,
+    /// The guest's displays' outputs in its compositor's layout, every one that has its place.
+    Outputs { outputs: Vec<Output> },
 }
 
 /// One side's clipboard, as the other side reaches it.
@@ -55,6 +61,8 @@ pub trait Clipboard: Send + Sync + 'static {
     fn data(&self, mime: &str) -> Option<Vec<u8>>;
     /// A file this side's clipboard names, opened for reading.
     fn file(&self, path: &Path) -> Option<File>;
+    /// The other side's outputs, as the guest's side sends them; called on the reader thread.
+    fn outputs(&self, _outputs: Vec<Output>) {}
 }
 
 /// A chunk of an answer; an empty chunk ends it.
@@ -128,6 +136,12 @@ impl Peer {
         send(&mut writer.stream, &Message::Offer { types })
     }
 
+    /// Tells the other side where the guest's compositor lays out its displays.
+    pub fn outputs(&self, outputs: Vec<Output>) -> io::Result<()> {
+        let mut writer = self.writer.lock().unwrap();
+        send(&mut writer.stream, &Message::Outputs { outputs })
+    }
+
     /// The other side's clipboard in `mime`.
     pub fn want(&self, mime: &str) -> io::Result<Vec<u8>> {
         let mut data = Vec::new();
@@ -178,6 +192,7 @@ impl Peer {
             }
             match serde_json::from_str(&line)? {
                 Message::Offer { types } => clipboard.offered(types),
+                Message::Outputs { outputs } => clipboard.outputs(outputs),
                 request @ (Message::Want { .. } | Message::File { .. }) => {
                     // The answering thread ends only when a write failed; reading ends next.
                     let _ = requests.send(request);
@@ -366,11 +381,15 @@ mod tests {
         text: Vec<u8>,
         file: Option<(PathBuf, PathBuf)>,
         offers: Mutex<Vec<Vec<String>>>,
+        outputs: Mutex<Vec<Vec<Output>>>,
     }
 
     impl Clipboard for Fixed {
         fn offered(&self, types: Vec<String>) {
             self.offers.lock().unwrap().push(types);
+        }
+        fn outputs(&self, outputs: Vec<Output>) {
+            self.outputs.lock().unwrap().push(outputs);
         }
         fn data(&self, mime: &str) -> Option<Vec<u8>> {
             (mime == TEXT).then(|| self.text.clone())
@@ -386,6 +405,7 @@ mod tests {
             text: text.into(),
             file,
             offers: Mutex::new(Vec::new()),
+            outputs: Mutex::new(Vec::new()),
         })
     }
 
@@ -425,6 +445,22 @@ mod tests {
             *guest_side.offers.lock().unwrap(),
             [vec![TEXT.to_owned(), PNG.to_owned()]]
         );
+    }
+
+    #[test]
+    fn outputs_reach_the_mac() {
+        let mac_side = fixed("", None);
+        let (_mac, guest) = pair(Arc::clone(&mac_side), fixed("", None));
+        let outputs = vec![Output {
+            display: 1,
+            x: -960,
+            y: 0,
+            width: 960,
+            height: 600,
+        }];
+        guest.outputs(outputs.clone()).unwrap();
+        guest.want(TEXT).unwrap();
+        assert_eq!(*mac_side.outputs.lock().unwrap(), [outputs]);
     }
 
     #[test]
@@ -536,6 +572,7 @@ mod tests {
                 text: data.clone(),
                 file: None,
                 offers: Mutex::new(Vec::new()),
+                outputs: Mutex::new(Vec::new()),
             });
             let (_mac, guest) = pair(mac, fixed("", None));
             prop_assert!(guest.want(TEXT).unwrap() == data);
