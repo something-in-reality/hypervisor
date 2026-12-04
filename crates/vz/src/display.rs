@@ -47,6 +47,8 @@ use window::{DisplayWindow, WindowDelegate, cover, display, screen_number};
 pub struct Screens(Arc<Shared>);
 
 struct Shared {
+    /// The guest's name.
+    guest: String,
     screens: Vec<Screen>,
     /// Takes the windows' input events for the guest.
     input: Mutex<Option<mpsc::Sender<Vec<InputEvent>>>>,
@@ -77,6 +79,11 @@ fn wall(time: f64) -> f64 {
 }
 
 impl Screens {
+    /// The guest's name.
+    pub fn guest(&self) -> &str {
+        &self.0.guest
+    }
+
     /// The number of displays.
     pub fn count(&self) -> usize {
         self.0.screens.len()
@@ -271,6 +278,7 @@ pub fn run<T: Send + 'static>(
         windows.push(window);
     }
     let shared = Screens(Arc::new(Shared {
+        guest: title.to_owned(),
         screens,
         input: Mutex::new(None),
     }));

@@ -50,7 +50,7 @@ type Pending = Arc<OnQueue<RefCell<Fences<(Taken, Vec<u8>)>>>>;
 enum Answer {
     /// A request's answer, for its element.
     Request(Taken, Reply),
-    /// A new configuration space: a display's new size.
+    /// A new configuration space: a display plugged in, its new mode, or unplugged.
     Config(Vec<u8>),
     /// A reset's first half: the blobs to unmap from the host-visible region, each by offset
     /// and size. The sender is dropped once every one is unmapped.
@@ -65,8 +65,8 @@ enum Job {
     Device(Retained<VZCustomVirtioDevice>),
     /// A request, and the element its answer goes to.
     Request(Vec<u8>, Taken),
-    /// A display's new size.
-    Resize(usize, Display),
+    /// A display plugged in or its new mode (`Some`), or unplugged (`None`).
+    Display(usize, Option<Display>),
     /// The driver reset the device.
     Reset,
 }
@@ -158,14 +158,15 @@ impl log::Log for RendererLog {
 }
 
 impl GpuDevice {
-    /// The device with one scanout per display of `screens`; `None` without displays.
+    /// The device with a display plugged in for each of `screens`; `None` without displays.
     pub(crate) fn new(screens: Option<Screens>) -> Result<Option<Retained<Self>>, Error> {
         let Some(screens) = screens else {
             return Ok(None);
         };
-        let displays = (0..screens.count())
+        let displays: Vec<Display> = (0..screens.count())
             .map(|index| screens.size(index))
             .collect();
+        let guest = screens.guest().to_owned();
         // virglrenderer's proxy reports its failures, a dead worker's among them, at info.
         if log::set_logger(&RendererLog).is_ok() {
             log::set_max_level(log::LevelFilter::Info);
@@ -207,13 +208,16 @@ impl GpuDevice {
         let (made, configured) = mpsc::channel();
         let (replies, answered) = mpsc::channel::<OnQueue<Answer>>();
         crate::qos::interactive("hypervisor-gpu", move || {
-            let gpu = match Venus::new(on_fence) {
-                Ok(venus) => Gpu::new(venus, displays, present, cursor),
+            let mut gpu = match Venus::new(on_fence) {
+                Ok(venus) => Gpu::new(venus, &guest, present, cursor),
                 Err(error) => {
                     let _ = made.send(Err(error.to_string()));
                     return;
                 }
             };
+            for (index, display) in displays.into_iter().enumerate() {
+                gpu.display(index, Some(display));
+            }
             let _ = made.send(Ok(gpu.config()));
             render(gpu, received, replies);
         })
@@ -269,7 +273,7 @@ impl GpuDevice {
             let (device, queue) = (Arc::clone(&device), this.ivars().queue.clone());
             screens.on_resize(index, move |size| {
                 let device = Arc::clone(&device);
-                queue.exec_async(move || device.0.job(Job::Resize(index, size)));
+                queue.exec_async(move || device.0.job(Job::Display(index, Some(size))));
             });
         }
         Ok(Some(this))
@@ -393,7 +397,8 @@ impl GpuDevice {
         }
     }
 
-    /// Tells the guest of a new configuration space: a display's new size.
+    /// Tells the guest of a new configuration space: a display plugged in, its new mode, or
+    /// unplugged.
     fn reconfigure(&self, config: &[u8]) {
         let Some(device) = &*self.ivars().device.borrow() else {
             return;
@@ -404,7 +409,7 @@ impl GpuDevice {
         );
         let handler = RcBlock::new(|error: *mut NSError| {
             if let Some(error) = unsafe { error.as_ref() } {
-                eprintln!("gpu: display size: {}", crate::message(error));
+                eprintln!("gpu: display change: {}", crate::message(error));
             }
         });
         unsafe { device.updateDeviceSpecificConfiguration_completionHandler(&specific, &handler) };
@@ -491,16 +496,25 @@ fn render(
                 eprintln!("gpu: reset by the driver");
                 Answer::Reset
             }
-            Job::Resize(index, size) => {
-                eprintln!(
-                    "gpu: display {index} {}x{}, {}x{} mm, {} Hz",
-                    size.pixels.0,
-                    size.pixels.1,
-                    size.millimetres.0,
-                    size.millimetres.1,
-                    size.refresh
-                );
-                Answer::Config(gpu.resize(index, size))
+            Job::Display(index, display) => {
+                match display {
+                    Some(mode) => eprintln!(
+                        "gpu: display {index} {}x{}, {}x{} mm, {} Hz",
+                        mode.pixels.0,
+                        mode.pixels.1,
+                        mode.millimetres.0,
+                        mode.millimetres.1,
+                        mode.refresh
+                    ),
+                    None => eprintln!("gpu: display {index} unplugged"),
+                }
+                match gpu.display(index, display) {
+                    Some(config) => Answer::Config(config),
+                    None => {
+                        eprintln!("gpu: display {index}: no such scanout");
+                        continue;
+                    }
+                }
             }
         };
         if answers.send(OnQueue(answer)).is_err() {

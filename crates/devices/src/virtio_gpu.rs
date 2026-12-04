@@ -479,7 +479,7 @@ mod tests {
         );
         assert_eq!((e[21], e[22], e[126], e[128]), (30, 19, 1, DISPLAYID));
         assert_eq!(&e[72..90], b"\0\0\0\xfc\0dev 1\n       ");
-        assert_eq!(&e[90..108], b"\0\0\0\xff\01\n           ");
+        assert_eq!(&e[90..108], b"\0\0\0\xff\x001\n           ");
         assert_eq!(&e[12..16], &[1, 0, 0, 0]);
         // 3024 and 1964 less one, and the pixel clock: 3184 × 2004 × 120 Hz in 10 kHz units.
         let t = &e[136..156];

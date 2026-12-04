@@ -988,6 +988,7 @@ fn transfer<P: Pixels>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zerocopy::FromBytes;
 
     /// Guest RAM of `size` bytes at address 0, byte `i` holding `i as u8`.
     struct Ram(Vec<u8>);
@@ -1210,7 +1211,9 @@ mod tests {
         let (mut gpu, _) = unplugged(Recorded::default());
         let config = gpu.config();
         assert_eq!(
-            super::config::read_from_bytes(&config).unwrap().num_scanouts,
+            super::config::read_from_bytes(&config)
+                .unwrap()
+                .num_scanouts,
             16
         );
         let off: Vec<Read> = (0..MAX_SCANOUTS).map(|_| OFF).collect();
@@ -1221,7 +1224,10 @@ mod tests {
             refresh: 120,
         };
         let plugged = gpu.display(3, Some(large)).unwrap();
-        assert_eq!(read(&mut gpu, &plugged), (EVENT_DISPLAY, on(3, (3600, 2338))));
+        assert_eq!(
+            read(&mut gpu, &plugged),
+            (EVENT_DISPLAY, on(3, (3600, 2338)))
+        );
         // The driver writes the event to `events_clear` once it has read the displays.
         gpu.clear(EVENT_DISPLAY);
         let cleared = gpu.config();
