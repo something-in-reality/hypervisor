@@ -704,8 +704,15 @@ fn rate(
     let software = still(&[work, "still", "software"])?;
     shell(&[work])?;
     std::thread::sleep(START);
-    let (seconds, record) = guest.window(WINDOW)?;
-    let window = rate::window(seconds, &record);
+    let measured = guest.window(WINDOW)?;
+    let window = rate::window(measured.seconds, &measured.record);
+    let mac = rate::mac(
+        measured.seconds,
+        measured.pid,
+        measured.load,
+        &measured.before,
+        &measured.after,
+    );
     let (Some(device), Some(software)) = (still(&[work, "still"])?, software) else {
         return Ok(Outcome::new(
             check,
@@ -758,7 +765,14 @@ fn rate(
         check: check.to_owned(),
         verdict,
         detail,
-        speed: Some(window.to_string()),
+        speed: Some(if mac.loaded() {
+            format!(
+                "measured under load, the rest of the Mac above {} CPUs: {window}; {mac}",
+                rate::LOADED
+            )
+        } else {
+            format!("{window}; {mac}")
+        }),
     })
 }
 

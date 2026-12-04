@@ -356,7 +356,14 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
     printing numbers (`terminal`). Its speed is the frames the presenter showed (`shown` events
     of `HYPERVISOR_RECORD`) in 5 s of the Mac's clock, begun 2 s after the page's title says it
     has drawn 60 frames (2 s after the terminal's window opens), with the frames the guest
-    flushed and the longest gap between two shown. Its verdict is its still picture (`#still`, the same
+    flushed, the refreshes that presented no frame (a 25 ms interval misses two), and the 99th
+    percentile of the intervals between frames shown (the longest is printed beside it: one
+    late frame sets it, to a whole number of refreshes). With it are the Mac's one-minute load
+    average and the CPUs busy over the window (two listings of `ps`): the test guest's (its
+    hypervisor, render server and workers, and its virtual machine's process) and the rest of
+    the Mac's. A rate measured while the rest kept more than 2 CPUs busy (`rate::LOADED`) says
+    `measured under load`: another guest's build takes the CPUs and the GPU's clock the rate
+    depends on, and the row's verdict does not change. Its verdict is its still picture (`#still`, the same
     page held at one frame) on zink and Venus against the same picture drawn on the CPU, taken
     first (WebRender's software renderer presenting shared memory, WebGL on llvmpipe; foot draws
     on the CPU either way), under its bound in `guest/rates.list`: glyph edges for `text`, edge

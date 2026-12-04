@@ -16,6 +16,21 @@ use std::time::{Duration, Instant};
 /// within it is at most 104 bytes.
 pub const MAC: &str = "/tmp/gt";
 
+/// The line between the parts of [`Guest::window`]'s answer.
+const SPLIT: &str = "--- gputest ---";
+
+/// A window of the presenter's recording: its seconds on the Mac's clock and its lines, the test
+/// guest's hypervisor, the Mac's one-minute load average at its end, and the Mac's processes
+/// (`ps -A -o pid=,ppid=,etime=,time=,comm=`) at its start and end.
+pub struct Measured {
+    pub seconds: f64,
+    pub record: String,
+    pub pid: u32,
+    pub load: f64,
+    pub before: String,
+    pub after: String,
+}
+
 /// Seconds a test guest lives at most from its start: the Mac stops it then, also when the
 /// session that started it is gone.
 pub const LIMIT: u64 = 300;
@@ -287,19 +302,30 @@ impl Guest {
     }
 
     /// What the presenter recorded (`HYPERVISOR_RECORD`, a line an event) over `seconds` of the
-    /// Mac's clock: the seconds measured between the two reads of the record, and the lines written
-    /// between them.
-    pub fn window(&self, seconds: f64) -> Result<(f64, String), Error> {
+    /// Mac's clock, and what the Mac ran meanwhile.
+    pub fn window(&self, seconds: f64) -> Result<Measured, Error> {
         let lines = mac(&format!(
-            "f={MAC}/record; now() {{ perl -MTime::HiRes=time -e 'printf \"%.6f\", time'; }}; a=$(wc -l < $f); t0=$(now); sleep {seconds}; b=$(wc -l < $f); t1=$(now); echo \"$t0 $t1\"; sed -n \"$((a + 1)),${{b}}p\" $f"
+            "f={MAC}/record; now() {{ perl -MTime::HiRes=time -e 'printf \"%.6f\", time'; }}; ps1() {{ ps -A -o pid=,ppid=,etime=,time=,comm=; }}; p0=$(ps1); a=$(wc -l < $f); t0=$(now); sleep {seconds}; b=$(wc -l < $f); t1=$(now); p1=$(ps1); echo \"$t0 $t1 $(cat {MAC}/pid) $(sysctl -n vm.loadavg | tr -d '{{}}')\"; printf '%s\\n' \"$p0\" '{SPLIT}' \"$p1\" '{SPLIT}'; sed -n \"$((a + 1)),${{b}}p\" $f"
         ))?;
         let lines = String::from_utf8_lossy(&lines).into_owned();
-        let (times, record) = lines.split_once('\n').unwrap_or((&lines, ""));
-        let measured = times
-            .split_once(' ')
-            .and_then(|(t0, t1)| Some(t1.parse::<f64>().ok()? - t0.parse::<f64>().ok()?))
-            .ok_or_else(|| Error::NoWindow(times.to_owned()))?;
-        Ok((measured, record.to_owned()))
+        let parts = lines.split_once('\n').and_then(|(head, rest)| {
+            let mut head = head.split_whitespace();
+            let t0: f64 = head.next()?.parse().ok()?;
+            let t1: f64 = head.next()?.parse().ok()?;
+            let pid = head.next()?.parse().ok()?;
+            let load = head.next()?.parse().ok()?;
+            let (before, rest) = rest.split_once(SPLIT)?;
+            let (after, record) = rest.split_once(SPLIT)?;
+            Some(Measured {
+                seconds: t1 - t0,
+                record: record.trim_start_matches('\n').to_owned(),
+                pid,
+                load,
+                before: before.to_owned(),
+                after: after.to_owned(),
+            })
+        });
+        parts.ok_or_else(|| Error::NoWindow(lines.lines().next().unwrap_or_default().to_owned()))
     }
 
     /// Stops the guest, unless it is to be kept for the next run.
