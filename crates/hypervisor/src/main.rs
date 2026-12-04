@@ -35,7 +35,7 @@ enum Command {
     Plan { configuration: PathBuf },
     /// Print the running guests, each with its open displays.
     List,
-    /// Open a display of a running guest in a window, close one, or list the open ones.
+    /// Open a display of a running guest in a window, or close one.
     Display {
         guest: String,
         #[command(subcommand)]
@@ -60,8 +60,6 @@ enum Action {
     Open,
     /// Close display `display`, as its window's close button does.
     Close { display: usize },
-    /// Print each open display: its number, its size in pixels, its refresh rate and its screen.
-    List,
 }
 
 /// Why a command failed. `main` prints the error and its sources (`chain`), so no message
@@ -151,12 +149,11 @@ fn list() -> Result<ExitCode, Error> {
 }
 
 /// `hypervisor display`: asks the running guest `name` for `action`, and prints the display it
-/// opened or the open ones.
+/// opened.
 fn display(name: String, action: Action) -> Result<ExitCode, Error> {
     let request = match action {
         Action::Open => Display::Open,
         Action::Close { display } => Display::Close { display },
-        Action::List => Display::List,
     };
     match control::display(&socket(&name)?, request) {
         None => Err(Error::Stopped(name)),
@@ -165,17 +162,7 @@ fn display(name: String, action: Action) -> Result<ExitCode, Error> {
             println!("{display}");
             Ok(ExitCode::SUCCESS)
         }
-        Some(Displayed::Closed) => Ok(ExitCode::SUCCESS),
-        Some(Displayed::Open(open)) => {
-            for open in open {
-                let (width, height) = open.pixels;
-                println!(
-                    "{} {width}x{height} {} Hz {}",
-                    open.display, open.refresh, open.screen
-                );
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+        Some(Displayed::Closed | Displayed::Open(_)) => Ok(ExitCode::SUCCESS),
     }
 }
 

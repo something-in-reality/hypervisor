@@ -138,10 +138,10 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   caller of the same.
 - **`hypervisor list`** prints a line per running guest: its name, then its open displays'
   numbers.
-- **`hypervisor display <guest> [open | close <n> | list]`**, `open` by default: `open` opens the
-  lowest display that is off in a new window and prints its number; `close <n>` closes one;
-  `list` prints a line per open display, `<n> <width>x<height> <hz> Hz <screen>`. A request the
-  guest cannot meet (`every display is open`, `display <n> is not open`) fails with one line.
+- **`hypervisor display <guest> [open | close <n>]`**, `open` by default: `open` opens the
+  lowest display that is off in a new window and prints its number; `close <n>` closes one. A
+  request the guest cannot meet (`every display is open`, `display <n> is not open`) fails with
+  one line.
 - **The launchd agent**, one per guest, in the owner's login session (`gui/<uid>`, where
   windows, sound and permission prompts live): `ProgramArguments`
   `~/Applications/Hypervisor.app/Contents/MacOS/hypervisor run <file>`, `RunAtLoad`,

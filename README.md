@@ -49,7 +49,7 @@ path = "/Users/dyl/Downloads"
 hypervisor run work.toml       # run the guest; the launchd agent's command. Re-reads the file on change.
 hypervisor plan work.toml      # for a candidate file: per property, live, at restart, or refused
 hypervisor list                # the running guests and their open displays
-hypervisor display work        # open a display in a new window; also `close <n>`, `list`
+hypervisor display work        # open a display in a new window; also `close <n>`
 hypervisor console work        # the guest's serial console; Control-] detaches
 hypervisor connect work        # join standard input and output to the guest's sshd
 ```
