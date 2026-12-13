@@ -40,6 +40,10 @@
       # The guest side: sshd, the home export and the agent, each on virtio-vsock.
       nixosModules.guest = import ./nix/guest.nix self;
 
+      # The Mac's side, for nix-darwin: the app, `hypervisor` on the PATH, and the one agent that
+      # runs every guest of a directory.
+      darwinModules.host = import ./nix/host.nix self;
+
       # Scratch guests for short runs on the Mac, headless, with a desktop and for GPU tests;
       # `config.system.build.image` is each one's raw disk image.
       nixosConfigurations = lib.genAttrs [ "scratch" "scratch-display" "gputest" ] (
