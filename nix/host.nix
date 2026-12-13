@@ -1,11 +1,12 @@
 # The Mac's side, for nix-darwin: Hypervisor.app installed and signed at each activation,
-# `hypervisor` on the PATH, and one launchd agent of the primary user that runs every guest of
-# `hypervisor.guests` (`hypervisor guests <directory>`).
+# `hypervisor` on the PATH, and one launchd agent of the primary user, `hypervisor run`, that runs
+# every guest of the hypervisor's directory, ~/Library/Application Support/hypervisor.
 #
-# The agent starts once the directory exists and runs until it is stopped: a guest whose file and
-# disk appear there is booted, one that stops is booted again, one whose file or disk goes is
-# stopped. Who writes the directory, and its permissions, are the caller's: the primary user must
-# be able to list it and read and write each guest's file and directory.
+# A guest is made by writing `<name>.toml` and `<name>/disk.raw` there, and deleted by removing
+# either: the agent boots a guest whose file and disk appear, boots again one that stops, and stops
+# one whose file or disk goes. Whatever writes them may be root: the directory's one inherited
+# entry gives the primary user, who runs the hypervisor, what it needs of each file and directory
+# written there.
 self:
 {
   config,
@@ -14,36 +15,45 @@ self:
   ...
 }:
 let
-  cfg = config.hypervisor;
   user = config.system.primaryUser;
   home = config.system.primaryUserHome;
   packages = self.packages.${pkgs.stdenv.hostPlatform.system};
   program = "${home}/Applications/Hypervisor.app/Contents/MacOS/hypervisor";
+  # `config::directory` in the hypervisor.
+  directory = "${home}/Library/Application Support/hypervisor";
+  access = lib.concatStringsSep "," [
+    "list"
+    "search"
+    "add_file"
+    "add_subdirectory"
+    "delete_child"
+    "read"
+    "write"
+    "append"
+    "delete"
+    "readattr"
+    "writeattr"
+    "readextattr"
+    "writeextattr"
+    "readsecurity"
+    "file_inherit"
+    "directory_inherit"
+  ];
 in
 {
-  options.hypervisor = {
-    guests = lib.mkOption {
-      type = lib.types.str;
-      example = "/Library/Application Support/locket/guests";
-      description = "The directory whose guests the agent runs: each `<name>.toml` whose `<name>/disk.raw` exists.";
-    };
-    log = lib.mkOption {
-      type = lib.types.str;
-      default = "${home}/Library/Logs/hypervisor.log";
-      defaultText = lib.literalExpression ''"''${config.system.primaryUserHome}/Library/Logs/hypervisor.log"'';
-      description = "The agent's log, every guest's lines among it as `<name>: <line>`. Outside the guests' directory, which the agent's start does not wait on.";
-    };
-  };
-
   config = {
     environment.systemPackages = [
       (pkgs.writeShellScriptBin "hypervisor" ''exec ${lib.escapeShellArg program} "$@"'')
     ];
 
-    # As the primary user, who holds the signing identity; it does nothing when this build is
-    # installed already.
+    # As the primary user, who holds the signing identity, in the directory the install makes; it
+    # does nothing when this build is installed already. Then the directory's one entry, which
+    # each file and directory written there inherits.
     system.activationScripts.extraActivation.text = ''
       /usr/bin/sudo --user=${lib.escapeShellArg user} --set-home -- ${lib.getExe packages.hypervisor-install} > /dev/null
+      /usr/bin/sudo --user=${lib.escapeShellArg user} -- /bin/mkdir -p -m 0700 ${lib.escapeShellArg directory}
+      /bin/chmod -N ${lib.escapeShellArg directory}
+      /bin/chmod +a ${lib.escapeShellArg "user:${user} allow ${access}"} ${lib.escapeShellArg directory}
     '';
 
     # In the primary user's login session, where windows, sound and permission prompts live.
@@ -52,15 +62,15 @@ in
     launchd.user.agents.hypervisor.serviceConfig = {
       ProgramArguments = [
         program
-        "guests"
-        cfg.guests
+        "run"
       ];
-      KeepAlive.PathState.${cfg.guests} = true;
+      KeepAlive.PathState.${directory} = true;
       # launchd's longest wait from SIGTERM to SIGKILL; every guest stops within 50 s, together.
       ExitTimeOut = 60;
       # Without a process type launchd throttles the agent's CPU and I/O, and its guests'.
       ProcessType = "Interactive";
-      StandardErrorPath = cfg.log;
+      # Every guest's lines among it, as `<name>: <line>`.
+      StandardErrorPath = "${home}/Library/Logs/hypervisor.log";
     };
   };
 }

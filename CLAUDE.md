@@ -10,7 +10,7 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
 |---|---|---|
 | `core` | Configuration (`Config`, `Hardware`, the derivations), `plan` (live / at restart / refused), `memory` (the limit among peers), the agent `protocol`, `clipboard`'s connection, `input` mapping, `display` (the guest's mode on a screen, the frame mailbox, frame figures) | Linux and Mac |
 | `vz` | Everything that touches macOS: `Machine` over objc2-virtualization, the pasteboard, IOKit power, notifications, display windows and the custom GPU device | Mac |
-| `hypervisor` | The binary: `run` (one wait for a signal or the machine's stop, beside a 2 s tick on its own thread; also `plan`), `guests` (every guest of a directory, each a child `run`), `list`, `display`, `console`, `connect`; `stop` (a stop's sequence within 50 s), `agent` (the tick's exchange with the guest), `ticker` (the tick's thread), `control` (the socket), `home` (the mount), `forward`, `reconcile`, `session` (the session agent's connection) | Mac (its modules but `run` and `session` test on Linux) |
+| `hypervisor` | The binary: `run` (one wait for a signal or the machine's stop, beside a 2 s tick on its own thread; also `plan`), `guests` (`run` without a file: every guest of the hypervisor's directory, each a child `run`), `list`, `display`, `console`, `connect`; `stop` (a stop's sequence within 50 s), `agent` (the tick's exchange with the guest), `ticker` (the tick's thread), `control` (the socket), `home` (the mount), `forward`, `reconcile`, `session` (the session agent's connection) | Mac (its modules but `run` and `session` test on Linux) |
 | `agent` | The guest side: sync, clock, battery, notifications, uinput devices, the session's clipboard and outputs | Linux |
 | `gputest` | The GPU path's checks in a test guest on the Mac, run from dev (`cargo run --release -p gputest -- change`), one table; see "GPU tests" | Linux |
 | `devices` | The virtio-gpu device's state machine over a `gpu::Renderer`, tested with a recording one; `gpu::Venus` (feature `gpu`) is rutabaga and virglrenderer | Linux and Mac; `Venus` links on the Mac |
@@ -104,13 +104,21 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
 - **Flake outputs.** `packages.aarch64-darwin.hypervisor` is the unsigned bundle,
   `$out/Applications/Hypervisor.app`, never run from the store: macOS grants the virtualization
   entitlement to the signed copy. `packages.aarch64-darwin.hypervisor-install` installs and
-  signs it. `darwinModules.host` is the Mac's side (below), with the options `hypervisor.guests`
-  and `hypervisor.log`. `nixosModules.guest` is the guest's side, with the option
-  `hypervisor.home`; `packages.aarch64-linux.hypervisor-agent` is what it runs.
+  signs it. `darwinModules.host` is the Mac's side (below), without options.
+  `nixosModules.guest` is the guest's side, with the option `hypervisor.home`;
+  `packages.aarch64-linux.hypervisor-agent` is what it runs.
+- **The hypervisor's directory**, `~/Library/Application Support/hypervisor`
+  (`config::directory`), is where guests are made: `<name>.toml` and, by default, its directory
+  `<name>/`. Its own entries are `identity/` and `running/`, names no guest may take
+  (`config::RESERVED`).
 - **The Mac's module.** `darwinModules.host` (nix-darwin) runs `hypervisor-install` at each
   activation as `system.primaryUser`, puts `hypervisor` (the installed app's program) on the
-  PATH, and runs the one launchd agent below on `hypervisor.guests`, a directory the caller
-  makes and owns, logging to `hypervisor.log` (default `~/Library/Logs/hypervisor.log`).
+  PATH, and runs the one launchd agent below, logging to `~/Library/Logs/hypervisor.log`. Each
+  activation makes the hypervisor's directory (the user's, 0700) and gives it one inherited
+  entry, `user:<primaryUser> allow list,search,add_file,add_subdirectory,delete_child,read,
+  write,append,delete,readattr,writeattr,readextattr,writeextattr,readsecurity,file_inherit,
+  directory_inherit`, after removing any other: what root writes there (a guest's file, its
+  directory and disk) the user who runs the hypervisor can read and write.
 - **Install.** `hypervisor-install`, once per activation as the owner's user: it asks nothing
   and uses no keychain. It creates the signing identity when missing, in
   `~/Library/Application Support/hypervisor/identity/` (`key.pem` mode 0600, `cert.pem`; the
@@ -146,7 +154,7 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   ("Display").
 - **A running guest is named.** A running hypervisor links its control socket at
   `~/Library/Application Support/hypervisor/running/<name>`; `list`, `display`, `console` and
-  `connect` find a guest there by name, and fail with one line (``guest `<name>` does not run``) when it does not run. `run` and `plan` take the file. Each command is one request on
+  `connect` find a guest there by name, and fail with one line (``guest `<name>` does not run``) when it does not run. `run` (for one guest) and `plan` take the file. Each command is one request on
   the guest's socket, so anything else on the Mac (a shell alias, a launcher, a key binding) is a
   caller of the same.
 - **`hypervisor list`** prints a line per running guest: its name, then its open displays'
@@ -157,20 +165,21 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   one line.
 - **The launchd agent**, one per Mac, `org.nixos.hypervisor`, in the owner's login session
   (`gui/<uid>`, where windows, sound and permission prompts live): `ProgramArguments`
-  `~/Applications/Hypervisor.app/Contents/MacOS/hypervisor guests <directory>`,
-  `KeepAlive.PathState.<directory>` and no `RunAtLoad` (it starts once the directory exists),
+  `~/Applications/Hypervisor.app/Contents/MacOS/hypervisor run`,
+  `KeepAlive.PathState.<the hypervisor's directory>` and no `RunAtLoad` (it starts once the
+  directory exists),
   `ExitTimeOut = 60`, `ProcessType = Interactive` (without it launchd throttles the job and its
   children) and `StandardErrorPath`, which receives all logging, each guest's lines as
   `<name>: <line>`.
-- **`hypervisor guests <directory>`** runs each `<name>.toml` of the directory whose
-  `<name>/disk.raw` exists as a child `hypervisor run <directory>/<name>.toml`, one process per
+- **`hypervisor run`**, without a file, runs each `<name>.toml` of the hypervisor's directory
+  whose `<name>/disk.raw` exists as a child `hypervisor run <directory>/<name>.toml`, one process per
   guest, listing the directory each second: a disk that appears is a guest booted. A guest whose
   process ends (it powered itself off, or its run failed) is run again at once, unless its run
   lasted under 60 s: then it waits 10 s, doubling to 5 minutes, or until its file changes
   (`guests::Restarts`). A guest whose file or disk goes is sent SIGTERM, and SIGKILL after 55 s.
   SIGTERM stops every guest at once, so the agent ends within 50 s; `launchctl bootout` returns
   while the guests still shut down: their disks are free once the label is gone. The disk looked
-  for is `<directory>/<name>/disk.raw`, so a file run this way names that directory as its own.
+  for is `<name>/disk.raw` in the hypervisor's directory, the file's default `directory`.
   `hypervisor run <file>` stays the one-guest form.
 - **A stop and the next start** are the "Stop" invariant above: a stop powers the guest off and
   a start boots it.

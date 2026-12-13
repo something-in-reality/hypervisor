@@ -18,6 +18,9 @@ pub enum Error {
     Toml(#[from] toml::de::Error),
     #[error("invalid name `{0}`; use lowercase letters, digits and `-`")]
     Name(String),
+    /// A name the hypervisor's directory holds for itself (`RESERVED`).
+    #[error("the name `{0}` is the hypervisor's own")]
+    Reserved(String),
     #[error("invalid size `{0}`; write a number and one of B, KiB, MiB, GiB, TiB")]
     Size(String),
     #[error("path `{0}` is not absolute")]
@@ -256,10 +259,12 @@ impl Config {
         if file.name.is_empty() || !file.name.chars().all(valid) {
             return Err(Error::Name(file.name));
         }
-        let directory = file.directory.unwrap_or_else(|| {
-            home.join("Library/Application Support/hypervisor")
-                .join(&file.name)
-        });
+        if RESERVED.contains(&file.name.as_str()) {
+            return Err(Error::Reserved(file.name));
+        }
+        let directory = file
+            .directory
+            .unwrap_or_else(|| directory(home).join(&file.name));
         if let Some(path) = std::iter::once(&directory)
             .chain(file.share.iter().map(|share| &share.path))
             .chain(file.usb.iter().map(|usb| &usb.image))
@@ -336,10 +341,21 @@ impl Config {
     }
 }
 
+/// The hypervisor's directory, `<home>/Library/Application Support/hypervisor`: each guest's
+/// `<name>.toml` and default directory `<name>/`, which `hypervisor run` runs, and the hypervisor's
+/// own entries (`RESERVED`).
+pub fn directory(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/hypervisor")
+}
+
+/// The entries of the hypervisor's directory that are no guest's: the signing identity and the
+/// running guests' links.
+pub const RESERVED: [&str; 2] = ["identity", "running"];
+
 /// `<home>/Library/Application Support/hypervisor/running`, which holds one link per running
 /// guest, `<name>`, to its control socket.
 pub fn running(home: &Path) -> PathBuf {
-    home.join("Library/Application Support/hypervisor/running")
+    directory(home).join("running")
 }
 
 #[cfg(test)]
@@ -439,6 +455,10 @@ mod tests {
     #[test]
     fn name_is_required_and_validated() {
         assert!(matches!(parse("memory = \"1GiB\""), Err(Error::Toml(_))));
+        for name in RESERVED {
+            let text = format!("name = {name:?}");
+            assert!(matches!(parse(&text), Err(Error::Reserved(n)) if n == name));
+        }
         for name in ["", "Dev", "dev_1", "dev.1", "dév", "a b"] {
             let text = format!("name = {name:?}");
             assert!(

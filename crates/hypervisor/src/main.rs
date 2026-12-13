@@ -30,12 +30,11 @@ mod ticker;
 #[derive(Parser)]
 #[command(version, about)]
 enum Command {
-    /// Run the guest until it stops or the process is told to; re-reads the file when it changes.
-    Run { configuration: PathBuf },
-    /// Run every guest of the directory, each `<name>.toml` whose `<name>/disk.raw` exists, in a
-    /// process of its own; again whenever one stops; stop one whose file or disk goes. The launchd
-    /// agent's command.
-    Guests { directory: PathBuf },
+    /// Run the guest of the file until it stops or the process is told to; re-reads the file when
+    /// it changes. Without a file, run every guest of the hypervisor's directory, each
+    /// `<name>.toml` whose `<name>/disk.raw` exists, in a process of its own; again whenever one
+    /// stops; stop one whose file or disk goes. The launchd agent's command.
+    Run { configuration: Option<PathBuf> },
     /// Print what a candidate file changes against the running guest: live, at restart or refused.
     Plan { configuration: PathBuf },
     /// Print the running guests, each with its open displays.
@@ -175,13 +174,22 @@ fn display(name: String, action: Action) -> Result<ExitCode, Error> {
 
 fn main() -> ExitCode {
     let result = match Command::parse() {
+        Command::Run {
+            configuration: None,
+        } => std::env::home_dir()
+            .ok_or(Error::Home)
+            .and_then(|home| guests::guests(&config::directory(&home))),
         #[cfg(target_os = "macos")]
-        Command::Run { configuration } => run::run(&configuration),
+        Command::Run {
+            configuration: Some(configuration),
+        } => run::run(&configuration),
         #[cfg(target_os = "macos")]
         Command::Plan { configuration } => run::plan(&configuration),
         #[cfg(not(target_os = "macos"))]
-        Command::Run { .. } | Command::Plan { .. } => Err(Error::Unsupported),
-        Command::Guests { directory } => guests::guests(&directory),
+        Command::Run {
+            configuration: Some(_),
+        }
+        | Command::Plan { .. } => Err(Error::Unsupported),
         Command::List => list(),
         Command::Display { guest, action } => display(guest, action.unwrap_or(Action::Open)),
         Command::Console { guest } => {

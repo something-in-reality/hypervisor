@@ -46,7 +46,7 @@ path = "/Users/dyl/Downloads"
 `run` and `plan` take the file; the others name a running guest:
 
 ```sh
-hypervisor guests ~/guests     # run every <name>.toml beside its <name>/disk.raw; the launchd agent's command
+hypervisor run                 # run every guest of ~/Library/Application Support/hypervisor; the launchd agent's command
 hypervisor run work.toml       # run one guest. Re-reads the file on change.
 hypervisor plan work.toml      # for a candidate file: per property, live, at restart, or refused
 hypervisor list                # the running guests and their open displays
@@ -86,7 +86,8 @@ That creates the signing identity (a self-signed certificate and its key, in fil
 `~/Applications/Hypervisor.app` signed with it, so that every later build has the same designated
 requirement and macOS permissions are granted once. With nix-darwin, `darwinModules.host` does
 that at each activation, puts `hypervisor` on the PATH and runs the one launchd agent,
-`hypervisor guests <hypervisor.guests>`. The guest imports `nixosModules.guest` (sshd, the agent,
+`hypervisor run`, which runs each `<name>.toml` beside its `<name>/disk.raw` in
+`~/Library/Application Support/hypervisor`. The guest imports `nixosModules.guest` (sshd, the agent,
 the home export and, in a Wayland session, the clipboard and the displays' layout, each on
 virtio-vsock); its first normal user's home is the one shared.
 
@@ -99,10 +100,10 @@ CLAUDE.md has the layout, the invariants, and how to build, test and run a scrat
 **With locket.**
 - The hypervisor knows nothing of locket.
 - locket:
-  - per guest, writes the configuration file and the disk in the guests' directory, which is how
-    it makes, changes and deletes a guest;
-  - imports `darwinModules.host` into the Mac, with `hypervisor.guests` its directory: the app,
-    installed and signed with the owner's key, and the one agent;
+  - per guest, writes the configuration file and the disk in the hypervisor's directory, which
+    is how it makes, changes and deletes a guest;
+  - imports `darwinModules.host` into the Mac: the app, installed and signed with the owner's
+    key, and the one agent;
   - imports the guest module into the guest's NixOS configuration.
 
 **With macOS.**
