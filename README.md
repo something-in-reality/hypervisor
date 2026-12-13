@@ -46,7 +46,8 @@ path = "/Users/dyl/Downloads"
 `run` and `plan` take the file; the others name a running guest:
 
 ```sh
-hypervisor run work.toml       # run the guest; the launchd agent's command. Re-reads the file on change.
+hypervisor guests ~/guests     # run every <name>.toml beside its <name>/disk.raw; the launchd agent's command
+hypervisor run work.toml       # run one guest. Re-reads the file on change.
 hypervisor plan work.toml      # for a candidate file: per property, live, at restart, or refused
 hypervisor list                # the running guests and their open displays
 hypervisor display work        # open a display in a new window; also `close <n>`
@@ -83,10 +84,11 @@ nix run .#install
 That creates the signing identity (a self-signed certificate and its key, in files under
 `~/Library/Application Support/hypervisor/identity/`) when it is missing, and places
 `~/Applications/Hypervisor.app` signed with it, so that every later build has the same designated
-requirement and macOS permissions are granted once. The guest imports `nixosModules.guest` (sshd,
-the agent, the home export and, in a Wayland session, the clipboard and the displays' layout, each
-on virtio-vsock) and sets
-`hypervisor.home = "<user>"`.
+requirement and macOS permissions are granted once. With nix-darwin, `darwinModules.host` does
+that at each activation, puts `hypervisor` on the PATH and runs the one launchd agent,
+`hypervisor guests <hypervisor.guests>`. The guest imports `nixosModules.guest` (sshd, the agent,
+the home export and, in a Wayland session, the clipboard and the displays' layout, each on
+virtio-vsock); its first normal user's home is the one shared.
 
 ## Development
 
@@ -96,10 +98,11 @@ CLAUDE.md has the layout, the invariants, and how to build, test and run a scrat
 
 **With locket.**
 - The hypervisor knows nothing of locket.
-- locket, per guest:
-  - writes the configuration file, which is how it applies a change;
-  - runs one launchd agent with `hypervisor run`;
-  - installs and signs the app with the owner's key;
+- locket:
+  - per guest, writes the configuration file and the disk in the guests' directory, which is how
+    it makes, changes and deletes a guest;
+  - imports `darwinModules.host` into the Mac, with `hypervisor.guests` its directory: the app,
+    installed and signed with the owner's key, and the one agent;
   - imports the guest module into the guest's NixOS configuration.
 
 **With macOS.**
