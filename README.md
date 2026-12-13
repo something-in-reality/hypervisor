@@ -5,7 +5,7 @@ underneath; a guest is where the work, the windows, the sound and the files are.
 Apple's Virtualization.framework (macOS 27), written in Rust, packaged with Nix, and signed with a
 certificate the owner holds, so macOS permissions are granted once and survive releases.
 
-Each guest is one configuration file and one process, and guests are peers: two can run side by
+Each guest is one directory, one launchd agent and one process, and guests are peers: two can run side by
 side. The owner logs in to macOS and is in the guest seconds later.
 
 ## What living in the guest means
@@ -32,28 +32,24 @@ side. The owner logs in to macOS and is in the guest seconds later.
 
 ## How it is used
 
-One TOML file per guest (the keys are `Config`'s rustdoc; CLAUDE.md's "Interface" lists them):
-
-```toml
-name = "work"
-memory = "12GiB"
-home = true
-
-[[share]]
-path = "/Users/dyl/Downloads"
-```
-
-`run` and `plan` take the file; the others name a running guest:
+A guest is defined with `apply`, whose arguments are its whole definition; the rest name it:
 
 ```sh
-hypervisor run                 # run every guest of /Library/Application Support/hypervisor; the launchd agent's command
-hypervisor run work.toml       # run one guest. Re-reads the file on change.
-hypervisor plan work.toml      # for a candidate file: per property, live, at restart, or refused
-hypervisor list                # the running guests and their open displays
+hypervisor apply work --memory 12GiB --disk 100GiB --home --image disk.raw   # define and start
+hypervisor apply work --memory 16GiB --disk 100GiB --home   # change: prints what applies live, what at restart
+hypervisor plan work --memory 8GiB --disk 100GiB --home     # the same, without applying it
+hypervisor list                # every guest: running or stopped, memory, disk, displays, labels
 hypervisor display work        # open a display in a new window; also `close <n>`
 hypervisor console work        # the guest's serial console; Control-] detaches
 hypervisor connect work        # join standard input and output to the guest's sshd
+hypervisor delete work         # stop it and remove it, disk included
 ```
+
+Each guest is a directory of `~/.hypervisor` and one launchd agent of yours,
+`local.hypervisor.guest.<name>`, which runs `hypervisor run <name>`: it starts the guest at
+login and again whenever it stops. `--json` on `apply`, `plan` and `list` is for programs;
+`--label key=value` records who owns a guest, and `list` shows it. CLAUDE.md's "Interface" is
+the whole of it.
 
 ssh reaches the guest's own sshd over virtio-vsock:
 
@@ -64,7 +60,7 @@ Host work
   ServerAliveInterval 15
 ```
 
-The machine has the Mac's cores less two and its `memory`, which a change to the file sets live
+The machine has the Mac's cores less two and its `--memory`, which a later `apply` sets live
 through a memory balloon; that is the guest's limit, and memory the guest has touched is not
 returned to the Mac. Stopping (`SIGTERM`) unmounts the guest's home and powers the guest off; the
 next `run` boots it.
@@ -81,15 +77,30 @@ reads it: `sar -u` CPU, `sar -r` memory, `sar -S` swap, `sar -d -p` disks, `sar 
 nix run .#install
 ```
 
-That creates the signing identity (a self-signed certificate and its key, in files under
-`~/Library/Application Support/hypervisor/identity/`) when it is missing, and places
-`~/Applications/Hypervisor.app` signed with it, so that every later build has the same designated
-requirement and macOS permissions are granted once. With nix-darwin, `darwinModules.host` does
-that at each activation, puts `hypervisor` on the PATH and runs the one launchd agent,
-`hypervisor run`, which runs each `<name>.toml` beside its `<name>/disk.raw` in
-`/Library/Application Support/hypervisor`. The guest imports `nixosModules.guest` (sshd, the agent,
-the home export and, in a Wayland session, the clipboard and the displays' layout, each on
-virtio-vsock); its first normal user's home is the one shared.
+That creates the signing identity (a self-signed certificate and its key, in one file,
+`~/.hypervisor/identity.pem`) when it is missing, and places `~/Applications/Hypervisor.app`
+signed with it, so that every later build has the same designated requirement and macOS
+permissions are granted once.
+
+With nix-darwin, import `darwinModules.default`:
+
+```nix
+services.hypervisor = {
+  enable = true;
+  guests.work = {
+    memory = "12GiB";
+    disk = "100GiB";
+    home = true;
+    image = "${work.config.system.build.image}/disk.raw";
+  };
+};
+```
+
+Each activation installs and signs the app, puts `hypervisor` on the PATH and applies each
+declared guest. The guest imports `nixosModules.guest` (sshd, the agent, the home export and, in
+a Wayland session, the clipboard and the displays' layout, each on virtio-vsock); its options,
+`hypervisor.home`, `hypervisor.ssh.enable` and `hypervisor.sound.enable`, default to the first
+normal user's home exported, sshd on vsock, and sound.
 
 ## Development
 
@@ -99,15 +110,13 @@ CLAUDE.md has the layout, the invariants, and how to build, test and run a scrat
 
 **With locket.**
 - The hypervisor knows nothing of locket.
-- locket:
-  - per guest, writes the configuration file and the disk in the guests' directory, which
-    is how it makes, changes and deletes a guest;
-  - imports `darwinModules.host` into the Mac: the app, installed and signed with the owner's
-    key, and the one agent;
-  - imports the guest module into the guest's NixOS configuration.
+- locket's provider runs `hypervisor apply`, `delete` and `list --json` (through
+  `services.hypervisor.command`, as the guests' user), and marks its guests with labels; it
+  writes none of the hypervisor's files.
+- locket imports `darwinModules.default` into the Mac and the guest module into the guest.
 
 **With macOS.**
-- The hypervisor is a launchd agent in the owner's login session, where windows, sound and
+- Each guest is a launchd agent in the owner's login session, where windows, sound and
   permission prompts live.
 - It changes no system settings.
 - It uses only public Virtualization.framework and AppKit APIs.
