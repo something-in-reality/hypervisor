@@ -154,6 +154,11 @@ pub enum Stopped {
     Guest,
     /// The machine failed.
     Error(String),
+    /// The guest's kernel reset the GPU device (`devices::virtio_gpu::kernel`): it restarts, or
+    /// powers off. The framework restarts a guest in place, and after a kernel panic's restart a
+    /// guest was seen to hang in its firmware (2026-12-12): the machine is to be stopped, so the
+    /// next boot is a new machine's. The machine still runs.
+    Restarted,
 }
 
 /// A started machine. Every method blocks until Virtualization.framework has answered.
@@ -209,7 +214,7 @@ mod delegate {
         /// Reports to `stopped` when the machine stops by itself. Its methods run on the
         /// machine's queue.
         #[unsafe(super(NSObject))]
-        #[ivars = Box<dyn Fn(Stopped) + Send>]
+        #[ivars = Arc<dyn Fn(Stopped) + Send + Sync>]
         pub(super) struct Delegate;
 
         unsafe impl NSObjectProtocol for Delegate {}
@@ -228,7 +233,7 @@ mod delegate {
     );
 
     impl Delegate {
-        pub(super) fn new(stopped: Box<dyn Fn(Stopped) + Send>) -> Retained<Self> {
+        pub(super) fn new(stopped: Arc<dyn Fn(Stopped) + Send + Sync>) -> Retained<Self> {
             unsafe { msg_send![super(Self::alloc().set_ivars(stopped)), init] }
         }
     }
@@ -239,7 +244,9 @@ impl Machine {
     /// Builds the machine `hardware` describes (`configuration`) and boots it.
     ///
     /// The machine identifier is read from `machine_identifier`, created when missing.
-    /// `stopped` is called once, on the machine's queue, if the machine stops by itself. With an
+    /// `stopped` is called once, on the machine's queue, if the machine stops by itself, and with
+    /// `Stopped::Restarted`, from the GPU device's thread, each time the guest's kernel resets
+    /// that device. With an
     /// input stream, macOS is asked for the microphone now (`request_microphone`).
     ///
     /// # Errors
@@ -253,12 +260,16 @@ impl Machine {
         machine_identifier: &Path,
         serial: Serial,
         screens: Screens,
-        stopped: impl Fn(Stopped) + Send + 'static,
+        stopped: impl Fn(Stopped) + Send + Sync + 'static,
     ) -> Result<Machine, Error> {
         if hardware.sound.input {
             request_microphone();
         }
-        let (gpu, custom) = gpu(screens)?;
+        let stopped: Arc<dyn Fn(Stopped) + Send + Sync> = Arc::new(stopped);
+        let (gpu, custom) = gpu(screens, {
+            let stopped = Arc::clone(&stopped);
+            move || stopped(Stopped::Restarted)
+        })?;
         let configuration = configuration(
             hardware,
             efi_variables,
@@ -266,7 +277,7 @@ impl Machine {
             serial,
             std::slice::from_ref(&custom),
         )?;
-        let delegate = Delegate::new(Box::new(stopped));
+        let delegate = Delegate::new(stopped);
         let queue = DispatchQueue::new("hypervisor.machine", DispatchQueueAttr::SERIAL);
         let (sender, receiver) = mpsc::channel();
         let parts = OnQueue((configuration, delegate, gpu, queue.clone()));
@@ -696,9 +707,10 @@ type CustomDevice = (
     Retained<custom::VZCustomVirtioDeviceConfiguration>,
 );
 
-/// The GPU device presenting into `screens`, and its configuration.
-fn gpu(screens: Screens) -> Result<CustomDevice, Error> {
-    let device = gpu::GpuDevice::new(screens)?;
+/// The GPU device presenting into `screens`, and its configuration; `restarted` is called when
+/// the guest's kernel resets it.
+fn gpu(screens: Screens, restarted: impl Fn() + Send + 'static) -> Result<CustomDevice, Error> {
+    let device = gpu::GpuDevice::new(screens, restarted)?;
     let configuration = device.configuration();
     Ok((device.into_super(), configuration))
 }

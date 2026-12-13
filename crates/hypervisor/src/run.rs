@@ -405,6 +405,12 @@ fn guest(path: &Path, config: Config, home: PathBuf, screens: Screens) -> Result
                     eprintln!("the machine stopped: {message}");
                     ExitCode::FAILURE
                 }
+                // Not restarted in place: a new machine boots at the next start.
+                Stopped::Restarted => {
+                    eprintln!("the guest restarts: its machine is stopped, to boot anew");
+                    stop::Guest::cut(&mut stopping);
+                    ExitCode::SUCCESS
+                }
             }
         }
     };
@@ -671,11 +677,17 @@ impl stop::Guest for Stopping<'_> {
         self.machine.request_stop().map_err(|error| chain(&error))
     }
 
+    /// A guest whose kernel reset the GPU device has handed back its devices on its way to
+    /// power off: its machine is stopped there.
     fn powered_off(&mut self, wait: Duration) -> bool {
-        matches!(
-            self.events.recv_timeout(wait),
-            Ok(Event::Stopped(_)) | Err(RecvTimeoutError::Disconnected)
-        )
+        match self.events.recv_timeout(wait) {
+            Ok(Event::Stopped(Stopped::Restarted)) => {
+                self.cut();
+                true
+            }
+            Ok(Event::Stopped(_)) | Err(RecvTimeoutError::Disconnected) => true,
+            Ok(Event::Terminate) | Err(RecvTimeoutError::Timeout) => false,
+        }
     }
 
     fn cut(&mut self) {

@@ -22,6 +22,18 @@ pub const F_BLOB_ALIGNMENT: u32 = 5;
 /// kernel patch accepts.
 pub const F_FLUSH_REFRESH: u32 = 23;
 
+/// The device-specific feature bits (virtio 1.3 §6: 0 to 23).
+pub const DEVICE_FEATURES: u64 = (1 << 24) - 1;
+
+/// Whether a driver that accepted `features` is the guest's kernel, not its firmware: Linux's
+/// driver accepts device features (`F_VIRGL`, `F_EDID`, `F_RESOURCE_BLOB`, `F_CONTEXT_INIT`:
+/// `0x53000001b`), the firmware's 2D driver none (`0x100000000`, `VERSION_1` alone; measured on
+/// the Mac, 2026-12-13). A reset of the device by such a driver is the guest restarting, or
+/// powering off: the kernel has handed the device back.
+pub fn kernel(features: u64) -> bool {
+    features & DEVICE_FEATURES != 0
+}
+
 /// The shared memory region that holds mapped blob resources.
 pub const SHM_ID_HOST_VISIBLE: u8 = 1;
 pub const MAX_SCANOUTS: usize = 16;

@@ -51,6 +51,13 @@ module), `guest.nix` (the NixOS guest module), `scratch.nix` (a scratch guest im
   guest is saved: Virtualization.framework refuses the save of a machine with the display's
   device ("Invalid virtual machine configuration. Unsupported custom virtio device in
   configuration."), which every guest has, so every start is a boot.
+- A guest that restarts itself ends the process too: the framework restarts a guest in place,
+  and after a kernel panic's restart vm hung in its firmware for 23 minutes (2026-12-12). The
+  sign is the GPU device's reset by a driver that accepted device features, which is the
+  guest's kernel handing its devices back (`devices::virtio_gpu::kernel`; the firmware's driver
+  accepts none, so its hand-over to the kernel is not one). The home is unmounted, the machine
+  stopped at once, and `run` exits 0, so the next start is a new machine's. Such a reset during
+  a stop is the guest powering off: its machine is stopped there.
 - Replacing the app (copy to `.new`, `rm -rf`, rename) and renaming in a new file never stop a
   running guest; hardware changes apply at the next start, live properties within 2 s.
 - Disk: virtio-blk, caching `cached`, synchronization `full` (a guest flush is an `F_FULLFSYNC`).

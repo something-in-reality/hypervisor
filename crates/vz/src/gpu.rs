@@ -171,7 +171,10 @@ impl log::Log for RendererLog {
 
 impl GpuDevice {
     /// The device presenting into `screens`, every display off until one opens.
-    pub(crate) fn new(screens: Screens) -> Result<Retained<Self>, Error> {
+    pub(crate) fn new(
+        screens: Screens,
+        restarted: impl Fn() + Send + 'static,
+    ) -> Result<Retained<Self>, Error> {
         let guest = screens.guest().to_owned();
         // virglrenderer's proxy reports its failures, a dead worker's among them, at info.
         if log::set_logger(&RendererLog).is_ok() {
@@ -222,7 +225,7 @@ impl GpuDevice {
                 }
             };
             let _ = made.send(Ok(gpu.config()));
-            render(gpu, received, replies);
+            render(gpu, received, replies, restarted);
         })
         .map_err(|error| Error::Framework {
             operation: "gpu",
@@ -464,6 +467,7 @@ fn render(
     mut gpu: Gpu<Venus, FrameBuffer>,
     jobs: mpsc::Receiver<OnQueue<Job>>,
     answers: mpsc::Sender<OnQueue<Answer>>,
+    restarted: impl Fn(),
 ) {
     let mut device = None;
     let mappings = RefCell::new(Vec::new());
@@ -509,8 +513,12 @@ fn render(
                 {
                     eprintln!("gpu: reset: the host-visible region kept blobs mapped for 5 s");
                 }
-                gpu.reset();
-                eprintln!("gpu: reset by the driver");
+                if gpu.reset() {
+                    eprintln!("gpu: reset by the guest's kernel: the guest restarts or powers off");
+                    restarted();
+                } else {
+                    eprintln!("gpu: reset by the driver");
+                }
                 Answer::Reset
             }
             Job::Display(index, display) => {
