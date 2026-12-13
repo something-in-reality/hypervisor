@@ -116,11 +116,13 @@ hypervisor writes its files. locket's provider drives it as any program would (`
   also holds the signing identity, `identity.pem`: a guest's name is lowercase letters, digits and
   `-`, so no entry of the hypervisor's is a guest's. The directories are the hypervisor's own;
   their layout is not an interface.
-- **`hypervisor apply <name> [--memory SIZE] [--disk SIZE] [--home] [--sound output|input]…
+- **`hypervisor apply <name> [--memory SIZE] [--disk SIZE] [--no-home] [--no-sound | --sound output|input…]
   [--nested-virtualization] [--rosetta] [--share PATH[:ro]]… [--forward ADDR:PORT=vsock:PORT]…
   [--usb IMAGE[:ro]]… [--label KEY=VALUE]… [--image FILE|-] [--json]`** defines the guest or
   replaces its definition. The arguments are the whole definition: an option left out is its
-  default (memory: the Mac's less 2 GiB; everything else off or empty), so applying the same
+  default (memory: the Mac's less 2 GiB; the home and both sound streams on, as the display is:
+  the Mac offers them and the guest's module decides whether it uses them; everything else off
+  or empty), so applying the same
   arguments again changes nothing. A guest without a disk needs `--image`: a raw disk image,
   `-` for standard input, written sparse (zero blocks skipped) to `disk.raw`; the image is not
   read when the disk exists. Then the guest's launchd agent is written and, unless it is loaded,
@@ -172,7 +174,8 @@ hypervisor writes its files. locket's provider drives it as any program would (`
   - `identity` (default `null`: `~/.hypervisor/identity.pem`, created when missing): a file with
     the signing key and certificate in PEM, readable by the user (a secret's path);
   - `guests.<name>`: `memory`, `disk` (sizes, or `null`), `image` (a raw disk image, read when
-    the guest has no disk), `home`, `sound.output`, `sound.input`, `nestedVirtualization`,
+    the guest has no disk), `home`, `sound.output`, `sound.input` (each default true),
+    `nestedVirtualization`,
     `rosetta`, `shares` (`{ path; readOnly; }`), `forwards` (`{ listen; guest; }`), `usb`
     (`{ image; readOnly; }`), `labels` (`attrsOf str`); each applied at activation with
     `hypervisor apply`, a failure said and not fatal. A declaration removed leaves its guest;

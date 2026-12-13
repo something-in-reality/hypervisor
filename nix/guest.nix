@@ -49,8 +49,9 @@ in
         if normal == [ ] then null else (lib.head normal).name;
       defaultText = lib.literalMD "the first user with `isNormalUser`, by name; `null` when there is none";
       description = ''
-        The user whose home the Mac mounts (`hypervisor apply --home`), exported as the SMB share
-        named for the guest's host name on vsock port 445; `null`, no export.
+        The user whose home the Mac mounts (`hypervisor apply` mounts it unless `--no-home`),
+        exported as the SMB share named for the guest's host name on vsock port 445; `null`, no
+        export.
       '';
     };
 
@@ -69,9 +70,9 @@ in
       type = lib.types.bool;
       default = true;
       description = ''
-        virtio-snd's settings for the Mac's sound devices (`hypervisor apply --sound`): a 10 s
-        wait for the Mac to answer, and 2 ms periods. Without them the first start of the Mac's
-        output can time out, and a capture loses frames.
+        virtio-snd's settings for the Mac's sound devices (which `hypervisor apply` offers
+        unless `--no-sound`): a 10 s wait for the Mac to answer, and 2 ms periods. Without them
+        the first start of the Mac's output can time out, and a capture loses frames.
       '';
     };
   };

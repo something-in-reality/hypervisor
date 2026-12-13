@@ -30,10 +30,14 @@ pub struct Definition {
     /// The disk's size: `disk.raw` grows to at least this at a start.
     #[arg(long, value_name = "SIZE")]
     disk: Option<Bytes>,
-    /// Mount the guest's home at ~/<name> while it runs.
+    /// Do not mount the guest's home at ~/<name>; by default it is mounted while the guest runs
+    /// and exports it.
     #[arg(long)]
-    home: bool,
-    /// Give the guest the Mac's sound output or input; repeat for both.
+    no_home: bool,
+    /// Give the guest none of the Mac's sound; by default it has output and input.
+    #[arg(long, conflicts_with = "sound")]
+    no_sound: bool,
+    /// Give the guest only these of the Mac's sound streams; repeat for both.
     #[arg(long, value_enum, value_name = "STREAM")]
     sound: Vec<Stream>,
     /// Give the guest /dev/kvm, where the Mac supports it.
@@ -114,10 +118,12 @@ impl Definition {
             disk_size: self.disk,
             memory: self.memory,
             sound: Sound {
-                output: self.sound.contains(&Stream::Output),
-                input: self.sound.contains(&Stream::Input),
+                output: !self.no_sound
+                    && (self.sound.is_empty() || self.sound.contains(&Stream::Output)),
+                input: !self.no_sound
+                    && (self.sound.is_empty() || self.sound.contains(&Stream::Input)),
             },
-            home: self.home,
+            home: !self.no_home,
             nested_virtualization: self.nested_virtualization,
             rosetta: self.rosetta,
             shares: self.share.clone(),
@@ -499,11 +505,6 @@ mod tests {
             "12GiB",
             "--disk",
             "200GiB",
-            "--home",
-            "--sound",
-            "output",
-            "--sound",
-            "input",
             "--share",
             "/Users/dyl/code:ro",
             "--forward",
@@ -529,10 +530,24 @@ mod tests {
             Config::parse("vm", directory, &config.to_toml()).unwrap(),
             config
         );
-        // Nothing stated is everything at its default.
+        // Nothing stated is everything at its default: the home and both sound streams on.
         let bare = self::definition(&["vm"]).unwrap().config(&store()).unwrap();
-        assert_eq!(bare, Config::parse("vm", directory, "").unwrap());
+        let on = "home = true\nsound = { output = true, input = true }";
+        assert_eq!(bare, Config::parse("vm", directory, on).unwrap());
         assert_eq!(bare.memory, None);
+        let config = |arguments: &[&str]| {
+            let config = self::definition(arguments)
+                .unwrap()
+                .config(&store())
+                .unwrap();
+            (config.home, config.sound.output, config.sound.input)
+        };
+        assert_eq!(
+            config(&["vm", "--no-home", "--no-sound"]),
+            (false, false, false)
+        );
+        assert_eq!(config(&["vm", "--sound", "output"]), (true, true, false));
+        assert_eq!(config(&["vm", "--sound=input"]), (true, false, true));
     }
 
     #[test]
@@ -543,6 +558,8 @@ mod tests {
             &["vm", "--forward", "8080=vsock:80"],
             &["vm", "--label", "owner"],
             &["vm", "--sound", "both"],
+            &["vm", "--no-sound", "--sound", "input"],
+            &["vm", "--home"],
         ] {
             assert!(definition(arguments).is_err(), "{arguments:?}");
         }

@@ -32,12 +32,14 @@ side. The owner logs in to macOS and is in the guest seconds later.
 
 ## How it is used
 
-A guest is defined with `apply`, whose arguments are its whole definition; the rest name it:
+A guest is defined with `apply`, whose arguments are its whole definition (the home and sound
+are offered by default, as the display is; `--no-home`, `--no-sound` withhold them); the rest
+name it:
 
 ```sh
-hypervisor apply work --memory 12GiB --disk 100GiB --home --image disk.raw   # define and start
-hypervisor apply work --memory 16GiB --disk 100GiB --home   # change: prints what applies live, what at restart
-hypervisor plan work --memory 8GiB --disk 100GiB --home     # the same, without applying it
+hypervisor apply work --memory 12GiB --disk 100GiB --image disk.raw   # define and start
+hypervisor apply work --memory 16GiB --disk 100GiB   # change: prints what applies live, what at restart
+hypervisor plan work --memory 8GiB --disk 100GiB --no-sound   # the same, without applying it
 hypervisor list                # every guest: running or stopped, memory, disk, displays, labels
 hypervisor display work        # open a display in a new window; also `close <n>`
 hypervisor console work        # the guest's serial console; Control-] detaches
@@ -90,7 +92,6 @@ services.hypervisor = {
   guests.work = {
     memory = "12GiB";
     disk = "100GiB";
-    home = true;
     image = "${work.config.system.build.image}/disk.raw";
   };
 };

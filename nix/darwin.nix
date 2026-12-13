@@ -53,18 +53,21 @@ let
       };
       home = mkOption {
         type = types.bool;
-        default = false;
-        description = "Mount the guest's home at `~/<name>` while it runs (the guest module exports it).";
+        default = true;
+        description = ''
+          Mount the guest's home at `~/<name>` while it runs, when the guest exports it (the guest
+          module's `hypervisor.home`).
+        '';
       };
       sound = {
         output = mkOption {
           type = types.bool;
-          default = false;
+          default = true;
           description = "Give the guest the Mac's sound output.";
         };
         input = mkOption {
           type = types.bool;
-          default = false;
+          default = true;
           description = "Give the guest the Mac's microphone; macOS asks for permission once.";
         };
       };
@@ -160,9 +163,10 @@ let
       "--disk"
       guest.disk
     ]
-    ++ flag guest.home "--home"
-    ++ flag guest.sound.output "--sound=output"
-    ++ flag guest.sound.input "--sound=input"
+    ++ flag (!guest.home) "--no-home"
+    ++ flag (!guest.sound.output && !guest.sound.input) "--no-sound"
+    ++ flag (guest.sound.output && !guest.sound.input) "--sound=output"
+    ++ flag (guest.sound.input && !guest.sound.output) "--sound=input"
     ++ flag guest.nestedVirtualization "--nested-virtualization"
     ++ flag guest.rosetta "--rosetta"
     ++ map (share: "--share=${readOnly share.path share.readOnly}") guest.shares
