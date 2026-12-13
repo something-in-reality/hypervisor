@@ -17,6 +17,7 @@ mod connect;
 mod console;
 mod control;
 mod forward;
+mod guests;
 mod home;
 mod reconcile;
 #[cfg(target_os = "macos")]
@@ -31,6 +32,10 @@ mod ticker;
 enum Command {
     /// Run the guest until it stops or the process is told to; re-reads the file when it changes.
     Run { configuration: PathBuf },
+    /// Run every guest of the directory, each `<name>.toml` whose `<name>/disk.raw` exists, in a
+    /// process of its own; again whenever one stops; stop one whose file or disk goes. The launchd
+    /// agent's command.
+    Guests { directory: PathBuf },
     /// Print what a candidate file changes against the running guest: live, at restart or refused.
     Plan { configuration: PathBuf },
     /// Print the running guests, each with its open displays.
@@ -95,6 +100,8 @@ enum Error {
     Unsupported,
     #[error("the home directory is unknown; set `HOME`")]
     Home,
+    #[error("the path of this program is unknown")]
+    Program(#[source] std::io::Error),
     #[error("the handlers for `SIGTERM` and `SIGINT` were not installed")]
     Signals(#[source] std::io::Error),
     /// The loopback listener carried to the guest's SMB server was not bound.
@@ -174,6 +181,7 @@ fn main() -> ExitCode {
         Command::Plan { configuration } => run::plan(&configuration),
         #[cfg(not(target_os = "macos"))]
         Command::Run { .. } | Command::Plan { .. } => Err(Error::Unsupported),
+        Command::Guests { directory } => guests::guests(&directory),
         Command::List => list(),
         Command::Display { guest, action } => display(guest, action.unwrap_or(Action::Open)),
         Command::Console { guest } => {
