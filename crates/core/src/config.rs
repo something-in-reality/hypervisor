@@ -1,5 +1,6 @@
-//! One guest's configuration, a TOML file, and everything derived from it.
+//! One guest's definition, `config.toml` in its directory, and everything derived from it.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,8 @@ pub enum Error {
     Toml(#[from] toml::de::Error),
     #[error("invalid name `{0}`; use lowercase letters, digits and `-`")]
     Name(String),
+    #[error("invalid label `{0}`; a key is letters, digits and `.`, `_`, `/`, `-`")]
+    Label(String),
     #[error("invalid size `{0}`; write a number and one of B, KiB, MiB, GiB, TiB")]
     Size(String),
     #[error("path `{0}` is not absolute")]
@@ -134,6 +137,12 @@ pub struct Sound {
     pub input: bool,
 }
 
+impl Sound {
+    fn is_off(&self) -> bool {
+        !self.output && !self.input
+    }
+}
+
 /// A locally administered MAC address, displayed `02:ab:cd:ef:01:23`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mac(pub [u8; 6]);
@@ -151,31 +160,38 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The TOML form of `Config`.
-#[derive(Deserialize)]
+/// The TOML form of `Config`: everything but the name and the directory, which are the file's
+/// place. A key at its default is not written.
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct File {
-    name: String,
-    directory: Option<PathBuf>,
-    disk_size: Option<Bytes>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     memory: Option<Bytes>,
-    #[serde(default)]
-    sound: Sound,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_size: Option<Bytes>,
+    #[serde(default, skip_serializing_if = "is_false")]
     home: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Sound::is_off")]
+    sound: Sound,
+    #[serde(default, skip_serializing_if = "is_false")]
     nested_virtualization: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     rosetta: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     share: Vec<Share>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     forward: Vec<Forward>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     usb: Vec<Usb>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    labels: BTreeMap<String, String>,
 }
 
-/// One guest, as its TOML file states it. Unknown keys are refused.
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// One guest, as its definition states it. Unknown keys are refused.
 ///
 /// The serde form is the record a running hypervisor answers with (`plan::Running`), not the
 /// file's: a key added after the first release has a default, so an older hypervisor's record
@@ -184,7 +200,7 @@ struct File {
 pub struct Config {
     /// The guest's name: lowercase letters, digits and `-`.
     pub name: String,
-    /// The guest's directory; default `/Library/Application Support/hypervisor/<name>`.
+    /// The guest's directory, `<root>/<name>`, which holds its definition and its disk.
     pub directory: PathBuf,
     /// `disk.raw` grows to at least this size.
     pub disk_size: Option<Bytes>,
@@ -206,6 +222,10 @@ pub struct Config {
     /// TOML key `usb`, attached in this order.
     #[serde(default)]
     pub usb: Vec<Usb>,
+    /// Whatever the guest's owner records of it (who made it, what for); the hypervisor only
+    /// keeps them and lists them.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
 }
 
 /// The Mac's limits, as Virtualization.framework and sysctl report them.
@@ -248,26 +268,12 @@ pub struct Hardware {
 pub const ROSETTA_TAG: &str = "rosetta";
 
 impl Config {
-    /// Parses a configuration file's text.
-    pub fn parse(text: &str) -> Result<Config, Error> {
+    /// The guest `name` of `directory`, from its definition's text.
+    pub fn parse(name: &str, directory: &Path, text: &str) -> Result<Config, Error> {
         let file: File = toml::from_str(text)?;
-        let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
-        if file.name.is_empty() || !file.name.chars().all(valid) {
-            return Err(Error::Name(file.name));
-        }
-        let directory = file
-            .directory
-            .unwrap_or_else(|| Path::new(DIRECTORY).join(&file.name));
-        if let Some(path) = std::iter::once(&directory)
-            .chain(file.share.iter().map(|share| &share.path))
-            .chain(file.usb.iter().map(|usb| &usb.image))
-            .find(|path| !path.is_absolute())
-        {
-            return Err(Error::Relative(path.clone()));
-        }
-        Ok(Config {
-            name: file.name,
-            directory,
+        let config = Config {
+            name: name.to_owned(),
+            directory: directory.to_owned(),
             disk_size: file.disk_size,
             memory: file.memory,
             sound: file.sound,
@@ -277,7 +283,49 @@ impl Config {
             shares: file.share,
             forwards: file.forward,
             usb: file.usb,
-        })
+            labels: file.labels,
+        };
+        config.check()?;
+        Ok(config)
+    }
+
+    /// Checks what the file's types do not: the name, that each path is absolute, and the
+    /// labels' keys.
+    pub fn check(&self) -> Result<(), Error> {
+        name(&self.name)?;
+        if let Some(path) = std::iter::once(&self.directory)
+            .chain(self.shares.iter().map(|share| &share.path))
+            .chain(self.usb.iter().map(|usb| &usb.image))
+            .find(|path| !path.is_absolute())
+        {
+            return Err(Error::Relative(path.clone()));
+        }
+        let key = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-');
+        match self
+            .labels
+            .keys()
+            .find(|label| label.is_empty() || !label.chars().all(key))
+        {
+            Some(label) => Err(Error::Label(label.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// The definition's text, which `parse` reads back as this configuration.
+    pub fn to_toml(&self) -> String {
+        let file = File {
+            memory: self.memory,
+            disk_size: self.disk_size,
+            home: self.home,
+            sound: self.sound,
+            nested_virtualization: self.nested_virtualization,
+            rosetta: self.rosetta,
+            share: self.shares.clone(),
+            forward: self.forwards.clone(),
+            usb: self.usb.clone(),
+            labels: self.labels.clone(),
+        };
+        toml::to_string(&file).expect("a definition writes as TOML")
     }
 
     /// `02`, then the first five bytes of the SHA-256 of the name.
@@ -308,6 +356,10 @@ impl Config {
         }
     }
 
+    /// `<directory>/config.toml`, the definition.
+    pub fn definition(&self) -> PathBuf {
+        self.directory.join(DEFINITION)
+    }
     /// `<directory>/disk.raw`
     pub fn disk(&self) -> PathBuf {
         self.directory.join("disk.raw")
@@ -326,7 +378,11 @@ impl Config {
     }
     /// `<directory>/control.sock`
     pub fn control_socket(&self) -> PathBuf {
-        self.directory.join("control.sock")
+        socket(&self.directory)
+    }
+    /// `<directory>/hypervisor.log`, where the guest's launchd agent logs.
+    pub fn log(&self) -> PathBuf {
+        self.directory.join("hypervisor.log")
     }
     /// `<home>/<name>`, where the guest's home is mounted on the Mac.
     pub fn home_mount(&self, home: &Path) -> PathBuf {
@@ -334,14 +390,31 @@ impl Config {
     }
 }
 
-/// The guests' directory, the Mac's: each guest's `<name>.toml` and default directory `<name>/`,
-/// which `hypervisor run` runs.
-pub const DIRECTORY: &str = "/Library/Application Support/hypervisor";
+/// Checks a guest's name: lowercase letters, digits and `-`.
+pub fn name(name: &str) -> Result<(), Error> {
+    let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+    if name.is_empty() || !name.chars().all(valid) {
+        return Err(Error::Name(name.to_owned()));
+    }
+    Ok(())
+}
 
-/// `<home>/Library/Application Support/hypervisor/running`, the user's, which holds one link per
-/// running guest, `<name>`, to its control socket.
-pub fn running(home: &Path) -> PathBuf {
-    home.join("Library/Application Support/hypervisor/running")
+/// The file name of a guest's definition in its directory.
+pub const DEFINITION: &str = "config.toml";
+
+/// The variable that names the hypervisor's directory in place of `<home>/.hypervisor`.
+pub const ROOT_VARIABLE: &str = "HYPERVISOR_HOME";
+
+/// The hypervisor's directory: `HYPERVISOR_HOME` when set (`root`), else `<home>/.hypervisor`. It
+/// holds a directory per guest, `<name>/`, and the signing identity, `identity.pem`: no entry of
+/// the hypervisor's own is a valid guest name.
+pub fn root(home: &Path, root: Option<PathBuf>) -> PathBuf {
+    root.unwrap_or_else(|| home.join(".hypervisor"))
+}
+
+/// The control socket of the guest whose directory is `directory`.
+pub fn socket(directory: &Path) -> PathBuf {
+    directory.join("control.sock")
 }
 
 #[cfg(test)]
@@ -353,18 +426,19 @@ mod tests {
     use super::*;
     use crate::strategy;
 
+    /// The guest `dev` of `/h/dev`, from `text`.
     fn parse(text: &str) -> Result<Config, Error> {
-        Config::parse(text)
+        Config::parse("dev", Path::new("/h/dev"), text)
     }
 
     #[test]
     fn minimal() {
-        let config = parse(r#"name = "dev""#).unwrap();
+        let config = parse("").unwrap();
         assert_eq!(
             config,
             Config {
                 name: "dev".into(),
-                directory: "/Library/Application Support/hypervisor/dev".into(),
+                directory: "/h/dev".into(),
                 disk_size: None,
                 memory: None,
                 sound: Sound::default(),
@@ -374,16 +448,17 @@ mod tests {
                 shares: vec![],
                 forwards: vec![],
                 usb: vec![],
+                labels: BTreeMap::new(),
             }
         );
+        assert_eq!(config.to_toml(), "");
+        assert_eq!(config.definition(), Path::new("/h/dev/config.toml"));
     }
 
     #[test]
     fn full() {
         let config = parse(
             r#"
-            name = "work-2"
-            directory = "/tmp/work"
             disk_size = "200GiB"
             memory = "16GiB"
             sound = { output = true }
@@ -395,10 +470,21 @@ mod tests {
             [[share]]
             path = "/Users/dyl/code"
             read_only = true
+
+            [labels]
+            owner = "locket"
+            "locket.dev/id" = "a1"
             "#,
         )
         .unwrap();
-        assert_eq!(config.directory, Path::new("/tmp/work"));
+        assert_eq!(config.directory, Path::new("/h/dev"));
+        assert_eq!(
+            config.labels,
+            BTreeMap::from([
+                ("locket.dev/id".to_owned(), "a1".to_owned()),
+                ("owner".to_owned(), "locket".to_owned())
+            ])
+        );
         assert_eq!(config.disk_size, Some(Bytes(200 * GIB)));
         assert_eq!(config.memory, Some(Bytes(16 * GIB)));
         assert_eq!(
@@ -427,43 +513,53 @@ mod tests {
     #[test]
     fn unknown_keys_are_refused() {
         for text in [
-            "name = \"dev\"\ncamera = true",
-            "name = \"dev\"\nsound = { output = true, video = true }",
-            "name = \"dev\"\n[[share]]\npath = \"/a\"\ntag = \"x\"",
-            "name = \"dev\"\nshares = []",
+            "camera = true",
+            "sound = { output = true, video = true }",
+            "[[share]]\npath = \"/a\"\ntag = \"x\"",
+            "shares = []",
+            // The name and the directory are the file's place.
+            "name = \"dev\"",
+            "directory = \"/h/dev\"",
         ] {
             assert!(matches!(parse(text), Err(Error::Toml(_))), "{text}");
         }
     }
 
     #[test]
-    fn name_is_required_and_validated() {
-        assert!(matches!(parse("memory = \"1GiB\""), Err(Error::Toml(_))));
-        for name in ["", "Dev", "dev_1", "dev.1", "dév", "a b"] {
-            let text = format!("name = {name:?}");
+    fn name_is_validated() {
+        for name in ["", "Dev", "dev_1", "dev.1", "dév", "a b", "identity.pem"] {
             assert!(
-                matches!(parse(&text), Err(Error::Name(n)) if n == name),
+                matches!(Config::parse(name, Path::new("/h/x"), ""), Err(Error::Name(n)) if n == name),
                 "{name}"
             );
         }
-        assert!(parse("name = \"dev-2\"").is_ok());
+        assert!(Config::parse("dev-2", Path::new("/h/dev-2"), "").is_ok());
+    }
+
+    #[test]
+    fn label_keys_are_validated() {
+        for key in ["\"\"", "\"a b\"", "\"é\"", "\"a=b\""] {
+            let text = format!("[labels]\n{key} = \"x\"");
+            assert!(matches!(parse(&text), Err(Error::Label(_))), "{key}");
+        }
+        assert!(matches!(parse("[labels]\na = 1"), Err(Error::Toml(_))));
     }
 
     #[test]
     fn relative_paths_are_refused() {
         assert!(matches!(
-            parse("name = \"dev\"\ndirectory = \"vm/dev\""),
+            Config::parse("dev", Path::new("vm/dev"), ""),
             Err(Error::Relative(path)) if path == Path::new("vm/dev")
         ));
         assert!(matches!(
-            parse("name = \"dev\"\n[[share]]\npath = \"code\""),
+            parse("[[share]]\npath = \"code\""),
             Err(Error::Relative(path)) if path == Path::new("code")
         ));
     }
 
     #[test]
     fn invalid_size_is_refused() {
-        let error = parse("name = \"dev\"\nmemory = \"16GB\"").unwrap_err();
+        let error = parse("memory = \"16GB\"").unwrap_err();
         let cause = std::error::Error::source(&error).unwrap().to_string();
         assert!(cause.contains("invalid size `16GB`"), "{cause}");
     }
@@ -507,7 +603,7 @@ mod tests {
     #[test]
     fn json_round_trip() {
         let config = parse(
-            "name = \"dev\"\nmemory = \"16GiB\"\nhome = true\nsound = { input = true }\n\
+            "memory = \"16GiB\"\nhome = true\nsound = { input = true }\n\
              [[share]]\npath = \"/Users/dyl/code\"\nread_only = true",
         )
         .unwrap();
@@ -518,7 +614,7 @@ mod tests {
     /// `printf %s dev | sha256sum` gives `ef260e9aa3c673af…`.
     #[test]
     fn mac_is_derived_from_the_name() {
-        let config = parse("name = \"dev\"").unwrap();
+        let config = parse("").unwrap();
         assert_eq!(config.mac(), Mac([0x02, 0xef, 0x26, 0x0e, 0x9a, 0xa3]));
         assert_eq!(config.mac().to_string(), "02:ef:26:0e:9a:a3");
     }
@@ -536,7 +632,7 @@ mod tests {
     #[test]
     fn hardware() {
         let config = parse(
-            "name = \"dev\"\nmemory = \"8GiB\"\nsound = { output = true }\n\
+            "memory = \"8GiB\"\nsound = { output = true }\n\
              [[share]]\npath = \"/b\"\n[[share]]\npath = \"/a\"",
         )
         .unwrap();
@@ -553,7 +649,7 @@ mod tests {
                 cpus: 10,
                 memory: 8 * GIB,
                 mac: config.mac(),
-                disk: "/Library/Application Support/hypervisor/dev/disk.raw".into(),
+                disk: "/h/dev/disk.raw".into(),
                 shares: config.shares.clone(),
                 sound: Sound {
                     output: true,
@@ -572,7 +668,7 @@ mod tests {
         let hardware: Hardware = serde_json::from_str(record).unwrap();
         assert_eq!(hardware.cpus, 1);
         // The file has no such key.
-        assert!(parse("name = \"dev\"\ndisplays = 1").is_err());
+        assert!(parse("displays = 1").is_err());
     }
 
     #[test]
@@ -585,7 +681,7 @@ mod tests {
             rosetta: true,
         };
         let hardware = |text: &str, cpus| {
-            let config = parse(&format!("name = \"dev\"\n{text}")).unwrap();
+            let config = parse(text).unwrap();
             let hardware = config.hardware(&host(cpus));
             (hardware.cpus, hardware.memory)
         };
@@ -596,23 +692,20 @@ mod tests {
             memory: 16 * GIB,
             ..host(8)
         };
-        let config = parse("name = \"dev\"").unwrap();
+        let config = parse("").unwrap();
         assert_eq!(config.hardware(&small).memory, 14 * GIB);
     }
 
     #[test]
     fn home_is_a_boolean() {
-        assert!(!parse("name = \"dev\"").unwrap().home);
-        assert!(parse("name = \"dev\"\nhome = true").unwrap().home);
-        assert!(matches!(
-            parse("name = \"dev\"\nhome = \"dyl\""),
-            Err(Error::Toml(_))
-        ));
+        assert!(!parse("").unwrap().home);
+        assert!(parse("home = true").unwrap().home);
+        assert!(matches!(parse("home = \"dyl\""), Err(Error::Toml(_))));
     }
 
     #[test]
     fn rosetta_where_the_mac_has_it() {
-        let config = parse("name = \"dev\"\nrosetta = true").unwrap();
+        let config = parse("rosetta = true").unwrap();
         assert!(config.rosetta);
         let host = |rosetta| Host {
             cpus: 8,
@@ -623,18 +716,13 @@ mod tests {
         };
         assert!(config.hardware(&host(true)).rosetta);
         assert!(!config.hardware(&host(false)).rosetta);
-        assert!(
-            !parse("name = \"dev\"")
-                .unwrap()
-                .hardware(&host(true))
-                .rosetta
-        );
+        assert!(!parse("").unwrap().hardware(&host(true)).rosetta);
     }
 
     /// A record written before a key existed reads with the key's default.
     #[test]
     fn json_without_later_keys() {
-        let mut json = serde_json::to_value(parse("name = \"dev\"").unwrap()).unwrap();
+        let mut json = serde_json::to_value(parse("").unwrap()).unwrap();
         json.as_object_mut().unwrap().remove("rosetta");
         assert!(!serde_json::from_value::<Config>(json).unwrap().rosetta);
     }
@@ -642,7 +730,7 @@ mod tests {
     #[test]
     fn forwards() {
         let config = parse(
-            "name = \"dev\"\n[[forward]]\nguest = 80\nlisten = \"127.0.0.1:8080\"\n\
+            "[[forward]]\nguest = 80\nlisten = \"127.0.0.1:8080\"\n\
              [[forward]]\nguest = 22\nlisten = \"[::1]:2222\"",
         )
         .unwrap();
@@ -653,16 +741,13 @@ mod tests {
             "[[forward]]\nguest = 80",
             "[[forward]]\nguest = 80\nlisten = \"127.0.0.1:80\"\nunix = true",
         ] {
-            let text = format!("name = \"dev\"\n{text}");
-            assert!(matches!(parse(&text), Err(Error::Toml(_))), "{text}");
+            assert!(matches!(parse(text), Err(Error::Toml(_))), "{text}");
         }
     }
 
     #[test]
     fn usb() {
-        let config =
-            parse("name = \"dev\"\n[[usb]]\nimage = \"/Users/dyl/extra.img\"\nread_only = true")
-                .unwrap();
+        let config = parse("[[usb]]\nimage = \"/Users/dyl/extra.img\"\nread_only = true").unwrap();
         assert_eq!(
             config.usb,
             [Usb {
@@ -671,7 +756,7 @@ mod tests {
             }]
         );
         assert!(matches!(
-            parse("name = \"dev\"\n[[usb]]\nimage = \"extra.img\""),
+            parse("[[usb]]\nimage = \"extra.img\""),
             Err(Error::Relative(path)) if path == Path::new("extra.img")
         ));
     }
@@ -683,17 +768,17 @@ mod tests {
 
     #[test]
     fn errors_name_the_value_and_carry_the_cause() {
-        let error = parse("name = \"dev\"\nmemroy = \"1GiB\"").unwrap_err();
+        let error = parse("memroy = \"1GiB\"").unwrap_err();
         let (message, cause) = messages(&error);
         assert_eq!(message, "invalid configuration");
         let cause = cause.unwrap();
         assert!(
-            cause.contains("line 2") && cause.contains("unknown field `memroy`"),
+            cause.contains("line 1") && cause.contains("unknown field `memroy`"),
             "{cause}"
         );
-        let error = parse("name = dev").unwrap_err();
+        let error = parse("memory = 12GiB").unwrap_err();
         assert!(messages(&error).1.unwrap().contains("line 1"));
-        let error = parse("name = \"Dev\"").unwrap_err();
+        let error = Config::parse("Dev", Path::new("/h/Dev"), "").unwrap_err();
         assert_eq!(
             messages(&error),
             (
@@ -701,7 +786,7 @@ mod tests {
                 None
             )
         );
-        let error = parse("name = \"dev\"\ndirectory = \"vm\"").unwrap_err();
+        let error = Config::parse("dev", Path::new("vm"), "").unwrap_err();
         assert_eq!(
             messages(&error),
             ("path `vm` is not absolute".to_owned(), None)
@@ -724,21 +809,10 @@ mod tests {
             "[[usb]]\nread_only = true",
             "[[forward]]\nguest = \"ssh\"\nlisten = \"127.0.0.1:22\"",
             "[[forward]]\nguest = 4294967296\nlisten = \"127.0.0.1:22\"",
-            "name = \"twice\"",
+            "memory = \"1GiB\"\nmemory = \"2GiB\"",
         ] {
-            let text = format!("name = \"dev\"\n{text}");
-            assert!(matches!(parse(&text), Err(Error::Toml(_))), "{text}");
+            assert!(matches!(parse(text), Err(Error::Toml(_))), "{text}");
         }
-    }
-
-    /// The file a configuration is read from: its record with the tables under the file's keys.
-    fn file(config: &Config) -> String {
-        let mut table = toml::Table::try_from(config).unwrap();
-        for (record, file) in [("shares", "share"), ("forwards", "forward")] {
-            let value = table.remove(record).unwrap();
-            table.insert(file.to_owned(), value);
-        }
-        toml::to_string(&table).unwrap()
     }
 
     proptest! {
@@ -763,7 +837,7 @@ mod tests {
         fn a_name_is_lowercase_letters_digits_and_hyphens(name in "[a-zA-Z0-9_. -]{0,6}") {
             let valid = !name.is_empty()
                 && name.chars().all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-'));
-            match parse(&format!("name = {name:?}")) {
+            match Config::parse(&name, Path::new("/h/x"), "") {
                 Ok(config) => prop_assert!(valid && config.name == name),
                 Err(error) => {
                     prop_assert!(!valid && matches!(error, Error::Name(refused) if refused == name))
@@ -773,7 +847,8 @@ mod tests {
 
         #[test]
         fn a_configuration_parses_from_its_file(config in strategy::config()) {
-            prop_assert_eq!(parse(&file(&config)).unwrap(), config);
+            let text = config.to_toml();
+            prop_assert_eq!(Config::parse(&config.name, &config.directory, &text).unwrap(), config);
         }
 
         #[test]

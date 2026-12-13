@@ -21,9 +21,10 @@ pub struct Running {
 
 impl Running {
     /// Takes from `candidate` what `plan` changes live: the memory asked for, the home, the USB
-    /// disks and the forwards. The rest stays as the machine runs it.
+    /// disks, the forwards and the labels. The rest stays as the machine runs it.
     pub fn apply(&mut self, candidate: &Config) {
         self.config.memory = candidate.memory;
+        self.config.labels.clone_from(&candidate.labels);
         self.config.home = candidate.home;
         self.config.usb.clone_from(&candidate.usb);
         self.config.forwards.clone_from(&candidate.forwards);
@@ -138,7 +139,7 @@ fn path(path: &Path, read_only: bool) -> String {
 fn properties(config: &Config) -> Vec<(&'static str, String, Effect)> {
     let Config {
         name,
-        directory,
+        directory: _,
         disk_size,
         memory: _,
         sound: streams,
@@ -148,6 +149,7 @@ fn properties(config: &Config) -> Vec<(&'static str, String, Effect)> {
         shares,
         forwards,
         usb,
+        labels,
     } = config;
     let shares = shares
         .iter()
@@ -155,11 +157,10 @@ fn properties(config: &Config) -> Vec<(&'static str, String, Effect)> {
     let usb = usb.iter().map(|usb| path(&usb.image, usb.read_only));
     let forwards = forwards.iter().map(Forward::to_string);
     let identifies = Effect::Refused("the name identifies the guest".into());
-    let directory = directory.display().to_string();
+    let labels = labels.iter().map(|(key, value)| format!("{key}={value}"));
     let nested = nested_virtualization.to_string();
     vec![
         ("name", name.clone(), identifies),
-        ("directory", directory, Effect::AtRestart),
         ("disk_size", optional(*disk_size), Effect::AtRestart),
         ("sound", sound(*streams), Effect::AtRestart),
         ("home", home.to_string(), Effect::Live),
@@ -168,18 +169,19 @@ fn properties(config: &Config) -> Vec<(&'static str, String, Effect)> {
         ("share", list(shares), Effect::AtRestart),
         ("usb", list(usb), Effect::Live),
         ("forward", list(forwards), Effect::Live),
+        ("label", list(labels), Effect::Live),
     ]
 }
 
 /// Where memory stands among `properties`: after `disk_size`.
-const MEMORY: usize = 3;
+const MEMORY: usize = 2;
 
 /// Plans `candidate` against the running guest, or against none.
 ///
 /// A configuration that asks for less memory than `memory::MINIMUM` is refused. With no guest
 /// running the plan is the start, refused too when the peers leave the guest less than that. Against a running guest each property that differs is one change: what the
-/// machine is built from (`Hardware`, the directory, the disk's size) takes effect at restart,
-/// what the hypervisor holds beside the machine (the home's mount, forwards, USB disks) live, and
+/// machine is built from (`Hardware`, the disk's size) takes effect at restart, what the
+/// hypervisor holds beside the machine (the home's mount, forwards, USB disks) and the labels live, and
 /// the name, which identifies the guest, never.
 ///
 /// Memory is live up to the running machine's size, through the balloon, and at restart above it.
@@ -306,7 +308,7 @@ mod tests {
     };
 
     fn config(text: &str) -> Config {
-        Config::parse(&format!("name = \"dev\"\n{text}")).unwrap()
+        Config::parse("dev", Path::new("/h/dev"), text).unwrap()
     }
 
     fn running(text: &str, memory: u64) -> Running {
@@ -397,7 +399,7 @@ mod tests {
 
     #[test]
     fn name_is_refused() {
-        let was = running("directory = \"/vm\"", 16);
+        let was = running("", 16);
         let work = Config {
             name: "work".into(),
             ..was.config.clone()
@@ -544,9 +546,12 @@ mod tests {
     }
 
     #[test]
-    fn directory_is_at_restart() {
-        let plan = change("directory = \"/a\"", 16, "directory = \"/b\"");
-        assert_eq!(plan.to_string(), "directory /a -> /b at restart\n");
+    fn labels_are_live() {
+        let plan = change("", 16, "[labels]\nowner = \"locket\"\nfor = \"work\"");
+        assert_eq!(
+            plan.to_string(),
+            "label none -> for=work,owner=locket live\n"
+        );
     }
 
     #[test]

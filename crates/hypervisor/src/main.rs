@@ -1,5 +1,5 @@
-//! `hypervisor`: runs one Linux guest from one configuration file, and reaches the running ones
-//! by name.
+//! `hypervisor`: defines, runs and reaches Linux guests on a Mac. A guest is a directory of
+//! `~/.hypervisor` and a launchd agent of the user's that runs it.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
@@ -7,38 +7,70 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use hypervisor_core::chain;
-use hypervisor_core::config::{self, Config};
 use hypervisor_core::plan::Plan;
 
 use control::{Display, Displayed};
+use define::Definition;
+use store::Store;
 
 mod agent;
 mod connect;
 mod console;
 mod control;
+mod define;
 mod forward;
-mod guests;
 mod home;
+mod launchd;
 mod reconcile;
 #[cfg(target_os = "macos")]
 mod run;
 #[cfg(target_os = "macos")]
 mod session;
 mod stop;
+mod store;
 mod ticker;
 
+/// Linux guests on this Mac.
+///
+/// Each guest is a directory of ~/.hypervisor (or of `HYPERVISOR_HOME`) and a launchd agent of
+/// yours that runs it, at login and again whenever it stops.
 #[derive(Parser)]
 #[command(version, about)]
 enum Command {
-    /// Run the guest of the file until it stops or the process is told to; re-reads the file when
-    /// it changes. Without a file, run every guest of the guests' directory, each
-    /// `<name>.toml` whose `<name>/disk.raw` exists, in a process of its own; again whenever one
-    /// stops; stop one whose file or disk goes. The launchd agent's command.
-    Run { configuration: Option<PathBuf> },
-    /// Print what a candidate file changes against the running guest: live, at restart or refused.
-    Plan { configuration: PathBuf },
-    /// Print the running guests, each with its open displays.
-    List,
+    /// Define a guest, or replace its definition, and start it.
+    ///
+    /// The arguments are the whole definition: an option left out is its default. A new guest
+    /// needs its disk image. Its launchd agent is loaded, which starts it; a running guest applies
+    /// the new definition within 2 s. Prints each change and when it applies (`live`, `at
+    /// restart`); when one is refused, nothing is written and the exit status is 1.
+    Apply {
+        #[command(flatten)]
+        definition: Definition,
+        /// The raw disk image of a guest that has no disk yet; `-` reads standard input. Read
+        /// only for a new guest.
+        #[arg(long, value_name = "FILE")]
+        image: Option<PathBuf>,
+    },
+    /// Print what `apply` with these arguments would change, and change nothing.
+    ///
+    /// The exit status is 1 when a change is refused.
+    Plan {
+        #[command(flatten)]
+        definition: Definition,
+    },
+    /// Stop a guest and remove it: its agent, its directory and its disk.
+    Delete { guest: String },
+    /// Print every guest: whether it runs, its memory, disk, open displays and labels.
+    List {
+        /// One JSON array: `name`, `running`, `memory`, `disk`, `labels`, `displays`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a guest in this process: its launchd agent's command.
+    ///
+    /// Runs until the guest powers off or restarts itself, or the process is sent SIGTERM, which
+    /// powers the guest off within 50 s. Applies a changed definition within 2 s.
+    Run { guest: String },
     /// Open a display of a running guest in a window, or close one.
     Display {
         guest: String,
@@ -47,8 +79,9 @@ enum Command {
     },
     /// Attach to a running guest's serial console; Control-] detaches.
     Console { guest: String },
-    /// Join standard input and output to a vsock port in a running guest: `ssh -o
-    /// ProxyCommand='hypervisor connect %n' <user>@<guest>`.
+    /// Join standard input and output to a vsock port of a running guest.
+    ///
+    /// As ssh's proxy: `ssh -o ProxyCommand='hypervisor connect %n' <user>@<guest>`.
     Connect {
         guest: String,
         /// The vsock port in the guest; sshd listens on 22.
@@ -84,6 +117,22 @@ enum Error {
     Machine(#[from] vz::Error),
     #[error("guest `{0}` already runs")]
     Runs(String),
+    #[error("guest `{0}` has not stopped after 60 s")]
+    Unstopped(String),
+    #[error("guest `{0}` does not exist")]
+    Undefined(String),
+    #[error("guest `{0}` has no disk; give its image with `--image`")]
+    NoDisk(String),
+    #[error("the image was not read")]
+    Image(#[source] std::io::Error),
+    #[error("`{command}` did not start")]
+    Spawn {
+        command: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("`{command}` failed: {said}")]
+    Launchctl { command: String, said: String },
     #[error("guest `{0}` does not run")]
     Stopped(String),
     #[error("guest `{name}` does not answer on vsock port {port}")]
@@ -116,52 +165,14 @@ fn file(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
     }
 }
 
-/// The configuration in the file at `path`, and the user's home directory.
-fn read(path: &Path) -> Result<(Config, PathBuf), Error> {
-    let home = std::env::home_dir().ok_or(Error::Home)?;
-    let text = std::fs::read_to_string(path).map_err(file(path))?;
-    Ok((Config::parse(&text)?, home))
-}
-
-/// The directory of links to the running guests' control sockets (`config::running`).
-fn running() -> Result<PathBuf, Error> {
-    Ok(config::running(&std::env::home_dir().ok_or(Error::Home)?))
-}
-
-/// The control socket of the running guest `name`, by its link.
-fn socket(name: &str) -> Result<PathBuf, Error> {
-    Ok(running()?.join(name))
-}
-
-/// `hypervisor list`: a line per running guest, its name and its open displays' numbers.
-fn list() -> Result<ExitCode, Error> {
-    let running = running()?;
-    for (name, _) in control::guests(&running) {
-        let open = match control::display(&running.join(&name), Display::List) {
-            Some(Displayed::Open(open)) => open,
-            _ => Vec::new(),
-        };
-        let numbers: Vec<String> = open.iter().map(|open| open.display.to_string()).collect();
-        println!(
-            "{}",
-            [name]
-                .into_iter()
-                .chain(numbers)
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
 /// `hypervisor display`: asks the running guest `name` for `action`, and prints the display it
 /// opened.
-fn display(name: String, action: Action) -> Result<ExitCode, Error> {
+fn display(store: &Store, name: String, action: Action) -> Result<ExitCode, Error> {
     let request = match action {
         Action::Open => Display::Open,
         Action::Close { display } => Display::Close { display },
     };
-    match control::display(&socket(&name)?, request) {
+    match control::display(&store.socket(&name), request) {
         None => Err(Error::Stopped(name)),
         Some(Displayed::Refused(reason)) => Err(Error::Display { name, reason }),
         Some(Displayed::Opened(display)) => {
@@ -173,30 +184,24 @@ fn display(name: String, action: Action) -> Result<ExitCode, Error> {
 }
 
 fn main() -> ExitCode {
-    let result = match Command::parse() {
-        Command::Run {
-            configuration: None,
-        } => guests::guests(Path::new(config::DIRECTORY)),
+    let command = Command::parse();
+    let result = Store::open().and_then(|store| match command {
+        Command::Apply { definition, image } => {
+            define::apply(&store, &definition, image.as_deref())
+        }
+        Command::Plan { definition } => define::plan(&store, &definition),
+        Command::Delete { guest } => define::delete(&store, &guest),
+        Command::List { json } => define::list(&store, json),
         #[cfg(target_os = "macos")]
-        Command::Run {
-            configuration: Some(configuration),
-        } => run::run(&configuration),
-        #[cfg(target_os = "macos")]
-        Command::Plan { configuration } => run::plan(&configuration),
+        Command::Run { guest } => run::run(&store, &guest),
         #[cfg(not(target_os = "macos"))]
-        Command::Run {
-            configuration: Some(_),
+        Command::Run { .. } => Err(Error::Unsupported),
+        Command::Display { guest, action } => {
+            display(&store, guest, action.unwrap_or(Action::Open))
         }
-        | Command::Plan { .. } => Err(Error::Unsupported),
-        Command::List => list(),
-        Command::Display { guest, action } => display(guest, action.unwrap_or(Action::Open)),
-        Command::Console { guest } => {
-            socket(&guest).and_then(|socket| console::console(&socket, guest))
-        }
-        Command::Connect { guest, port } => {
-            socket(&guest).and_then(|socket| connect::connect(&socket, guest, port))
-        }
-    };
+        Command::Console { guest } => console::console(&store.socket(&guest), guest),
+        Command::Connect { guest, port } => connect::connect(&store.socket(&guest), guest, port),
+    });
     result.unwrap_or_else(|error| {
         eprintln!("{}", chain(&error));
         ExitCode::FAILURE
@@ -205,7 +210,15 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use hypervisor_core::config::Config;
+
     use super::*;
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        use clap::CommandFactory;
+        Command::command().debug_assert();
+    }
 
     #[test]
     fn an_error_prints_with_its_sources() {
@@ -213,7 +226,7 @@ mod tests {
         let error = file(Path::new("/guests/dev.toml"))(missing);
         assert_eq!(chain(&error), "`/guests/dev.toml`: entity not found");
 
-        let error = Config::parse("name = \"dev\"\nmemory = \"16GB\"")
+        let error = Config::parse("dev", Path::new("/h/dev"), "memory = \"16GB\"")
             .map_err(Error::from)
             .unwrap_err();
         let line = chain(&error);
@@ -243,7 +256,7 @@ mod tests {
             nested_virtualization: false,
             rosetta: false,
         };
-        let config = Config::parse("name = \"dev\"").unwrap();
+        let config = Config::parse("dev", Path::new("/h/dev"), "").unwrap();
         let peers = [Peer {
             name: "work".into(),
             memory: 15 * GIB,

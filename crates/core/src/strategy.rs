@@ -33,11 +33,10 @@ fn size(gib: u64) -> impl Strategy<Value = Bytes> {
     (1..=gib).prop_map(|gib| Bytes(gib * GIB))
 }
 
-/// A configuration that `Config::parse` accepts, under `name`.
+/// A configuration that `Config::parse` accepts, under `name`, in `/h/<name>`.
 pub fn config_named(name: impl Strategy<Value = String>) -> impl Strategy<Value = Config> {
     let machine = (
         name,
-        path(),
         option::of(size(256)),
         option::of(size(32)),
         any::<(bool, bool, bool, bool, bool)>(),
@@ -46,13 +45,14 @@ pub fn config_named(name: impl Strategy<Value = String>) -> impl Strategy<Value 
         vec((path(), any::<bool>()), 0..3),
         vec(forward(), 0..3),
         vec((path(), any::<bool>()), 0..3),
+        proptest::collection::btree_map("[a-z./]{1,4}", "[a-z =,]{0,4}", 0..3),
     );
-    (machine, lists).prop_map(|(machine, (shares, forwards, usb))| {
-        let (name, directory, disk_size, memory, flags) = machine;
+    (machine, lists).prop_map(|(machine, (shares, forwards, usb, labels))| {
+        let (name, disk_size, memory, flags) = machine;
         let (output, input, home, nested_virtualization, rosetta) = flags;
         Config {
+            directory: PathBuf::from("/h").join(&name),
             name,
-            directory,
             disk_size,
             memory,
             sound: Sound { output, input },
@@ -68,6 +68,7 @@ pub fn config_named(name: impl Strategy<Value = String>) -> impl Strategy<Value 
                 .into_iter()
                 .map(|(image, read_only)| Usb { image, read_only })
                 .collect(),
+            labels,
         }
     })
 }

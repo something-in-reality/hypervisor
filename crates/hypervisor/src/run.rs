@@ -1,11 +1,11 @@
-//! `hypervisor run`: one guest from start to stop, and `hypervisor plan`.
+//! `hypervisor run`: one guest from start to stop.
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -28,13 +28,14 @@ use crate::home::{self, Home};
 use crate::reconcile::reconcile;
 use crate::session::Session;
 use crate::stop::{self, End};
+use crate::store::Store;
 use crate::ticker::{Handle, Ticker};
-use crate::{Error, chain, file, read};
+use crate::{Error, chain, file};
 
-/// How often the balloon's target is decided and the agent asked; a changed configuration file
+/// How often the balloon's target is decided and the agent asked; a changed definition
 /// runs the tick at once.
 const TICK: Duration = Duration::from_secs(2);
-/// How often the configuration file's stamp is compared.
+/// How often the definition's stamp is compared.
 const WATCH: Duration = Duration::from_millis(250);
 /// How long a stop, or the end after the machine stopped, waits for what a tick is doing to the
 /// machine or the guest: longer than a connection waits for the guest (5 s), and than the
@@ -43,20 +44,6 @@ const ENDS: Duration = Duration::from_secs(6);
 
 /// The most open descriptors macOS grants a process: `OPEN_MAX`, as setrlimit(2) has it.
 const DESCRIPTORS: u64 = 10240;
-
-/// Prints the plan of the candidate file against the running guest; fails when it is refused.
-pub fn plan(path: &Path) -> Result<ExitCode, Error> {
-    let (candidate, home) = read(path)?;
-    let running = control::state(&candidate.control_socket());
-    let peers = control::peers(&config::running(&home), &candidate.name);
-    let plan = plan::plan(running.as_ref(), &candidate, &vz::host(), &peers);
-    print!("{plan}");
-    Ok(if plan.refused() {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
-}
 
 enum Event {
     /// SIGTERM or SIGINT.
@@ -77,10 +64,10 @@ fn connect(machine: &Machine) -> io::Result<Agent<Connection>> {
 /// A running guest's configuration, as its ticks, its control socket and its stop hold it.
 struct Guest {
     name: String,
-    /// The configuration file.
+    /// The definition's file.
     path: PathBuf,
-    /// The Mac user's home directory.
-    home: PathBuf,
+    /// Where the guest's definition and its peers are.
+    store: Store,
     host: Host,
     /// Locked for as long as a decision takes, never across a request, a command or a file, so
     /// no holder keeps another waiting.
@@ -93,7 +80,7 @@ struct Guest {
 /// waits for SIGTERM and for the machine's stop therefore makes no tick: it ends the ticker.
 struct Watch {
     guest: Arc<Guest>,
-    /// The configuration file as last read.
+    /// The definition's file as last read.
     seen: Option<Stamp>,
     /// When the last tick was made.
     ticked: Option<Instant>,
@@ -129,13 +116,13 @@ struct Ticks {
     input: Arc<Mutex<Option<Connection>>>,
 }
 
-/// Runs the guest of the file at `path` until it stops: the app that shows its displays on this
+/// Runs the guest `name` of `store` until it stops: the app that shows its displays on this
 /// thread, and the guest on another.
-pub fn run(path: &Path) -> Result<ExitCode, Error> {
-    let (config, home) = read(path)?;
+pub fn run(store: &Store, name: &str) -> Result<ExitCode, Error> {
+    let config = store.read(name)?;
     raise_descriptors();
-    let (path, name) = (path.to_owned(), config.name.clone());
-    vz::display(&name, move |screens| guest(&path, config, home, screens))
+    let store = store.clone();
+    vz::display(name, move |screens| guest(store, config, screens))
 }
 
 /// Answers `Request::Display` from the guest's displays.
@@ -227,20 +214,15 @@ fn carry(machine: &Machine, port: u32, stream: &UnixStream) {
     }
 }
 
-/// Starts the guest of `config`, read from the file at `path`, and runs its loop until it stops.
-fn guest(path: &Path, config: Config, home: PathBuf, screens: Screens) -> Result<ExitCode, Error> {
-    let seen = Stamp::of(path);
+/// Starts the guest of `config`, read from `store`, and runs its loop until it stops.
+fn guest(store: Store, config: Config, screens: Screens) -> Result<ExitCode, Error> {
+    let path = config.definition();
+    let seen = Stamp::of(&path);
     let host = vz::host();
     if control::state(&config.control_socket()).is_some() {
         return Err(Error::Runs(config.name));
     }
-    let registry = config::running(&home);
-    let plan = plan::plan(
-        None,
-        &config,
-        &host,
-        &control::peers(&registry, &config.name),
-    );
+    let plan = plan::plan(None, &config, &host, &store.peers(&config.name));
     if plan.refused() {
         return Err(Error::Refused(plan));
     }
@@ -288,8 +270,8 @@ fn guest(path: &Path, config: Config, home: PathBuf, screens: Screens) -> Result
 
     let guest = Arc::new(Guest {
         name: config.name.clone(),
-        path: path.to_owned(),
-        home,
+        path,
+        store,
         host,
         running: Mutex::new(Running {
             config: config.clone(),
@@ -313,8 +295,6 @@ fn guest(path: &Path, config: Config, home: PathBuf, screens: Screens) -> Result
         let (guest, machine, displays) = (guest.clone(), machine.clone(), screens.clone());
         control::serve(
             &config.control_socket(),
-            &registry,
-            &config.name,
             move |request, mut stream| match request {
                 Request::State => {
                     let state = serde_json::to_string(&*guest.running.lock().unwrap()).unwrap();
@@ -350,7 +330,7 @@ fn guest(path: &Path, config: Config, home: PathBuf, screens: Screens) -> Result
     }
     let session = {
         let screens = screens.clone();
-        Session::new(&guest.home, !scratch, move |outputs| {
+        Session::new(&guest.store.home, !scratch, move |outputs| {
             screens.lay_out(outputs)
         })
     };
@@ -421,20 +401,20 @@ fn guest(path: &Path, config: Config, home: PathBuf, screens: Screens) -> Result
 impl Guest {
     /// The other running guests.
     fn peers(&self) -> Vec<memory::Peer> {
-        control::peers(&config::running(&self.home), &self.name)
+        self.store.peers(&self.name)
     }
 
     /// The mount of the guest's home, when `config` asks for it.
     fn mount(&self, config: &Config) -> Option<Home> {
         config.home.then(|| Home {
-            point: config.home_mount(&self.home),
+            point: config.home_mount(&self.store.home),
             share: self.name.clone(),
         })
     }
 }
 
 impl Watch {
-    /// Makes a tick when one is due: `TICK` after the last, or when the configuration file
+    /// Makes a tick when one is due: `TICK` after the last, or when the definition
     /// changed.
     fn step(&mut self, ticks: &Handle<Ticks>) {
         let due = self.ticked.is_none_or(|ticked| ticked.elapsed() >= TICK);
@@ -454,8 +434,8 @@ impl Watch {
             return;
         }
         self.seen = seen;
-        let candidate = match read(&guest.path) {
-            Ok((candidate, _)) => candidate,
+        let candidate = match guest.store.read(&guest.name) {
+            Ok(candidate) => candidate,
             Err(error) => return eprintln!("configuration not applied: {}", chain(&error)),
         };
         let mut running = guest.running.lock().unwrap();

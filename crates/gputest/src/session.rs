@@ -14,10 +14,14 @@ use hypervisor_core::input::{BTN_LEFT, Pointer};
 use hypervisor_core::protocol::InputEvent;
 
 /// The Mac's directory of the test guest: the default scratch app, the images in `image/`, the
-/// guest's directory `g`, its home, file, log, pid, what runs it (`what`: image and app) and
-/// snapshot, and each launchd job's file, output and exit status. Short, as a Unix socket's path
-/// within it is at most 104 bytes.
+/// guest's home `home` (its directory [`GUEST_DIRECTORY`] within), log, pid, what runs it
+/// (`what`: image and app) and snapshot, and each launchd job's file, output and exit status.
+/// Short, as a Unix socket's path within it is at most 104 bytes.
 pub const MAC: &str = "/tmp/gt";
+
+/// The test guest's directory, below [`MAC`]: `gputest` of the hypervisor's directory of the
+/// guest's home.
+const GUEST_DIRECTORY: &str = "home/.hypervisor/gputest";
 
 /// The line between the parts of [`Guest::window`]'s answer.
 const SPLIT: &str = "--- gputest ---";
@@ -427,7 +431,7 @@ exit "$(cat {NATIVE}.status 2>/dev/null || echo 1)"
 fn display(display: &serde_json::Value) -> Result<serde_json::Value, Error> {
     let request = serde_json::json!({ "display": display });
     let answer = mac(&format!(
-        "printf '%s\\n' '{request}' | /usr/bin/nc -U {MAC}/g/control.sock"
+        "printf '%s\\n' '{request}' | /usr/bin/nc -U {MAC}/{GUEST_DIRECTORY}/control.sock"
     ))?;
     let answer = String::from_utf8_lossy(&answer);
     serde_json::from_str(answer.trim()).map_err(|_| Error::Answer(answer.trim().to_owned()))
@@ -527,7 +531,7 @@ fn start(image: &str, app: &str, env: &[String]) -> String {
     .concat();
     let job = job(
         GUEST,
-        &format!("echo $$ > {MAC}/pid; exec {app}/Contents/MacOS/hypervisor run {MAC}/g.toml"),
+        &format!("echo $$ > {MAC}/pid; exec {app}/Contents/MacOS/hypervisor run gputest"),
         &env,
         "hv.log",
         "hv.log",
@@ -543,10 +547,10 @@ free=$(memory_pressure | sed -n 's/.*free percentage: \([0-9]*\)%.*/\1/p')
 [ "${{free:-0}}" -gt 25 ] || {{ echo "only ${{free}}% of the Mac's memory is free" >&2; exit 1; }}
 [ -e {image} ] || {{ echo "no image {image}" >&2; exit 1; }}
 [ -x {app}/Contents/MacOS/hypervisor ] || {{ echo "no app {app}" >&2; exit 1; }}
-rm -rf g home snap.png record pid; mkdir -p g home
-cp -c {image} g/disk.raw
+rm -rf home snap.png record pid; mkdir -p {GUEST_DIRECTORY}
+cp -c {image} {GUEST_DIRECTORY}/disk.raw
 echo "{what}" > what
-printf 'name = "gputest"\ndirectory = "{MAC}/g"\nmemory = "8GiB"\ndisk_size = "16GiB"\n' > g.toml
+printf 'memory = "8GiB"\ndisk_size = "16GiB"\n' > {GUEST_DIRECTORY}/config.toml
 # A scratch app's guest takes nothing of the login session its job runs in: an offscreen
 # display, or a window that takes no focus.
 {job}
@@ -558,11 +562,11 @@ n=0; until [ -s pid ]; do
   sleep 0.1; n=$((n + 1))
 done
 # Display 0 opens as the guest starts, as `hypervisor display gputest` opens it.
-n=0; until [ -S g/control.sock ]; do
+n=0; until [ -S {GUEST_DIRECTORY}/control.sock ]; do
   [ $n -lt 100 ] || {{ echo "no control socket" >&2; exit 1; }}
   sleep 0.1; n=$((n + 1))
 done
-printf '{{"display":"open"}}\n' | /usr/bin/nc -U g/control.sock | grep -q '{{"opened":0}}' || {{ echo "display 0 did not open" >&2; exit 1; }}
+printf '{{"display":"open"}}\n' | /usr/bin/nc -U {GUEST_DIRECTORY}/control.sock | grep -q '{{"opened":0}}' || {{ echo "display 0 did not open" >&2; exit 1; }}
 # The guest's limit, whatever becomes of the session: TERM at {LIMIT} s, KILL 50 s later, unless
 # the pid file names another guest by then.
 p=$(cat pid)
