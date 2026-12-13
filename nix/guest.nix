@@ -36,8 +36,14 @@ in
 {
   options.hypervisor.home = lib.mkOption {
     type = lib.types.nullOr lib.types.str;
-    default = null;
-    description = "The user whose home the Mac mounts, as the SMB share named for the guest's host name.";
+    # The first normal user by name, as `users.users` orders them; none without one.
+    default =
+      let
+        normal = lib.filter (user: user.isNormalUser) (lib.attrValues config.users.users);
+      in
+      if normal == [ ] then null else (lib.head normal).name;
+    defaultText = lib.literalMD "the first user with `isNormalUser`, by name; `null` when there is none";
+    description = "The user whose home the Mac mounts, as the SMB share named for the guest's host name; `null`, no export.";
   };
 
   config = lib.mkMerge [
@@ -120,8 +126,10 @@ in
         collect-args = lib.mkDefault "-S DISK 1 1";
       };
 
-      # The system's sshd, its configuration and its host keys serve the vsock sessions.
+      # The system's sshd, its configuration and its host keys serve the vsock sessions, which are
+      # its only ones: its TCP port stays closed in the firewall.
       services.openssh.enable = lib.mkDefault true;
+      services.openssh.openFirewall = lib.mkDefault false;
 
       # systemd-ssh-generator's own vsock:22 socket is off; hypervisor-ssh holds the port.
       systemd.generators.systemd-ssh-generator = "/dev/null";
