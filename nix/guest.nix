@@ -1,9 +1,12 @@
 # The guest module: what a NixOS guest of the hypervisor runs. sshd, the agent, the input agent, the
 # session agent and the home export each listen on virtio-vsock, where the hypervisor dials them.
+# Its options, each with its default: `hypervisor.home` (the first normal user's home, exported for
+# the Mac to mount), `hypervisor.ssh.enable` (sshd on vsock port 22) and `hypervisor.sound.enable`
+# (virtio-snd's settings for the Mac's devices).
 #
 # Any guest service is reached from the Mac the same way: a socket unit listening on a vsock port,
-# and a `[[forward]]` in the configuration (`guest = <port>`, `listen = "<address>:<port>"`) whose
-# listener on the Mac carries each connection there. For example:
+# and a forward (`hypervisor apply <name> --forward <address>:<port>=vsock:<port>`) whose listener
+# on the Mac carries each connection there. For example:
 #
 #   systemd.sockets.web = {
 #     wantedBy = [ "sockets.target" ];
@@ -21,7 +24,8 @@ self:
 }:
 let
   agent = self.packages.${pkgs.stdenv.hostPlatform.system}.hypervisor-agent;
-  user = config.hypervisor.home;
+  cfg = config.hypervisor;
+  user = cfg.home;
   sshd = config.services.openssh;
 
   # The Rosetta runtime's virtiofs tag (`ROSETTA_TAG` in the hypervisor) and its mount point.
@@ -34,16 +38,42 @@ let
     ":rosetta:M::${magicOrExtension}:${mask}:${rosetta}/rosetta:PCF";
 in
 {
-  options.hypervisor.home = lib.mkOption {
-    type = lib.types.nullOr lib.types.str;
-    # The first normal user by name, as `users.users` orders them; none without one.
-    default =
-      let
-        normal = lib.filter (user: user.isNormalUser) (lib.attrValues config.users.users);
-      in
-      if normal == [ ] then null else (lib.head normal).name;
-    defaultText = lib.literalMD "the first user with `isNormalUser`, by name; `null` when there is none";
-    description = "The user whose home the Mac mounts, as the SMB share named for the guest's host name; `null`, no export.";
+  options.hypervisor = {
+    home = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      # The first normal user by name, as `users.users` orders them; none without one.
+      default =
+        let
+          normal = lib.filter (user: user.isNormalUser) (lib.attrValues config.users.users);
+        in
+        if normal == [ ] then null else (lib.head normal).name;
+      defaultText = lib.literalMD "the first user with `isNormalUser`, by name; `null` when there is none";
+      description = ''
+        The user whose home the Mac mounts (`hypervisor apply --home`), exported as the SMB share
+        named for the guest's host name on vsock port 445; `null`, no export.
+      '';
+    };
+
+    ssh.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        The system's sshd on vsock port 22, one `sshd -i` per connection, which `hypervisor
+        connect` reaches, with the system's sshd configuration and host keys (so
+        `services.openssh` is enabled). Its TCP port stays closed unless
+        `services.openssh.openFirewall` is set.
+      '';
+    };
+
+    sound.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        virtio-snd's settings for the Mac's sound devices (`hypervisor apply --sound`): a 10 s
+        wait for the Mac to answer, and 2 ms periods. Without them the first start of the Mac's
+        output can time out, and a capture loses frames.
+      '';
+    };
   };
 
   config = lib.mkMerge [
@@ -76,18 +106,7 @@ in
       # default, preen (`-p`), fsck stops at the first problem it may not fix alone, the initrd
       # falls to its emergency shell, and with `boot.panic_on_fail` the guest reboots into the
       # same check without end. Nobody answers a guest's console.
-      #
-      # virtio-snd waits up to 10 s for the Mac to answer a request (1 s by default): the first
-      # start of the Mac's output device in the login session takes up to 4.3 s.
-      #
-      # The Mac fills a capture buffer of more than 768 frames only in part, and the driver counts
-      # it as full: periods of 2 ms hold every buffer to 768 frames at most.
-      boot.kernelParams = [
-        "fsck.repair=yes"
-        "virtio_snd.msg_timeout_ms=10000"
-        "virtio_snd.pcm_period_ms_min=2"
-        "virtio_snd.pcm_period_ms_max=2"
-      ];
+      boot.kernelParams = [ "fsck.repair=yes" ];
 
       # `test_power`'s battery and AC adapter, which the agent sets to the Mac's (`test_battery`,
       # `test_ac`); `uinput`, for the window's keyboard and pointer (below).
@@ -124,41 +143,6 @@ in
         enable = lib.mkDefault true;
         collect-frequency = lib.mkDefault "*:*:00";
         collect-args = lib.mkDefault "-S DISK 1 1";
-      };
-
-      # The system's sshd, its configuration and its host keys serve the vsock sessions, which are
-      # its only ones: its TCP port stays closed in the firewall.
-      services.openssh.enable = lib.mkDefault true;
-      services.openssh.openFirewall = lib.mkDefault false;
-
-      # systemd-ssh-generator's own vsock:22 socket is off; hypervisor-ssh holds the port.
-      systemd.generators.systemd-ssh-generator = "/dev/null";
-
-      # sshd on vsock port 22: one `sshd -i` per connection, after the host keys exist, depending
-      # on nothing else in the guest. A switch leaves running connections alone, so a changed
-      # template applies to the next connection.
-      systemd.sockets.hypervisor-ssh = {
-        description = "SSH on vsock";
-        wantedBy = [ "sockets.target" ];
-        listenStreams = [ "vsock::22" ];
-        socketConfig = {
-          Accept = true;
-          TriggerLimitIntervalSec = 0;
-        };
-      };
-      systemd.services."hypervisor-ssh@" = {
-        description = "SSH per-connection daemon on vsock";
-        restartIfChanged = false;
-        wants = [ "sshd-keygen.service" ];
-        after = [ "sshd-keygen.service" ];
-        path = [ sshd.package ];
-        environment.LD_LIBRARY_PATH = config.system.nssModules.path;
-        serviceConfig = {
-          ExecStart = "-${lib.getExe' sshd.package "sshd"} -i -D -f /etc/ssh/sshd_config";
-          KillMode = "process";
-          StandardInput = "socket";
-          StandardError = "journal";
-        };
       };
 
       # The agent on vsock port 1024: one `hypervisor-agent` per connection, as root, with the
@@ -200,7 +184,7 @@ in
         };
       };
 
-      # Rosetta, when the hypervisor shares it (`rosetta = true`): the runtime mounted at
+      # Rosetta, when the hypervisor shares it (`--rosetta`): the runtime mounted at
       # /run/rosetta and registered with binfmt_misc, which is mounted first when no other entry
       # has mounted it. Without the share the unit is skipped.
       systemd.services.hypervisor-rosetta = {
@@ -291,6 +275,56 @@ in
         };
       };
     }
+
+    (lib.mkIf cfg.ssh.enable {
+      # The system's sshd, its configuration and its host keys serve the vsock sessions, which are
+      # its only ones: its TCP port stays closed in the firewall.
+      services.openssh.enable = true;
+      services.openssh.openFirewall = lib.mkDefault false;
+
+      # systemd-ssh-generator's own vsock:22 socket is off; hypervisor-ssh holds the port.
+      systemd.generators.systemd-ssh-generator = "/dev/null";
+
+      # sshd on vsock port 22: one `sshd -i` per connection, after the host keys exist, depending
+      # on nothing else in the guest. A switch leaves running connections alone, so a changed
+      # template (a new sshd, a new configuration) applies to the next connection.
+      systemd.sockets.hypervisor-ssh = {
+        description = "SSH on vsock";
+        wantedBy = [ "sockets.target" ];
+        listenStreams = [ "vsock::22" ];
+        socketConfig = {
+          Accept = true;
+          TriggerLimitIntervalSec = 0;
+        };
+      };
+      systemd.services."hypervisor-ssh@" = {
+        description = "SSH per-connection daemon on vsock";
+        restartIfChanged = false;
+        wants = [ "sshd-keygen.service" ];
+        after = [ "sshd-keygen.service" ];
+        path = [ sshd.package ];
+        environment.LD_LIBRARY_PATH = config.system.nssModules.path;
+        serviceConfig = {
+          ExecStart = "-${lib.getExe' sshd.package "sshd"} -i -D -f /etc/ssh/sshd_config";
+          KillMode = "process";
+          StandardInput = "socket";
+          StandardError = "journal";
+        };
+      };
+    })
+
+    (lib.mkIf cfg.sound.enable {
+      # virtio-snd waits up to 10 s for the Mac to answer a request (1 s by default): the first
+      # start of the Mac's output device in the login session takes up to 4.3 s.
+      #
+      # The Mac fills a capture buffer of more than 768 frames only in part, and the driver counts
+      # it as full: periods of 2 ms hold every buffer to 768 frames at most.
+      boot.kernelParams = [
+        "virtio_snd.msg_timeout_ms=10000"
+        "virtio_snd.pcm_period_ms_min=2"
+        "virtio_snd.pcm_period_ms_max=2"
+      ];
+    })
 
     (lib.mkIf (user != null) {
       # The user's home as the SMB 3 share named for the host, on loopback alone, every connection
