@@ -18,9 +18,6 @@ pub enum Error {
     Toml(#[from] toml::de::Error),
     #[error("invalid name `{0}`; use lowercase letters, digits and `-`")]
     Name(String),
-    /// A name the hypervisor's directory holds for itself (`RESERVED`).
-    #[error("the name `{0}` is the hypervisor's own")]
-    Reserved(String),
     #[error("invalid size `{0}`; write a number and one of B, KiB, MiB, GiB, TiB")]
     Size(String),
     #[error("path `{0}` is not absolute")]
@@ -187,7 +184,7 @@ struct File {
 pub struct Config {
     /// The guest's name: lowercase letters, digits and `-`.
     pub name: String,
-    /// The guest's directory; default `<home>/Library/Application Support/hypervisor/<name>`.
+    /// The guest's directory; default `/Library/Application Support/hypervisor/<name>`.
     pub directory: PathBuf,
     /// `disk.raw` grows to at least this size.
     pub disk_size: Option<Bytes>,
@@ -251,20 +248,16 @@ pub struct Hardware {
 pub const ROSETTA_TAG: &str = "rosetta";
 
 impl Config {
-    /// Parses a configuration file's text. `home` is the Mac user's home directory, which the
-    /// default directory is below.
-    pub fn parse(text: &str, home: &Path) -> Result<Config, Error> {
+    /// Parses a configuration file's text.
+    pub fn parse(text: &str) -> Result<Config, Error> {
         let file: File = toml::from_str(text)?;
         let valid = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
         if file.name.is_empty() || !file.name.chars().all(valid) {
             return Err(Error::Name(file.name));
         }
-        if RESERVED.contains(&file.name.as_str()) {
-            return Err(Error::Reserved(file.name));
-        }
         let directory = file
             .directory
-            .unwrap_or_else(|| directory(home).join(&file.name));
+            .unwrap_or_else(|| Path::new(DIRECTORY).join(&file.name));
         if let Some(path) = std::iter::once(&directory)
             .chain(file.share.iter().map(|share| &share.path))
             .chain(file.usb.iter().map(|usb| &usb.image))
@@ -341,21 +334,14 @@ impl Config {
     }
 }
 
-/// The hypervisor's directory, `<home>/Library/Application Support/hypervisor`: each guest's
-/// `<name>.toml` and default directory `<name>/`, which `hypervisor run` runs, and the hypervisor's
-/// own entries (`RESERVED`).
-pub fn directory(home: &Path) -> PathBuf {
-    home.join("Library/Application Support/hypervisor")
-}
+/// The guests' directory, the Mac's: each guest's `<name>.toml` and default directory `<name>/`,
+/// which `hypervisor run` runs.
+pub const DIRECTORY: &str = "/Library/Application Support/hypervisor";
 
-/// The entries of the hypervisor's directory that are no guest's: the signing identity and the
-/// running guests' links.
-pub const RESERVED: [&str; 2] = ["identity", "running"];
-
-/// `<home>/Library/Application Support/hypervisor/running`, which holds one link per running
-/// guest, `<name>`, to its control socket.
+/// `<home>/Library/Application Support/hypervisor/running`, the user's, which holds one link per
+/// running guest, `<name>`, to its control socket.
 pub fn running(home: &Path) -> PathBuf {
-    directory(home).join("running")
+    home.join("Library/Application Support/hypervisor/running")
 }
 
 #[cfg(test)]
@@ -367,10 +353,8 @@ mod tests {
     use super::*;
     use crate::strategy;
 
-    const HOME: &str = "/Users/dyl";
-
     fn parse(text: &str) -> Result<Config, Error> {
-        Config::parse(text, Path::new(HOME))
+        Config::parse(text)
     }
 
     #[test]
@@ -380,7 +364,7 @@ mod tests {
             config,
             Config {
                 name: "dev".into(),
-                directory: "/Users/dyl/Library/Application Support/hypervisor/dev".into(),
+                directory: "/Library/Application Support/hypervisor/dev".into(),
                 disk_size: None,
                 memory: None,
                 sound: Sound::default(),
@@ -455,10 +439,6 @@ mod tests {
     #[test]
     fn name_is_required_and_validated() {
         assert!(matches!(parse("memory = \"1GiB\""), Err(Error::Toml(_))));
-        for name in RESERVED {
-            let text = format!("name = {name:?}");
-            assert!(matches!(parse(&text), Err(Error::Reserved(n)) if n == name));
-        }
         for name in ["", "Dev", "dev_1", "dev.1", "dév", "a b"] {
             let text = format!("name = {name:?}");
             assert!(
@@ -573,7 +553,7 @@ mod tests {
                 cpus: 10,
                 memory: 8 * GIB,
                 mac: config.mac(),
-                disk: "/Users/dyl/Library/Application Support/hypervisor/dev/disk.raw".into(),
+                disk: "/Library/Application Support/hypervisor/dev/disk.raw".into(),
                 shares: config.shares.clone(),
                 sound: Sound {
                     output: true,

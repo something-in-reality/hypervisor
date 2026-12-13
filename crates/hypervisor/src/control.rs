@@ -241,7 +241,7 @@ mod tests {
 
     fn running(name: &str, memory: u64) -> Running {
         let text = format!("name = \"{name}\"\nhome = true");
-        let config = Config::parse(&text, Path::new("/Users/dyl")).unwrap();
+        let config = Config::parse(&text).unwrap();
         let host = Host {
             cpus: 10,
             memory: 18 << 30,

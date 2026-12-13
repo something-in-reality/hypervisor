@@ -290,7 +290,6 @@ impl Stamp {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
 
     use proptest::prelude::*;
 
@@ -307,7 +306,7 @@ mod tests {
     };
 
     fn config(text: &str) -> Config {
-        Config::parse(&format!("name = \"dev\"\n{text}"), Path::new("/Users/dyl")).unwrap()
+        Config::parse(&format!("name = \"dev\"\n{text}")).unwrap()
     }
 
     fn running(text: &str, memory: u64) -> Running {

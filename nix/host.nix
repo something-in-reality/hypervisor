@@ -1,12 +1,13 @@
 # The Mac's side, for nix-darwin: Hypervisor.app installed and signed at each activation,
 # `hypervisor` on the PATH, and one launchd agent of the primary user, `hypervisor run`, that runs
-# every guest of the hypervisor's directory, ~/Library/Application Support/hypervisor.
+# every guest of the guests' directory, /Library/Application Support/hypervisor.
 #
 # A guest is made by writing `<name>.toml` and `<name>/disk.raw` there, and deleted by removing
 # either: the agent boots a guest whose file and disk appear, boots again one that stops, and stops
-# one whose file or disk goes. Whatever writes them may be root: the directory's one inherited
-# entry gives the primary user, who runs the hypervisor, what it needs of each file and directory
-# written there.
+# one whose file or disk goes. The directory is the primary user's, mode 0700. Whatever writes
+# there may be root: the directory's one inherited entry gives the primary user, who runs the
+# hypervisor, what it needs of each file and directory written there. The hypervisor's own state
+# (`identity/`, `running/`) stays in the user's ~/Library/Application Support/hypervisor.
 self:
 {
   config,
@@ -19,8 +20,8 @@ let
   home = config.system.primaryUserHome;
   packages = self.packages.${pkgs.stdenv.hostPlatform.system};
   program = "${home}/Applications/Hypervisor.app/Contents/MacOS/hypervisor";
-  # `config::directory` in the hypervisor.
-  directory = "${home}/Library/Application Support/hypervisor";
+  # `config::DIRECTORY` in the hypervisor.
+  directory = "/Library/Application Support/hypervisor";
   access = lib.concatStringsSep "," [
     "list"
     "search"
@@ -46,12 +47,12 @@ in
       (pkgs.writeShellScriptBin "hypervisor" ''exec ${lib.escapeShellArg program} "$@"'')
     ];
 
-    # As the primary user, who holds the signing identity, in the directory the install makes; it
-    # does nothing when this build is installed already. Then the directory's one entry, which
+    # As the primary user, who holds the signing identity; it does nothing when this build is
+    # installed already. Then the guests' directory, the primary user's, and its one entry, which
     # each file and directory written there inherits.
     system.activationScripts.extraActivation.text = ''
       /usr/bin/sudo --user=${lib.escapeShellArg user} --set-home -- ${lib.getExe packages.hypervisor-install} > /dev/null
-      /usr/bin/sudo --user=${lib.escapeShellArg user} -- /bin/mkdir -p -m 0700 ${lib.escapeShellArg directory}
+      /usr/bin/install -d -o ${lib.escapeShellArg user} -m 0700 ${lib.escapeShellArg directory}
       /bin/chmod -N ${lib.escapeShellArg directory}
       /bin/chmod +a ${lib.escapeShellArg "user:${user} allow ${access}"} ${lib.escapeShellArg directory}
     '';

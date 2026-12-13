@@ -31,7 +31,7 @@ mod ticker;
 #[command(version, about)]
 enum Command {
     /// Run the guest of the file until it stops or the process is told to; re-reads the file when
-    /// it changes. Without a file, run every guest of the hypervisor's directory, each
+    /// it changes. Without a file, run every guest of the guests' directory, each
     /// `<name>.toml` whose `<name>/disk.raw` exists, in a process of its own; again whenever one
     /// stops; stop one whose file or disk goes. The launchd agent's command.
     Run { configuration: Option<PathBuf> },
@@ -120,7 +120,7 @@ fn file(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
 fn read(path: &Path) -> Result<(Config, PathBuf), Error> {
     let home = std::env::home_dir().ok_or(Error::Home)?;
     let text = std::fs::read_to_string(path).map_err(file(path))?;
-    Ok((Config::parse(&text, &home)?, home))
+    Ok((Config::parse(&text)?, home))
 }
 
 /// The directory of links to the running guests' control sockets (`config::running`).
@@ -176,9 +176,7 @@ fn main() -> ExitCode {
     let result = match Command::parse() {
         Command::Run {
             configuration: None,
-        } => std::env::home_dir()
-            .ok_or(Error::Home)
-            .and_then(|home| guests::guests(&config::directory(&home))),
+        } => guests::guests(Path::new(config::DIRECTORY)),
         #[cfg(target_os = "macos")]
         Command::Run {
             configuration: Some(configuration),
@@ -215,7 +213,7 @@ mod tests {
         let error = file(Path::new("/guests/dev.toml"))(missing);
         assert_eq!(chain(&error), "`/guests/dev.toml`: entity not found");
 
-        let error = Config::parse("name = \"dev\"\nmemory = \"16GB\"", Path::new("/Users/dyl"))
+        let error = Config::parse("name = \"dev\"\nmemory = \"16GB\"")
             .map_err(Error::from)
             .unwrap_err();
         let line = chain(&error);
@@ -245,7 +243,7 @@ mod tests {
             nested_virtualization: false,
             rosetta: false,
         };
-        let config = Config::parse("name = \"dev\"", Path::new("/Users/dyl")).unwrap();
+        let config = Config::parse("name = \"dev\"").unwrap();
         let peers = [Peer {
             name: "work".into(),
             memory: 15 * GIB,

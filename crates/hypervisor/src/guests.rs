@@ -1,8 +1,8 @@
-//! `hypervisor run` without a file: every guest of the hypervisor's directory
-//! (`config::directory`), each run by a process of its own.
+//! `hypervisor run` without a file: every guest of the guests' directory (`config::DIRECTORY`),
+//! each run by a process of its own.
 //!
 //! A guest of the directory is a file `<name>.toml` beside a directory `<name>/` that holds
-//! `disk.raw`, `<name>` not one of the directory's own entries (`config::RESERVED`). Each is run as `hypervisor run <directory>/<name>.toml`, a child of this process,
+//! `disk.raw`. Each is run as `hypervisor run <directory>/<name>.toml`, a child of this process,
 //! so a guest stays one process and one that fails ends no other, and is run again when it ends
 //! (`Restarts`). A guest whose file or disk goes is stopped as launchd stops an agent: `SIGTERM`,
 //! and `SIGKILL` if it has not ended after `KILL`. `SIGTERM` or `SIGINT` stops every guest at once
@@ -18,7 +18,6 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use hypervisor_core::config::RESERVED;
 use hypervisor_core::plan::Stamp;
 use rustix::process::{Pid, Signal, kill_process};
 
@@ -48,7 +47,7 @@ pub fn listed(
         .into_iter()
         .filter_map(|entry| entry.into_string().ok())
         .filter_map(|entry| entry.strip_suffix(".toml").map(str::to_owned))
-        .filter(|name| !name.is_empty() && !RESERVED.contains(&name.as_str()) && disk(name))
+        .filter(|name| !name.is_empty() && disk(name))
         .collect();
     names.sort();
     names
@@ -382,10 +381,9 @@ mod tests {
             "nodisk.toml",
             ".toml",
             "x.toml.new",
-            "running.toml",
         ]
         .map(OsString::from);
-        let disks = ["vm", "dev", "x.toml.new", "running"];
+        let disks = ["vm", "dev", "x.toml.new"];
         assert_eq!(listed(entries, |name| disks.contains(&name)), ["dev", "vm"]);
     }
 

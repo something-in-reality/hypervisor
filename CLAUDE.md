@@ -10,7 +10,7 @@ rustdoc. "Interface" below is what locket, which runs the owner's guests, builds
 |---|---|---|
 | `core` | Configuration (`Config`, `Hardware`, the derivations), `plan` (live / at restart / refused), `memory` (the limit among peers), the agent `protocol`, `clipboard`'s connection, `input` mapping, `display` (the guest's mode on a screen, the frame mailbox, frame figures) | Linux and Mac |
 | `vz` | Everything that touches macOS: `Machine` over objc2-virtualization, the pasteboard, IOKit power, notifications, display windows and the custom GPU device | Mac |
-| `hypervisor` | The binary: `run` (one wait for a signal or the machine's stop, beside a 2 s tick on its own thread; also `plan`), `guests` (`run` without a file: every guest of the hypervisor's directory, each a child `run`), `list`, `display`, `console`, `connect`; `stop` (a stop's sequence within 50 s), `agent` (the tick's exchange with the guest), `ticker` (the tick's thread), `control` (the socket), `home` (the mount), `forward`, `reconcile`, `session` (the session agent's connection) | Mac (its modules but `run` and `session` test on Linux) |
+| `hypervisor` | The binary: `run` (one wait for a signal or the machine's stop, beside a 2 s tick on its own thread; also `plan`), `guests` (`run` without a file: every guest of the guests' directory, each a child `run`), `list`, `display`, `console`, `connect`; `stop` (a stop's sequence within 50 s), `agent` (the tick's exchange with the guest), `ticker` (the tick's thread), `control` (the socket), `home` (the mount), `forward`, `reconcile`, `session` (the session agent's connection) | Mac (its modules but `run` and `session` test on Linux) |
 | `agent` | The guest side: sync, clock, battery, notifications, uinput devices, the session's clipboard and outputs | Linux |
 | `gputest` | The GPU path's checks in a test guest on the Mac, run from dev (`cargo run --release -p gputest -- change`), one table; see "GPU tests" | Linux |
 | `devices` | The virtio-gpu device's state machine over a `gpu::Renderer`, tested with a recording one; `gpu::Venus` (feature `gpu`) is rutabaga and virglrenderer | Linux and Mac; `Venus` links on the Mac |
@@ -107,14 +107,14 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   signs it. `darwinModules.host` is the Mac's side (below), without options.
   `nixosModules.guest` is the guest's side, with the option `hypervisor.home`;
   `packages.aarch64-linux.hypervisor-agent` is what it runs.
-- **The hypervisor's directory**, `~/Library/Application Support/hypervisor`
-  (`config::directory`), is where guests are made: `<name>.toml` and, by default, its directory
-  `<name>/`. Its own entries are `identity/` and `running/`, names no guest may take
-  (`config::RESERVED`).
+- **The guests' directory**, `/Library/Application Support/hypervisor` (`config::DIRECTORY`), the
+  Mac's, is where guests are made: `<name>.toml` and, by default, its directory `<name>/`. The
+  hypervisor's own state, `identity/` and `running/`, is the user's, in
+  `~/Library/Application Support/hypervisor`.
 - **The Mac's module.** `darwinModules.host` (nix-darwin) runs `hypervisor-install` at each
   activation as `system.primaryUser`, puts `hypervisor` (the installed app's program) on the
   PATH, and runs the one launchd agent below, logging to `~/Library/Logs/hypervisor.log`. Each
-  activation makes the hypervisor's directory (the user's, 0700) and gives it one inherited
+  activation makes the guests' directory (the primary user's, 0700) and gives it one inherited
   entry, `user:<primaryUser> allow list,search,add_file,add_subdirectory,delete_child,read,
   write,append,delete,readattr,writeattr,readextattr,writeextattr,readsecurity,file_inherit,
   directory_inherit`, after removing any other: what root writes there (a guest's file, its
@@ -129,7 +129,7 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
 
   ```toml
   name = "dev"                              # the guest's host name; required
-  directory = "/var/lib/locket/guests/dev"  # holds disk.raw; default ~/Library/Application Support/hypervisor/<name>
+  directory = "/var/lib/locket/guests/dev"  # holds disk.raw; default /Library/Application Support/hypervisor/<name>
   disk_size = "200GiB"                      # disk.raw grows to at least this at a start
   memory = "12GiB"                          # the machine's memory; default the Mac's less 2 GiB; at least 2GiB; lowered live
   home = true                               # the guest's home mounted at ~/<name>; default false
@@ -166,12 +166,12 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
 - **The launchd agent**, one per Mac, `org.nixos.hypervisor`, in the owner's login session
   (`gui/<uid>`, where windows, sound and permission prompts live): `ProgramArguments`
   `~/Applications/Hypervisor.app/Contents/MacOS/hypervisor run`,
-  `KeepAlive.PathState.<the hypervisor's directory>` and no `RunAtLoad` (it starts once the
+  `KeepAlive.PathState.<the guests' directory>` and no `RunAtLoad` (it starts once the
   directory exists),
   `ExitTimeOut = 60`, `ProcessType = Interactive` (without it launchd throttles the job and its
   children) and `StandardErrorPath`, which receives all logging, each guest's lines as
   `<name>: <line>`.
-- **`hypervisor run`**, without a file, runs each `<name>.toml` of the hypervisor's directory
+- **`hypervisor run`**, without a file, runs each `<name>.toml` of the guests' directory
   whose `<name>/disk.raw` exists as a child `hypervisor run <directory>/<name>.toml`, one process per
   guest, listing the directory each second: a disk that appears is a guest booted. A guest whose
   process ends (it powered itself off, or its run failed) is run again at once, unless its run
@@ -179,7 +179,7 @@ as anything else that runs guests would. The hypervisor knows nothing of it.
   (`guests::Restarts`). A guest whose file or disk goes is sent SIGTERM, and SIGKILL after 55 s.
   SIGTERM stops every guest at once, so the agent ends within 50 s; `launchctl bootout` returns
   while the guests still shut down: their disks are free once the label is gone. The disk looked
-  for is `<name>/disk.raw` in the hypervisor's directory, the file's default `directory`.
+  for is `<name>/disk.raw` in the guests' directory, the file's default `directory`.
   `hypervisor run <file>` stays the one-guest form.
 - **A stop and the next start** are the "Stop" invariant above: a stop powers the guest off and
   a start boots it.
