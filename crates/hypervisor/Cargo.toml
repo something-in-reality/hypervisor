@@ -14,6 +14,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 rustix = { version = "1", features = ["termios", "fs", "net", "process"] }
+ruzstd = "0.9"
+gpt = "4"
+fatfs = { version = "0.3", default-features = false, features = ["std", "alloc"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 vz.workspace = true

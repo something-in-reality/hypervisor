@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -14,6 +14,7 @@ use hypervisor_core::plan::{self, Effect, Plan};
 use serde::Serialize;
 
 use crate::control::{self, Display, Displayed};
+use crate::credential::{self, Credential};
 use crate::launchd::{Agent, Job};
 use crate::store::{self, Store};
 use crate::{Error, file};
@@ -212,13 +213,15 @@ pub fn plan(store: &Store, definition: &Definition) -> Result<ExitCode, Error> {
 }
 
 /// `hypervisor apply`: defines the guest, or replaces its definition, which a running guest
-/// applies within 2 s; a new guest's disk is written from `image` (`-`, standard input). Then
-/// makes sure its launchd agent is loaded, which starts it. Prints the plan; nothing is written
-/// when it refuses a change.
+/// applies within 2 s; a new guest's disk is written from `image` (`-`, standard input) with
+/// `credentials` on its EFI system partition. Then makes sure its launchd agent is loaded, which
+/// starts it. Prints the plan; nothing is written when it refuses a change. Neither the image nor
+/// a credential's file is read when the guest has its disk.
 pub fn apply(
     store: &Store,
     definition: &Definition,
     image: Option<&Path>,
+    credentials: &[Credential],
 ) -> Result<ExitCode, Error> {
     let config = definition.config(store)?;
     let disk = config.disk();
@@ -237,7 +240,7 @@ pub fn apply(
         .create(&config.directory)
         .map_err(file(&config.directory))?;
     if let Some(image) = image.filter(|_| !disk.exists()) {
-        write_disk(image, &disk)?;
+        write_disk(image, &disk, credentials)?;
     }
     let path = config.definition();
     if store.read(&config.name).ok().as_ref() != Some(&config) {
@@ -270,18 +273,16 @@ pub fn apply(
 /// is sparse where the image is zero.
 const BLOCK: usize = 1 << 20;
 
+/// The first four bytes of a zstd frame: an image that begins with them is compressed.
+const ZSTD: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
 /// Writes the image at `image` (`-`: standard input) to `disk` through a file beside it, sparse
-/// where the image is zero, mode 0600.
-fn write_disk(image: &Path, disk: &Path) -> Result<(), Error> {
+/// where the image is zero, mode 0600, decompressed when it is zstd; then `credentials` on its EFI
+/// system partition. The file is renamed to `disk` once it is whole, so a failure leaves no disk.
+fn write_disk(image: &Path, disk: &Path, credentials: &[Credential]) -> Result<(), Error> {
     let part = disk.with_extension("part");
-    let written = if image == Path::new("-") {
-        copy_sparse(io::stdin().lock(), &part)
-    } else {
-        File::open(image)
-            .map_err(file(image))
-            .and_then(|source| copy_sparse(source, &part))
-    };
-    let renamed = written.and_then(|()| fs::rename(&part, disk).map_err(file(disk)));
+    let renamed = make_disk(image, &part, credentials)
+        .and_then(|()| fs::rename(&part, disk).map_err(file(disk)));
     if renamed.is_err() {
         // What is left of the copy is of no use.
         let _ = fs::remove_file(&part);
@@ -289,10 +290,15 @@ fn write_disk(image: &Path, disk: &Path) -> Result<(), Error> {
     renamed
 }
 
-/// Copies `source` into a new file at `path`, skipping blocks of zeros, and syncs it.
-fn copy_sparse(source: impl Read, path: &Path) -> Result<(), Error> {
-    let mut source = BufReader::with_capacity(BLOCK, source);
+/// Makes the disk at `path` from the image at `image`, with `credentials`, and syncs it. The
+/// credentials' files are read first, so a missing one fails before the image is read.
+fn make_disk(image: &Path, path: &Path, credentials: &[Credential]) -> Result<(), Error> {
+    let credentials = credentials
+        .iter()
+        .map(Credential::read)
+        .collect::<Result<Vec<_>, _>>()?;
     let mut target = File::options()
+        .read(true)
         .write(true)
         .create(true)
         .truncate(true)
@@ -301,6 +307,33 @@ fn copy_sparse(source: impl Read, path: &Path) -> Result<(), Error> {
     target
         .set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(file(path))?;
+    if image == Path::new("-") {
+        copy_image(io::stdin().lock(), &mut target, path)?;
+    } else {
+        let source = File::open(image).map_err(file(image))?;
+        copy_image(source, &mut target, path)?;
+    }
+    credential::write(&target, &credentials)?;
+    target.sync_all().map_err(file(path))
+}
+
+/// Copies the image `source` into `target`, at `path`, decompressed when it begins with a zstd
+/// frame.
+fn copy_image(source: impl Read, target: &mut File, path: &Path) -> Result<(), Error> {
+    let mut source = BufReader::with_capacity(BLOCK, source);
+    let mut magic = [0; ZSTD.len()];
+    let read = fill(&mut source, &mut magic).map_err(Error::Image)?;
+    let source = (&magic[..read]).chain(source);
+    if magic[..read] == ZSTD {
+        copy_sparse(Zstd::new(source), target, path)
+    } else {
+        copy_sparse(source, target, path)
+    }
+}
+
+/// Copies `source` into `target`, at `path`, from its start, skipping blocks of zeros, and sets
+/// its length to the bytes copied.
+fn copy_sparse(mut source: impl Read, target: &mut File, path: &Path) -> Result<(), Error> {
     let mut block = vec![0; BLOCK];
     let mut length = 0u64;
     loop {
@@ -318,8 +351,7 @@ fn copy_sparse(source: impl Read, path: &Path) -> Result<(), Error> {
         }
         length += read as u64;
     }
-    target.set_len(length).map_err(file(path))?;
-    target.sync_all().map_err(file(path))
+    target.set_len(length).map_err(file(path))
 }
 
 /// Reads until `block` is full or the source ends; returns the bytes read.
@@ -334,6 +366,61 @@ fn fill(source: &mut impl Read, block: &mut [u8]) -> io::Result<usize> {
         }
     }
     Ok(read)
+}
+
+/// A zstd stream decompressed: its frames one after another to the source's end, skippable frames
+/// skipped and each frame's content checksum checked, as `zstd -d` reads a file. A frame's window
+/// is at most 128 MiB, the limit `zstd -d` has by default (`ruzstd`'s too).
+struct Zstd<R> {
+    source: R,
+    frame: ruzstd::decoding::FrameDecoder,
+}
+
+impl<R: BufRead> Zstd<R> {
+    fn new(source: R) -> Self {
+        Zstd {
+            source,
+            frame: ruzstd::decoding::FrameDecoder::new(),
+        }
+    }
+}
+
+impl<R: BufRead> Read for Zstd<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        use ruzstd::decoding::BlockDecodingStrategy;
+        use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+        while self.frame.can_collect() == 0 {
+            if !self.frame.is_finished() {
+                self.frame
+                    .decode_blocks(&mut self.source, BlockDecodingStrategy::UptoBlocks(1))
+                    .map_err(io::Error::other)?;
+            } else if let Some(stated) = self.frame.get_checksum_from_data()
+                && self.frame.get_calculated_checksum() != Some(stated)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a zstd frame's content does not match its checksum",
+                ));
+            } else if self.source.fill_buf()?.is_empty() {
+                return Ok(0);
+            } else {
+                match self.frame.reset(&mut self.source) {
+                    Ok(()) => {}
+                    Err(FrameDecoderError::ReadFrameHeaderError(
+                        ReadFrameHeaderError::SkipFrame { length, .. },
+                    )) => {
+                        let skipped =
+                            io::copy(&mut (&mut self.source).take(length.into()), &mut io::sink())?;
+                        if skipped < length.into() {
+                            return Err(io::ErrorKind::UnexpectedEof.into());
+                        }
+                    }
+                    Err(error) => return Err(io::Error::other(error)),
+                }
+            }
+        }
+        self.frame.read(buffer)
+    }
 }
 
 /// How long `delete` waits for the guest to stop: launchd's `ExitTimeOut`.
@@ -582,7 +669,7 @@ mod tests {
         let source = dir.path().join("image.raw");
         fs::write(&source, &image).unwrap();
         let disk = dir.path().join("disk.raw");
-        write_disk(&source, &disk).unwrap();
+        write_disk(&source, &disk, &[]).unwrap();
         assert_eq!(fs::read(&disk).unwrap(), image);
         assert_eq!(
             fs::metadata(&disk).unwrap().permissions().mode() & 0o777,
@@ -590,17 +677,112 @@ mod tests {
         );
         assert!(!dir.path().join("disk.part").exists());
         // A missing image leaves nothing behind.
-        let missing = write_disk(&dir.path().join("none"), &dir.path().join("other.raw"));
+        let missing = write_disk(&dir.path().join("none"), &dir.path().join("other.raw"), &[]);
         assert!(matches!(missing, Err(Error::File { .. })));
         assert!(!dir.path().join("other.part").exists());
         // A trailing block of zeros keeps the length.
         let zeros = dir.path().join("zeros.raw");
         fs::write(&zeros, vec![0u8; BLOCK + 1]).unwrap();
-        write_disk(&zeros, &disk.with_file_name("z.raw")).unwrap();
+        write_disk(&zeros, &disk.with_file_name("z.raw"), &[]).unwrap();
         assert_eq!(
             fs::metadata(dir.path().join("z.raw")).unwrap().len(),
             BLOCK as u64 + 1
         );
+        // An image shorter than zstd's magic, or one that only begins like it, is raw.
+        for image in [&ZSTD[..2], &[0x28, 0xB5, 0x2F, 0xFC, 1]] {
+            fs::write(&source, image).unwrap();
+            let disk = dir.path().join("short.raw");
+            write_disk(&source, &disk, &[]).unwrap();
+            assert_eq!(fs::read(&disk).unwrap(), image);
+            fs::remove_file(&disk).unwrap();
+        }
+    }
+
+    fn compressed(image: &[u8]) -> Vec<u8> {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        compress_to_vec(image, CompressionLevel::Fastest)
+    }
+
+    #[test]
+    fn a_zstd_image_is_written_as_its_raw_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("image.raw");
+        credential::tests::disk(&raw, credential::tests::Holds::Esp);
+        let image = fs::read(&raw).unwrap();
+        let one = compressed(&image);
+        let disk = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            let disk = dir.path().join(format!("{name}.disk"));
+            write_disk(&path, &disk, &[]).map(|()| fs::read(&disk).unwrap())
+        };
+        assert_eq!(disk("one.zst", &one).unwrap(), image);
+        // Frames one after another, a skippable one between them.
+        let (first, second) = image.split_at(BLOCK + 3);
+        let skippable = [&[0x50, 0x2A, 0x4D, 0x18, 3, 0, 0, 0][..], b"abc"].concat();
+        let frames = [compressed(first), skippable, compressed(second)].concat();
+        assert_eq!(disk("frames.zst", &frames).unwrap(), image);
+        // The disk is sparse where the image is zero: the partition's last MiB.
+        let made = dir.path().join("frames.zst.disk");
+        assert!(sparse(&made) <= image.len() as u64 - BLOCK as u64);
+
+        // A frame whose content is not its checksum's, or that ends early, is not a disk.
+        let mut corrupt = one.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 1;
+        let truncated = &one[..one.len() / 2];
+        for (name, bytes) in [("corrupt.zst", &corrupt[..]), ("truncated.zst", truncated)] {
+            assert!(matches!(disk(name, bytes), Err(Error::Image(_))), "{name}");
+            assert!(!dir.path().join(format!("{name}.disk")).exists());
+            assert!(!dir.path().join(format!("{name}.part")).exists());
+        }
+    }
+
+    /// The bytes a file takes on its file system.
+    fn sparse(path: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).unwrap().blocks() * 512
+    }
+
+    #[test]
+    fn a_new_disk_has_its_credentials() {
+        use credential::tests::{Holds, on_esp};
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("image.raw");
+        credential::tests::disk(&raw, Holds::Esp);
+        let zst = dir.path().join("image.raw.zst");
+        fs::write(&zst, compressed(&fs::read(&raw).unwrap())).unwrap();
+        let secret = dir.path().join("vm.cred");
+        fs::write(&secret, b"identity").unwrap();
+        let credentials = [credential::parse(&format!("locket={}", secret.display())).unwrap()];
+        let disk = dir.path().join("disk.raw");
+        write_disk(&zst, &disk, &credentials).unwrap();
+        let made = File::open(&disk).unwrap();
+        assert_eq!(on_esp(&made, "loader/credentials/locket.cred"), b"identity");
+        assert!(!dir.path().join("disk.part").exists());
+
+        // A disk the credentials cannot be written to, and a credential that does not read,
+        // leave no disk and say why.
+        let linux = dir.path().join("linux.raw");
+        credential::tests::disk(&linux, Holds::Linux);
+        let missing = [credential::parse("locket=/nonexistent/vm.cred").unwrap()];
+        let other = dir.path().join("other.raw");
+        let refused = [
+            (
+                write_disk(&linux, &other, &credentials),
+                "no EFI system partition",
+            ),
+            (
+                write_disk(&raw, &other, &missing),
+                "`/nonexistent/vm.cred` was not read",
+            ),
+        ];
+        for (written, said) in refused {
+            let line = crate::chain(&written.unwrap_err());
+            assert!(line.contains(said), "{line}");
+            assert!(!other.exists());
+            assert!(!dir.path().join("other.part").exists());
+        }
     }
 
     #[test]

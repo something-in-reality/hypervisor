@@ -11,7 +11,7 @@ guests drives (a shell, nix-darwin, locket), without knowing the hypervisor's fi
 |---|---|---|
 | `core` | Configuration (`Config`, `Hardware`, the derivations), `plan` (live / at restart / refused), `memory` (the limit among peers), the agent `protocol`, `clipboard`'s connection, `input` mapping, `display` (the guest's mode on a screen, the frame mailbox, frame figures) | Linux and Mac |
 | `vz` | Everything that touches macOS: `Machine` over objc2-virtualization, the pasteboard, IOKit power, notifications, display windows and the custom GPU device | Mac |
-| `hypervisor` | The binary: `define` (`apply`, `plan`, `delete`, `list`: a definition from the command line), `store` (`~/.hypervisor`: the guests' directories), `launchd` (a guest's agent), `run` (one wait for a signal or the machine's stop, beside a 2 s tick on its own thread), `display`, `console`, `connect`; `stop` (a stop's sequence within 50 s), `agent` (the tick's exchange with the guest), `ticker` (the tick's thread), `control` (the socket), `home` (the mount), `forward`, `reconcile`, `session` (the session agent's connection) | Mac (its modules but `run` and `session` test on Linux) |
+| `hypervisor` | The binary: `define` (`apply`, `plan`, `delete`, `list`: a definition from the command line), `credential` (a new disk's systemd credentials, on its ESP), `store` (`~/.hypervisor`: the guests' directories), `launchd` (a guest's agent), `run` (one wait for a signal or the machine's stop, beside a 2 s tick on its own thread), `display`, `console`, `connect`; `stop` (a stop's sequence within 50 s), `agent` (the tick's exchange with the guest), `ticker` (the tick's thread), `control` (the socket), `home` (the mount), `forward`, `reconcile`, `session` (the session agent's connection) | Mac (its modules but `run` and `session` test on Linux) |
 | `agent` | The guest side: sync, clock, battery, notifications, uinput devices, the session's clipboard and outputs | Linux |
 | `gputest` | The GPU path's checks in a test guest on the Mac, run from dev (`cargo run --release -p gputest -- change`), one table; see "GPU tests" | Linux |
 | `devices` | The virtio-gpu device's state machine over a `gpu::Renderer`, tested with a recording one; `gpu::Venus` (feature `gpu`) is rutabaga and virglrenderer | Linux and Mac; `Venus` links on the Mac |
@@ -101,8 +101,8 @@ module, `services.hypervisor`), `guest.nix` (the NixOS guest module), `scratch.n
 ## Interface
 
 A guest is defined, changed, listed and deleted through the command line; nothing outside the
-hypervisor writes its files. locket's provider drives it as any program would (`apply`, `delete`,
-`list --json`, labels for ownership).
+hypervisor writes its files. A Mac's own guests are declared in its nix-darwin configuration
+(`services.hypervisor.guests`), which the module applies with the same command line.
 
 - **Flake outputs.** `packages.aarch64-darwin.hypervisor` is the unsigned bundle,
   `$out/Applications/Hypervisor.app`, never run from the store: macOS grants the virtualization
@@ -118,14 +118,25 @@ hypervisor writes its files. locket's provider drives it as any program would (`
   their layout is not an interface.
 - **`hypervisor apply <name> [--memory SIZE] [--disk SIZE] [--no-home] [--no-sound | --sound output|input…]
   [--nested-virtualization] [--rosetta] [--share PATH[:ro]]… [--forward ADDR:PORT=vsock:PORT]…
-  [--usb IMAGE[:ro]]… [--label KEY=VALUE]… [--image FILE|-] [--json]`** defines the guest or
-  replaces its definition. The arguments are the whole definition: an option left out is its
-  default (memory: the Mac's less 2 GiB; the home and both sound streams on, as the display is:
-  the Mac offers them and the guest's module decides whether it uses them; everything else off
-  or empty), so applying the same
-  arguments again changes nothing. A guest without a disk needs `--image`: a raw disk image,
-  `-` for standard input, written sparse (zero blocks skipped) to `disk.raw`; the image is not
-  read when the disk exists. Then the guest's launchd agent is written and, unless it is loaded,
+  [--usb IMAGE[:ro]]… [--label KEY=VALUE]… [--image FILE|-] [--credential NAME=FILE]… [--json]`**
+  defines the guest or replaces its definition. The arguments are the whole definition: an
+  option left out is its default (memory: the Mac's less 2 GiB; the home and both sound streams
+  on, as the display is: the Mac offers them and the guest's module decides whether it uses
+  them; everything else off or empty), so applying the same arguments again changes nothing. A
+  guest without a disk needs `--image`: a raw disk image, or one compressed with zstd (it begins
+  with the frame magic `28 B5 2F FD`; its frames are decompressed one after another, each
+  checksum checked, as `zstd -d` does), `-` for standard input, written sparse (zero blocks
+  skipped) to `disk.raw`; the image is not read when the disk exists. Each `--credential NAME=FILE` is a systemd credential of that new disk: FILE's bytes are
+  written to `/loader/credentials/<NAME>.cred` on its ESP (the GPT's first partition of type EFI
+  System, read with 512-byte blocks; a FAT volume), where systemd keeps credentials on the ESP,
+  making `loader/` and `credentials/` where absent and replacing the file. NAME is letters,
+  digits, `.`, `_`, `-` and `@`, not `.` or `..`; FILE is not `-` (standard input is the
+  image's). FILE is read only when the disk is made, as the image is, so an absent FILE is no
+  error for a guest that has its disk. The disk is made as `disk.part`, its credentials written,
+  and renamed to `disk.raw`: a disk never exists without them, and a failure (no GPT, no ESP, an
+  ESP that is not FAT, a FILE that does not read) leaves no disk and says why. Credentials are not
+  part of the definition: `config.toml` does not hold them, and `plan` neither takes nor shows
+  them. Then the guest's launchd agent is written and, unless it is loaded,
   loaded, which starts the guest; a running guest applies the new definition within 2 s. It
   prints the plan (below) and exits 0; a refused change prints the plan, writes nothing and
   exits 1. `--json` prints the changes as one array of `{property, old, new, effect, reason?}`,
@@ -173,16 +184,23 @@ hypervisor writes its files. locket's provider drives it as any program would (`
     signed at each activation by `hypervisor-install`, as the user;
   - `identity` (default `null`: `~/.hypervisor/identity.pem`, created when missing): a file with
     the signing key and certificate in PEM, readable by the user (a secret's path);
-  - `guests.<name>`: `memory`, `disk` (sizes, or `null`), `image` (a raw disk image, read when
-    the guest has no disk), `home`, `sound.output`, `sound.input` (each default true),
-    `nestedVirtualization`,
-    `rosetta`, `shares` (`{ path; readOnly; }`), `forwards` (`{ listen; guest; }`), `usb`
+  - `guests.<name>`: `memory`, `disk` (sizes, or `null`), `image` (a disk image, raw or
+    compressed with zstd, read when the guest has no disk), `credentials` (`attrsOf str`, a
+    credential's name to a file: the systemd credentials of a disk made from `image`), `home`,
+    `sound.output`, `sound.input` (each default true), `nestedVirtualization`, `rosetta`,
+    `shares` (`{ path; readOnly; }`), `forwards` (`{ listen; guest; }`), `usb`
     (`{ image; readOnly; }`), `labels` (`attrsOf str`); each applied at activation with
-    `hypervisor apply`, a failure said and not fatal. A declaration removed leaves its guest;
+    `hypervisor apply`, a failure said and not fatal. A declaration removed leaves its guest.
+    The activation runs as root and the CLI as `user`, so credentials are handed over as
+    systemd's `LoadCredential=` does: root copies each file that exists into a fresh directory
+    of `user`'s (`mktemp -d` in `/tmp`, mode 0700, each copy 0400), passes `--credential
+    <name>=<dir>/<name>` for every declared credential (an absent file fails the apply only when
+    it makes the disk) and removes the directory after the apply, whatever its outcome. Guest
+    and credential names are checked by assertions;
   - `command` (read-only): the `hypervisor` wrapper, also on the PATH, which run by root runs
-    the CLI as `user` (`sudo --user --set-home`), so a root daemon (locketd) drives the user's
-    guests through it.
-  It works with or without locket, and touches no guest it does not declare.
+    the CLI as `user` (`sudo --user --set-home`), so a root daemon drives the user's guests
+    through it.
+  It touches no guest it does not declare.
 - **Install.** `hypervisor-install [--app <bundle>] [--identity <file>] [--destination <dir>]
   [--identifier <id>]`, as the owner's user: it asks nothing and uses no keychain. It creates the
   identity when missing (`~/.hypervisor/identity.pem`, mode 0600: the key and its self-signed
@@ -554,9 +572,10 @@ hypervisor writes its files. locket's provider drives it as any program would (`
   shell answers for that target with the version alone) and `cargo test --workspace`.
 - Tests are in-process Rust tests of logic, with property tests (proptest) where a law holds:
   configuration and its errors, plans, the memory limit, a stop's sequence and budget, the
-  agent's exchange and wire, reconcile, the definitions' directory, the command line, a guest's
-  agent, the control socket, forwards, the console, the clipboard's connection, input mapping,
-  the display's model. The suite runs in under a second. What
+  agent's exchange and wire, reconcile, the definitions' directory, a new disk (a zstd image,
+  credentials on its ESP, in a GPT disk the test makes), the command line, a guest's agent, the
+  control socket, forwards, the console, the clipboard's connection, input mapping, the
+  display's model. The suite runs in under a second. What
   touches Virtualization.framework, AppKit or IOKit (`vz`, and `run` and `session` of the
   binary) has no tests: what it decides is a function of `core` or of a module above.
 - One quiet benchmark, the same clean release build of nixpkgs' ripgrep source with nixpkgs'

@@ -10,6 +10,7 @@ use hypervisor_core::chain;
 use hypervisor_core::plan::Plan;
 
 use control::{Display, Displayed};
+use credential::Credential;
 use define::Definition;
 use store::Store;
 
@@ -17,6 +18,7 @@ mod agent;
 mod connect;
 mod console;
 mod control;
+mod credential;
 mod define;
 mod forward;
 mod home;
@@ -46,10 +48,16 @@ enum Command {
     Apply {
         #[command(flatten)]
         definition: Definition,
-        /// The raw disk image of a guest that has no disk yet; `-` reads standard input. Read
-        /// only for a new guest.
+        /// The disk image of a guest that has no disk yet, raw or compressed with zstd; `-` reads
+        /// standard input. Read only for a new guest.
         #[arg(long, value_name = "FILE")]
         image: Option<PathBuf>,
+        /// A systemd credential of the new disk: FILE's bytes are written to
+        /// /loader/credentials/<NAME>.cred on the image's EFI system partition. NAME is letters,
+        /// digits, `.`, `_`, `-` and `@`. Read only with the image; not part of the definition.
+        /// Repeatable.
+        #[arg(long, value_name = "NAME=FILE", value_parser = credential::parse)]
+        credential: Vec<Credential>,
     },
     /// Print what `apply` with these arguments would change, and change nothing.
     ///
@@ -112,6 +120,9 @@ enum Error {
     },
     #[error(transparent)]
     Config(#[from] hypervisor_core::config::Error),
+    /// A new disk's credentials were not written; the disk was not made.
+    #[error(transparent)]
+    Credential(#[from] credential::Error),
     #[cfg(target_os = "macos")]
     #[error(transparent)]
     Machine(#[from] vz::Error),
@@ -186,9 +197,11 @@ fn display(store: &Store, name: String, action: Action) -> Result<ExitCode, Erro
 fn main() -> ExitCode {
     let command = Command::parse();
     let result = Store::open().and_then(|store| match command {
-        Command::Apply { definition, image } => {
-            define::apply(&store, &definition, image.as_deref())
-        }
+        Command::Apply {
+            definition,
+            image,
+            credential,
+        } => define::apply(&store, &definition, image.as_deref(), &credential),
         Command::Plan { definition } => define::plan(&store, &definition),
         Command::Delete { guest } => define::delete(&store, &guest),
         Command::List { json } => define::list(&store, json),
@@ -218,6 +231,37 @@ mod tests {
     fn the_command_line_is_consistent() {
         use clap::CommandFactory;
         Command::command().debug_assert();
+    }
+
+    /// `--credential` is `apply`'s alone, beside `--image`, and its name is checked.
+    #[test]
+    fn a_credential_is_applys() {
+        let parse = |arguments: &[&str]| Command::try_parse_from(arguments.iter().copied());
+        let image = ["hypervisor", "apply", "vm", "--image", "base.raw.zst"];
+        let credentials = ["--credential", "locket=/run/vm.cred", "--credential=b@c=/d"];
+        match parse(&[&image[..], &credentials].concat()) {
+            Ok(Command::Apply { credential, .. }) => assert_eq!(
+                credential,
+                [
+                    credential::parse("locket=/run/vm.cred").unwrap(),
+                    credential::parse("b@c=/d").unwrap(),
+                ]
+            ),
+            _ => panic!("`apply` takes credentials"),
+        }
+        for refused in [
+            &[&image[..], &["--credential", "../x=/f"]].concat()[..],
+            &[&image[..], &["--credential", "x=-"]].concat(),
+            &[
+                "hypervisor",
+                "plan",
+                "vm",
+                "--credential",
+                "locket=/run/vm.cred",
+            ],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

@@ -38,6 +38,7 @@ name it:
 
 ```sh
 hypervisor apply work --memory 12GiB --disk 100GiB --image disk.raw   # define and start
+hypervisor apply dev --image base.raw.zst --credential host=host.cred   # zstd; a credential on the ESP
 hypervisor apply work --memory 16GiB --disk 100GiB   # change: prints what applies live, what at restart
 hypervisor plan work --memory 8GiB --disk 100GiB --no-sound   # the same, without applying it
 hypervisor list                # every guest: running or stopped, memory, disk, displays, labels
@@ -50,8 +51,10 @@ hypervisor delete work         # stop it and remove it, disk included
 Each guest is a directory of `~/.hypervisor` and one launchd agent of yours,
 `local.hypervisor.guest.<name>`, which runs `hypervisor run <name>`: it starts the guest at
 login and again whenever it stops. `--json` on `apply`, `plan` and `list` is for programs;
-`--label key=value` records who owns a guest, and `list` shows it. CLAUDE.md's "Interface" is
-the whole of it.
+`--label key=value` records who owns a guest, and `list` shows it. `--image` is raw or compressed
+with zstd; `--credential name=file` writes that file to `/loader/credentials/<name>.cred` on the
+new disk's EFI system partition, where systemd finds it at the first boot. CLAUDE.md's
+"Interface" is the whole of it.
 
 ssh reaches the guest's own sshd over virtio-vsock:
 
@@ -93,6 +96,7 @@ services.hypervisor = {
     memory = "12GiB";
     disk = "100GiB";
     image = "${work.config.system.build.image}/disk.raw";
+    credentials.host = "/run/secrets/work.cred";   # read as root, only when the disk is made
   };
 };
 ```
@@ -111,9 +115,9 @@ CLAUDE.md has the layout, the invariants, and how to build, test and run a scrat
 
 **With locket.**
 - The hypervisor knows nothing of locket.
-- locket's provider runs `hypervisor apply`, `delete` and `list --json` (through
-  `services.hypervisor.command`, as the guests' user), and marks its guests with labels; it
-  writes none of the hypervisor's files.
+- locket declares a Mac's guests in its nix-darwin configuration (`services.hypervisor.guests`),
+  a new guest's identity as a systemd credential (`credentials`); it writes none of the
+  hypervisor's files.
 - locket imports `darwinModules.default` into the Mac and the guest module into the guest.
 
 **With macOS.**
