@@ -59,9 +59,9 @@ let
           locket = "/run/secrets/vm.cred";
         };
         description = ''
-          systemd credentials of a disk made from `image`: each file, read as root at
-          activation, is written to `/loader/credentials/<name>.cred` on the new disk's ESP.
-          Read only when the guest has no disk.
+          systemd credentials of a disk made from `image`: each file, read as root at an
+          activation before the guest has its disk, is written to
+          `/loader/credentials/<name>.cred` on the new disk's ESP.
         '';
       };
       home = mkOption {
@@ -193,30 +193,28 @@ let
 
   # A declared guest's apply in the activation, which runs as root; one that is not applied (its
   # image, a refused change, no login session for its agent yet) is said and does not stop the
-  # activation. A guest's credentials reach `user` as systemd's `LoadCredential=` hands them to a
-  # service: root reads each file that exists and copies it, mode 0400 and the user's, into a
-  # fresh directory of the user's, mode 0700, which is removed after the apply whatever its
-  # outcome. Every declared credential is passed, so one whose file is absent fails the apply only
-  # when it makes the disk. The directory is in /tmp, which the user can reach: root's own
-  # temporary directory may not be.
+  # activation. Before the guest has its disk, `~/.hypervisor/<name>/disk.raw` of `user`, its
+  # credentials reach `user` as systemd's `LoadCredential=` hands them to a service: root reads
+  # each file that exists and copies it, mode 0400 and the user's, into a fresh directory of the
+  # user's, mode 0700, which is removed after the apply whatever its outcome. Every declared
+  # credential is passed, so one whose file is absent fails the apply that makes the disk. The
+  # directory is in /tmp, which the user can reach: root's own temporary directory may not be. Once
+  # the guest has its disk, no credential is read or copied.
   activate =
     name: guest:
     let
       user = lib.escapeShellArg cfg.user;
-      applied = ''
+      # The apply, passing each of `credentials` from the directory `$hypervisor_credentials`.
+      applied = credentials: ''
         ${lib.getExe wrapper} ${lib.escapeShellArgs (apply name guest)} ${
           lib.concatMapStrings (
             credential:
             ''--credential=${lib.escapeShellArg credential}="$hypervisor_credentials"/${lib.escapeShellArg credential} ''
-          ) (lib.attrNames guest.credentials)
+          ) credentials
         }\
           || echo "hypervisor: guest \`${name}\` not applied" >&2
       '';
-    in
-    if guest.credentials == { } then
-      applied
-    else
-      ''
+      copied = ''
         hypervisor_credentials=$(/usr/bin/mktemp -d /tmp/hypervisor-credentials.XXXXXXXX) || hypervisor_credentials=
         if [ -n "$hypervisor_credentials" ] && /usr/sbin/chown ${user} "$hypervisor_credentials"; then
           ${lib.concatStrings (
@@ -227,11 +225,23 @@ let
               fi
             '') guest.credentials
           )}
-          ${applied}
+          ${applied (lib.attrNames guest.credentials)}
         else
           echo "hypervisor: guest \`${name}\` not applied: no directory for its credentials" >&2
         fi
         if [ -n "$hypervisor_credentials" ]; then /bin/rm -rf "$hypervisor_credentials" || true; fi
+      '';
+    in
+    if guest.credentials == { } then
+      applied [ ]
+    else
+      ''
+        hypervisor_home=$(/usr/bin/dscl . -read /Users/${user} NFSHomeDirectory | /usr/bin/sed 's/^NFSHomeDirectory: //')
+        if [ -n "$hypervisor_home" ] && [ -e "$hypervisor_home"/.hypervisor/${lib.escapeShellArg name}/disk.raw ]; then
+          ${applied [ ]}
+        else
+          ${copied}
+        fi
       '';
 in
 {
