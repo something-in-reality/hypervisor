@@ -2,6 +2,8 @@
 //! whose position is the Mac cursor's over the guest's displays, with a mouse's buttons and
 //! high-resolution wheels.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{Device, InputEvent, POINTER};
@@ -23,7 +25,7 @@ pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
 
 /// The Linux key code (`KEY_*`) of a Mac virtual key code (`kVK_*`).
-pub fn key(mac: u16) -> Option<u16> {
+fn key(mac: u16) -> Option<u16> {
     let linux = match mac {
         0x00 => 30,  // A
         0x01 => 31,  // S
@@ -147,8 +149,73 @@ pub fn key(mac: u16) -> Option<u16> {
     Some(linux)
 }
 
+/// Caps Lock's Mac virtual key code.
+const CAPS_LOCK: u16 = 0x39;
+
+/// The modifier keys' Mac virtual key codes with their device-dependent flags in
+/// `NSEvent.modifierFlags`.
+const MODIFIERS: [(u16, usize); 8] = [
+    (0x3b, 0x0001), // Control
+    (0x38, 0x0002), // Shift
+    (0x3c, 0x0004), // right Shift
+    (0x37, 0x0008), // Command
+    (0x36, 0x0010), // right Command
+    (0x3a, 0x0020), // Option
+    (0x3d, 0x0040), // right Option
+    (0x3e, 0x2000), // right Control
+];
+
+/// The guest's keyboard as a window's key events drive it, by Mac virtual key code: the keys it
+/// holds down. Each method returns the events that bring the guest's device to the new state,
+/// none where it is there already.
+#[derive(Default)]
+pub struct Keyboard {
+    /// The Linux codes of the keys held down.
+    held: BTreeSet<u16>,
+}
+
+impl Keyboard {
+    /// Key `mac` goes down or up. A key the guest's keyboard lacks sends nothing.
+    pub fn key(&mut self, mac: u16, down: bool) -> Vec<InputEvent> {
+        let Some(code) = key(mac) else {
+            return Vec::new();
+        };
+        let changed = if down {
+            self.held.insert(code)
+        } else {
+            self.held.remove(&code)
+        };
+        if changed {
+            press(code, down).into()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Modifier key `mac` changed, after which the modifiers held are `flags`
+    /// (`NSEvent.modifierFlags`). Caps Lock, which macOS reports once a toggle, is pressed and
+    /// released.
+    pub fn modifier(&mut self, mac: u16, flags: usize) -> Vec<InputEvent> {
+        if mac == CAPS_LOCK {
+            return [self.key(mac, true), self.key(mac, false)].concat();
+        }
+        match MODIFIERS.iter().find(|(key, _)| *key == mac) {
+            Some((_, flag)) => self.key(mac, flags & flag != 0),
+            None => Vec::new(),
+        }
+    }
+
+    /// Releases every key held.
+    pub fn release(&mut self) -> Vec<InputEvent> {
+        std::mem::take(&mut self.held)
+            .into_iter()
+            .flat_map(|code| press(code, false))
+            .collect()
+    }
+}
+
 /// A key's press (`true`) or release on the keyboard, with its `SYN_REPORT`.
-pub fn press(code: u16, down: bool) -> [InputEvent; 2] {
+fn press(code: u16, down: bool) -> [InputEvent; 2] {
     [
         event(Device::Keyboard, EV_KEY, code, down.into()),
         event(Device::Keyboard, EV_SYN, 0, 0),
@@ -318,6 +385,90 @@ mod tests {
         assert_eq!(key(0x37), Some(125));
         assert_eq!(key(0x7e), Some(103));
         assert_eq!(key(0x3f), None);
+    }
+
+    const COMMAND: u16 = 0x37;
+    const RIGHT_COMMAND: u16 = 0x36;
+    const J: u16 = 0x26;
+    const COMMAND_FLAG: usize = 0x0008;
+
+    /// The keys pressed (`true`) and released, in order.
+    fn keys(events: &[InputEvent]) -> Vec<(u16, bool)> {
+        assert!(events.iter().all(|e| e.device == Device::Keyboard));
+        events
+            .iter()
+            .filter(|e| e.kind == EV_KEY)
+            .map(|e| (e.code, e.value == 1))
+            .collect()
+    }
+
+    #[test]
+    fn a_key_pressed_with_command_is_released_at_its_own_key_up() {
+        let mut keyboard = Keyboard::default();
+        let events = [
+            keyboard.modifier(COMMAND, COMMAND_FLAG),
+            keyboard.key(J, true),
+            keyboard.key(J, false),
+            keyboard.key(J, true),
+            keyboard.key(J, false),
+            keyboard.modifier(COMMAND, 0),
+        ]
+        .concat();
+        assert_eq!(
+            keys(&events),
+            [
+                (125, true),
+                (36, true),
+                (36, false),
+                (36, true),
+                (36, false),
+                (125, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_held_longer_than_command_stays_held_until_its_key_up() {
+        let mut keyboard = Keyboard::default();
+        keyboard.modifier(COMMAND, COMMAND_FLAG);
+        keyboard.key(J, true);
+        assert_eq!(keys(&keyboard.modifier(COMMAND, 0)), [(125, false)]);
+        assert_eq!(keys(&keyboard.key(J, false)), [(36, false)]);
+        assert!(keyboard.release().is_empty());
+    }
+
+    #[test]
+    fn each_command_key_is_held_by_its_own_flag() {
+        let mut keyboard = Keyboard::default();
+        keyboard.modifier(COMMAND, COMMAND_FLAG);
+        assert_eq!(
+            keys(&keyboard.modifier(RIGHT_COMMAND, COMMAND_FLAG | 0x0010)),
+            [(126, true)]
+        );
+        assert_eq!(keys(&keyboard.modifier(COMMAND, 0x0010)), [(125, false)]);
+        assert_eq!(keys(&keyboard.modifier(RIGHT_COMMAND, 0)), [(126, false)]);
+    }
+
+    #[test]
+    fn a_release_lifts_every_key_and_a_late_key_up_sends_nothing() {
+        let mut keyboard = Keyboard::default();
+        keyboard.modifier(COMMAND, COMMAND_FLAG);
+        keyboard.key(J, true);
+        assert_eq!(keys(&keyboard.release()), [(36, false), (125, false)]);
+        assert!(keyboard.key(J, false).is_empty());
+        assert!(keyboard.modifier(COMMAND, 0).is_empty());
+    }
+
+    #[test]
+    fn caps_lock_is_pressed_and_released_at_each_toggle() {
+        let mut keyboard = Keyboard::default();
+        for flags in [0x1_0000, 0] {
+            assert_eq!(
+                keys(&keyboard.modifier(CAPS_LOCK, flags)),
+                [(58, true), (58, false)]
+            );
+        }
+        assert!(keyboard.release().is_empty());
     }
 
     fn output(display: usize, x: i32, y: i32, width: u32, height: u32) -> Output {

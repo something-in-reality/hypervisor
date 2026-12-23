@@ -426,6 +426,7 @@ pub fn run<T: Send + 'static>(guest: &str, body: impl FnOnce(Screens) -> T + Sen
     }));
     // Each pointer move reaches the guest as it happens.
     NSEvent::setMouseCoalescingEnabled(false);
+    input::monitor_key_ups(mtm);
     if !scratch {
         input::tap_keys();
     }

@@ -187,6 +187,7 @@ pub(super) fn closed(mtm: MainThreadMarker, index: usize, regular: bool) {
     let Some(closing) = closing else {
         return;
     };
+    closing.view.release_keys();
     closing.window.setDelegate(None);
     // The window and its delegate are released once the close that runs the delegate is over.
     let closing = MainThreadBound::new(closing, mtm);
@@ -275,7 +276,8 @@ pub(super) struct Ivars {
 define_class!(
     /// Sets a display's mode from its window: when a live resize ends, when the window has
     /// entered or left full screen, when it is resized otherwise (zoomed, tiled), and when it
-    /// moves to another screen or its scale changes. Its close is the display's.
+    /// moves to another screen or its scale changes. Its close is the display's, and the keys held
+    /// in it are released when it stops being the key window: their key ups go elsewhere.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = Ivars]
@@ -339,6 +341,13 @@ define_class!(
         #[unsafe(method(windowDidChangeBackingProperties:))]
         fn window_did_change_backing_properties(&self, notification: &NSNotification) {
             self.settled(notification);
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _notification: &NSNotification) {
+            if let Some(view) = view(self.ivars().index) {
+                view.release_keys();
+            }
         }
 
         #[unsafe(method(windowWillClose:))]
