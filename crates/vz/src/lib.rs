@@ -3,7 +3,7 @@
 #![cfg(target_os = "macos")]
 
 mod app;
-pub mod custom;
+mod custom;
 mod display;
 mod gpu;
 pub mod pasteboard;

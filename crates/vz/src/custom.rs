@@ -1,5 +1,5 @@
 //! Virtualization.framework's custom virtio devices (macOS 27.0), which objc2-virtualization
-//! 0.3.2 lacks, declared from the 27.0 SDK headers.
+//! 0.3.2 lacks: what this crate uses of them, declared from the 27.0 SDK headers.
 #![expect(
     unsafe_code,
     reason = "class, protocol and method declarations copied from the macOS 27.0 SDK headers"
@@ -20,7 +20,7 @@ use dispatch2::DispatchQueue;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{ClassType, extern_class, extern_conformance, extern_methods, extern_protocol};
-use objc2_foundation::{NSArray, NSData, NSError, NSString, NSUInteger};
+use objc2_foundation::{NSArray, NSData, NSError, NSUInteger};
 use objc2_virtualization::VZVirtualMachineConfiguration;
 
 extern_class!(
@@ -39,41 +39,20 @@ impl VZCustomVirtioDeviceConfiguration {
         #[unsafe(method(new))]
         pub fn new() -> Retained<Self>;
 
-        #[unsafe(method(deviceID))]
-        pub fn deviceID(&self) -> u16;
-
         #[unsafe(method(setDeviceID:))]
         pub fn setDeviceID(&self, device_id: u16);
-
-        #[unsafe(method(PCIClassID))]
-        pub fn PCIClassID(&self) -> u8;
 
         #[unsafe(method(setPCIClassID:))]
         pub fn setPCIClassID(&self, pci_class_id: u8);
 
-        #[unsafe(method(PCISubclassID))]
-        pub fn PCISubclassID(&self) -> u8;
-
         #[unsafe(method(setPCISubclassID:))]
         pub fn setPCISubclassID(&self, pci_subclass_id: u8);
-
-        #[unsafe(method(virtioQueueCount))]
-        pub fn virtioQueueCount(&self) -> u16;
 
         #[unsafe(method(setVirtioQueueCount:))]
         pub fn setVirtioQueueCount(&self, virtio_queue_count: u16);
 
-        /// Features the guest must accept; `VIRTIO_F_VERSION_1` is always set.
-        #[unsafe(method(mandatoryFeatures))]
-        pub fn mandatoryFeatures(&self) -> Retained<VZVirtioFeatureSet>;
-
         #[unsafe(method(optionalFeatures))]
         pub fn optionalFeatures(&self) -> Retained<VZVirtioFeatureSet>;
-
-        #[unsafe(method(deviceSpecificConfiguration))]
-        pub fn deviceSpecificConfiguration(
-            &self,
-        ) -> Option<Retained<VZVirtioDeviceSpecificConfiguration>>;
 
         #[unsafe(method(setDeviceSpecificConfiguration:))]
         pub fn setDeviceSpecificConfiguration(
@@ -81,30 +60,14 @@ impl VZCustomVirtioDeviceConfiguration {
             configuration: Option<&VZVirtioDeviceSpecificConfiguration>,
         );
 
-        #[unsafe(method(provider))]
-        pub fn provider(&self) -> Option<Retained<VZCustomVirtioDeviceProvider>>;
-
         #[unsafe(method(setProvider:))]
         pub fn setProvider(&self, provider: Option<&VZCustomVirtioDeviceProvider>);
-
-        #[unsafe(method(maximumAllowedSharedMemoryRegionCount))]
-        pub fn maximumAllowedSharedMemoryRegionCount() -> NSUInteger;
-
-        #[unsafe(method(sharedMemoryRegions))]
-        pub fn sharedMemoryRegions(
-            &self,
-        ) -> Retained<NSArray<VZVirtioSharedMemoryRegionConfiguration>>;
 
         #[unsafe(method(setSharedMemoryRegions:))]
         pub fn setSharedMemoryRegions(
             &self,
             regions: &NSArray<VZVirtioSharedMemoryRegionConfiguration>,
         );
-
-        /// When `YES`, the device's delegate must implement the save and restore methods, or
-        /// the framework raises an exception.
-        #[unsafe(method(supportsSaveRestore))]
-        pub fn supportsSaveRestore(&self) -> bool;
 
         #[unsafe(method(setSupportsSaveRestore:))]
         pub fn setSupportsSaveRestore(&self, supports_save_restore: bool);
@@ -124,20 +87,12 @@ extern_conformance!(
 
 impl VZCustomVirtioDevice {
     extern_methods!(
-        #[unsafe(method(delegate))]
-        pub fn delegate(
-            &self,
-        ) -> Option<Retained<ProtocolObject<dyn VZCustomVirtioDeviceDelegate>>>;
-
         /// A weak property.
         #[unsafe(method(setDelegate:))]
         pub fn setDelegate(
             &self,
             delegate: Option<&ProtocolObject<dyn VZCustomVirtioDeviceDelegate>>,
         );
-
-        #[unsafe(method(deviceQueue))]
-        pub fn deviceQueue(&self) -> Retained<DispatchQueue>;
 
         /// Valid after `customVirtioDeviceDidAcceptDriverOk:`.
         #[unsafe(method(negotiatedFeatures))]
@@ -153,13 +108,6 @@ impl VZCustomVirtioDevice {
             physical_address: u64,
             length: usize,
         ) -> Option<Retained<VZGuestMemoryMapping>>;
-
-        /// Valid after `customVirtioDeviceDidAcceptDriverOk:`.
-        #[unsafe(method(queueAtIndex:))]
-        pub fn queueAtIndex(&self, index: u16) -> Option<Retained<VZVirtioQueue>>;
-
-        #[unsafe(method(requestDeviceReset))]
-        pub fn requestDeviceReset(&self);
 
         /// The new configuration's data must have the size of the previous one, or the
         /// framework raises an exception.
@@ -191,37 +139,8 @@ extern_protocol!(
         unsafe fn customVirtioDeviceDidAcceptDriverOk(&self, device: &VZCustomVirtioDevice);
 
         #[optional]
-        #[unsafe(method(customVirtioDeviceWillStop:))]
-        unsafe fn customVirtioDeviceWillStop(&self, device: &VZCustomVirtioDevice);
-
-        #[optional]
-        #[unsafe(method(customVirtioDeviceWillPause:))]
-        unsafe fn customVirtioDeviceWillPause(&self, device: &VZCustomVirtioDevice);
-
-        #[optional]
-        #[unsafe(method(customVirtioDeviceWillResume:))]
-        unsafe fn customVirtioDeviceWillResume(&self, device: &VZCustomVirtioDevice);
-
-        #[optional]
         #[unsafe(method(customVirtioDeviceWillReset:))]
         unsafe fn customVirtioDeviceWillReset(&self, device: &VZCustomVirtioDevice);
-
-        /// The device's state; empty when it has none, `None` fails the save.
-        #[optional]
-        #[unsafe(method(customVirtioDeviceSaveStateForRestore:))]
-        unsafe fn customVirtioDeviceSaveStateForRestore(
-            &self,
-            device: &VZCustomVirtioDevice,
-        ) -> Option<Retained<NSData>>;
-
-        /// `false` fails the restore.
-        #[optional]
-        #[unsafe(method(customVirtioDeviceShouldRestore:saveState:))]
-        unsafe fn customVirtioDeviceShouldRestore_saveState(
-            &self,
-            device: &VZCustomVirtioDevice,
-            save_state: &NSData,
-        ) -> bool;
     }
 );
 
@@ -273,14 +192,6 @@ impl VZCustomVirtioDeviceDelegateProvider {
             device_queue: &DispatchQueue,
             delegate: &ProtocolObject<dyn VZCustomVirtioDeviceConfigurationDelegate>,
         ) -> Retained<Self>;
-
-        #[unsafe(method(deviceQueue))]
-        pub fn deviceQueue(&self) -> Retained<DispatchQueue>;
-
-        #[unsafe(method(delegate))]
-        pub fn delegate(
-            &self,
-        ) -> Option<Retained<ProtocolObject<dyn VZCustomVirtioDeviceConfigurationDelegate>>>;
     );
 }
 
@@ -322,17 +233,8 @@ extern_conformance!(
 
 impl VZVirtioFeatureSet {
     extern_methods!(
-        #[unsafe(method(subset0))]
-        pub fn subset0(&self) -> u32;
-
         #[unsafe(method(setSubset0:))]
         pub fn setSubset0(&self, subset0: u32);
-
-        #[unsafe(method(subset1))]
-        pub fn subset1(&self) -> u32;
-
-        #[unsafe(method(setSubset1:))]
-        pub fn setSubset1(&self, subset1: u32);
     );
 }
 
@@ -373,9 +275,6 @@ impl VZVirtioDeviceSpecificConfiguration {
     extern_methods!(
         #[unsafe(method(initWithConfigurationData:))]
         pub fn initWithConfigurationData(this: Allocated<Self>, data: &NSData) -> Retained<Self>;
-
-        #[unsafe(method(configurationData))]
-        pub fn configurationData(&self) -> Retained<NSData>;
     );
 }
 
@@ -395,12 +294,6 @@ impl VZVirtioQueue {
         /// The next available element; notifications stay off until this returns `None`.
         #[unsafe(method(nextElement))]
         pub fn nextElement(&self) -> Option<Retained<VZVirtioQueueElement>>;
-
-        #[unsafe(method(queueIndex))]
-        pub fn queueIndex(&self) -> u16;
-
-        #[unsafe(method(queueSize))]
-        pub fn queueSize(&self) -> u16;
     );
 }
 
@@ -417,30 +310,11 @@ extern_conformance!(
 
 impl VZVirtioQueueElement {
     extern_methods!(
-        #[unsafe(method(readBuffersByteCount))]
-        pub fn readBuffersByteCount(&self) -> NSUInteger;
-
         #[unsafe(method(readBuffersAvailableByteCount))]
         pub fn readBuffersAvailableByteCount(&self) -> NSUInteger;
 
-        #[unsafe(method(writeBuffersByteCount))]
-        pub fn writeBuffersByteCount(&self) -> NSUInteger;
-
         #[unsafe(method(writeBuffersAvailableByteCount))]
         pub fn writeBuffersAvailableByteCount(&self) -> NSUInteger;
-
-        #[unsafe(method(writtenByteCount))]
-        pub fn writtenByteCount(&self) -> NSUInteger;
-
-        /// The remaining read buffers, referencing guest memory without a copy.
-        #[unsafe(method(readBuffers))]
-        pub fn readBuffers(&self) -> Retained<NSArray<NSData>>;
-
-        #[unsafe(method(peekIntoReadBuffersWithExactLength:error:_))]
-        pub fn peekIntoReadBuffersWithExactLength_error(
-            &self,
-            exact_length: NSUInteger,
-        ) -> Result<Retained<NSData>, Retained<NSError>>;
 
         #[unsafe(method(readBytesWithExactLength:error:_))]
         pub fn readBytesWithExactLength_error(
@@ -448,26 +322,8 @@ impl VZVirtioQueueElement {
             exact_length: NSUInteger,
         ) -> Result<Retained<NSData>, Retained<NSError>>;
 
-        /// # Safety
-        /// `buffer` is writable for `exact_length` bytes.
-        #[unsafe(method(readBytesIntoBuffer:exactLength:error:_))]
-        pub unsafe fn readBytesIntoBuffer_exactLength_error(
-            &self,
-            buffer: *mut c_void,
-            exact_length: NSUInteger,
-        ) -> Result<(), Retained<NSError>>;
-
         #[unsafe(method(writeData:error:_))]
         pub fn writeData_error(&self, data: &NSData) -> Result<(), Retained<NSError>>;
-
-        /// # Safety
-        /// `buffer` is readable for `exact_length` bytes.
-        #[unsafe(method(writeBuffer:exactLength:error:_))]
-        pub unsafe fn writeBuffer_exactLength_error(
-            &self,
-            buffer: *mut c_void,
-            exact_length: NSUInteger,
-        ) -> Result<(), Retained<NSError>>;
 
         /// Returns the element to the guest; a second call raises an exception.
         #[unsafe(method(returnToQueue))]
@@ -494,12 +350,6 @@ impl VZVirtioSharedMemoryRegionConfiguration {
             region_id: u8,
             size: u64,
         ) -> Retained<Self>;
-
-        #[unsafe(method(regionID))]
-        pub fn regionID(&self) -> u8;
-
-        #[unsafe(method(size))]
-        pub fn size(&self) -> u64;
     );
 }
 
@@ -516,12 +366,6 @@ extern_conformance!(
 
 impl VZVirtioSharedMemoryRegion {
     extern_methods!(
-        #[unsafe(method(regionID))]
-        pub fn regionID(&self) -> u8;
-
-        #[unsafe(method(size))]
-        pub fn size(&self) -> u64;
-
         /// # Safety
         /// `memory` is host memory of `size` bytes that stays mapped until unmapped; memory,
         /// offset and size are aligned to the host page size. The handler runs on the device's
@@ -554,18 +398,8 @@ impl VZVirtioSharedMemoryRegion {
 /// Implemented only for `VZVirtualMachineConfiguration`.
 pub unsafe trait VZVirtualMachineConfigurationMacOS27: ClassType + Sized {
     extern_methods!(
-        #[unsafe(method(customVirtioDevices))]
-        fn customVirtioDevices(&self) -> Retained<NSArray<VZCustomVirtioDeviceConfiguration>>;
-
         #[unsafe(method(setCustomVirtioDevices:))]
         fn setCustomVirtioDevices(&self, devices: &NSArray<VZCustomVirtioDeviceConfiguration>);
-
-        #[unsafe(method(label))]
-        fn label(&self) -> Option<Retained<NSString>>;
-
-        /// Non-empty, at most 64 characters, at least one not whitespace.
-        #[unsafe(method(setLabel:))]
-        fn setLabel(&self, label: Option<&NSString>);
     );
 }
 
