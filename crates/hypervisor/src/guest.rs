@@ -22,7 +22,6 @@ use vz::{App, Connection, Gpu, Machine, Screens, Serial, Stopped};
 use crate::agent::{self, Agent};
 use crate::console::Console;
 use crate::control::{self, Request, State};
-use crate::home::{Home, Keeper};
 use crate::session::Session;
 use crate::store::{Guest, Store};
 use crate::{Error, command, file, report};
@@ -101,11 +100,7 @@ pub fn run(store: &Store, name: Option<&str>) -> Result<(), Error> {
             let screens = screens.clone();
             move |outputs| screens.lay_out(outputs)
         });
-        let mounted = Home {
-            point: home.join(&guest.name),
-            share: guest.name.clone(),
-        };
-        let running = Running::new(guest, mounted, screens.clone(), events, received);
+        let running = Running::new(guest, screens.clone(), events, received);
         if let Err(error) = running.and_then(|running| running.run(session)) {
             tell(screens.any_open(), &error);
         }
@@ -170,8 +165,6 @@ fn raise_descriptors() {
 /// What stays through every boot.
 struct Running {
     guest: Guest,
-    /// Where the guest's home is mounted.
-    home: Home,
     console: Arc<Console>,
     gpu: Gpu,
     /// When the last machine was started.
@@ -185,7 +178,6 @@ struct Running {
 impl Running {
     fn new(
         guest: Guest,
-        home: Home,
         screens: Screens,
         events: Sender<Event>,
         received: Receiver<Event>,
@@ -211,7 +203,6 @@ impl Running {
         };
         Ok(Running {
             guest,
-            home,
             console,
             gpu,
             started,
@@ -224,7 +215,7 @@ impl Running {
     /// Boots the guest until it is off or the app is to quit.
     fn run(self, mut session: Session) -> Result<(), Error> {
         for boot in 0.. {
-            let (machine, home) = self.start(boot)?;
+            let machine = self.start(boot)?;
             let again = thread::scope(|scope| {
                 let (running, over) = mpsc::channel::<()>();
                 let mut links = Links {
@@ -243,7 +234,7 @@ impl Running {
                         }
                     }
                 });
-                let again = self.ended(&machine, boot, home);
+                let again = self.ended(&machine, boot);
                 drop(running);
                 again
             })?;
@@ -259,8 +250,8 @@ impl Running {
         Ok(())
     }
 
-    /// Reads the guest's file and boots a machine, whose home is mounted if the file asks for it.
-    fn start(&self, boot: u32) -> Result<(Arc<Machine>, Option<Keeper>), Error> {
+    /// Reads the guest's file and boots a machine.
+    fn start(&self, boot: u32) -> Result<Machine, Error> {
         let (config, hardware) = command::read(&self.guest, &vz::host())?;
         for key in &config.unknown {
             eprintln!("`config.toml`: no such key as `{key}`");
@@ -289,19 +280,7 @@ impl Running {
         let Hardware { cpus, memory, .. } = hardware;
         let name = &self.guest.name;
         eprintln!("guest `{name}` runs: {cpus} cpus, {}", Bytes(memory));
-        let machine = Arc::new(machine);
-        let home = config.home.then(|| {
-            let machine = Arc::downgrade(&machine);
-            Keeper::new(self.home.clone(), move || {
-                let machine = machine.upgrade().ok_or(io::ErrorKind::NotConnected)?;
-                machine.connect(445)
-            })
-        });
-        let home = home.and_then(|home| {
-            home.inspect_err(|error| eprintln!("the guest's home is not mounted: {error}"))
-                .ok()
-        });
-        Ok((machine, home))
+        Ok(machine)
     }
 
     /// Grows the disk to the size that the file states.
@@ -319,12 +298,11 @@ impl Running {
     }
 
     /// Waits until the machine of `boot` has stopped. Returns whether the guest boots again.
-    fn ended(&self, machine: &Machine, boot: u32, home: Option<Keeper>) -> Result<bool, Error> {
+    fn ended(&self, machine: &Machine, boot: u32) -> Result<bool, Error> {
         let started = Instant::now();
         loop {
             match self.received.recv() {
                 Ok(Event::Quit) | Err(_) => {
-                    drop(home);
                     self.power_off(machine, boot);
                     return Ok(false);
                 }

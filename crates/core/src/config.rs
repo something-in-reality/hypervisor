@@ -112,9 +112,6 @@ pub struct Config {
     /// The disk grows to at least this size at a start.
     pub disk_size: Option<Bytes>,
     pub sound: Sound,
-    /// Whether the guest's home is mounted at `~/<name>` on the Mac.
-    #[serde(skip_serializing)]
-    pub home: bool,
     /// Whether the guest has `/dev/kvm`, at the price of slower wakeups of its threads.
     pub nested_virtualization: bool,
     /// The keys of the file that mean nothing.
@@ -239,9 +236,8 @@ a = "b"
                 output: true,
                 input: false,
             },
-            home: true,
             nested_virtualization: true,
-            unknown: vec!["labels".into(), "sound.video".into()],
+            unknown: vec!["home".into(), "labels".into(), "sound.video".into()],
         };
         let mut unknown = config.unknown.clone();
         unknown.sort();

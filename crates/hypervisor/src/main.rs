@@ -14,10 +14,8 @@ mod agent;
 mod command;
 mod console;
 mod control;
-mod forward;
 #[cfg(target_os = "macos")]
 mod guest;
-mod home;
 #[cfg(target_os = "macos")]
 mod session;
 mod store;

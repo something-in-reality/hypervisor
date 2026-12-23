@@ -38,9 +38,6 @@ letters, digits and `-`.
   nested_virtualization = false  # /dev/kvm in the guest, from an M3 on; its threads wake more slowly
   ```
 
-With `home = true` in the file, a guest that has the NixOS module's `hypervisor.home` shows its user's home on
-the Mac at `~/<guest>` while it runs.
-
 The app reads the file at each boot. It ignores a key that it does not know, and names it in
 `hypervisor.log`, which is beside the file with the serial console's `console.log`.
 

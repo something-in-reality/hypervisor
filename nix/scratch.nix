@@ -32,7 +32,6 @@ in
 
   networking.hostName = "scratch";
   system.stateVersion = "26.11";
-  hypervisor.home = null;
 
   # The disk image.
   image.repart = {
