@@ -91,101 +91,42 @@ module does.
 
 ## GPU tests
 
-- `gputest change` is gate 1, for any change to the driver stack, the device or the presenter. Its
-  checks, each a row of one table with its verdict and seconds:
-  - `gpu-check` and `replay`, on the Mac with no guest and before it starts (the guest holds the
-    Mac's lock): `nix run .#gpu-check` and `.#gpu-replay` (see "Build and test") of the commit
-    `--rev` (default this tree's HEAD), built on the Mac. `gpu-check` passes when it exits 0; `replay` when it replays frames
-    with their passes timed, and its speed is its line: passes, GPU ms and wall ms a frame;
-  - `upload`: `guest/upload.c`, 900 GL texture uploads (row length, skipped pixels and rows,
-    alignment, from memory and a pixel buffer, whole and sub-rectangles; widths 61 and 3600, whose
-    rows are not a multiple of 16 and of 256 bytes), read back and compared, on zink and Venus,
-    whose versions must be OpenGL ES 3.2 and, in the core profile, OpenGL 4.6; a failure is run
-    again on llvmpipe, whose result the row adds;
-  - `scene-<name>`: `guest/scenes.c`, still scenes rendered offscreen and read back (glyphs
-    uploaded into an atlas and drawn as text, blending, scissors and viewports, sRGB, a 4x
-    resolve, a readback into a pixel buffer with a row length, mipmaps, a blur at 2/3 scale,
-    blits, a 3600x2338 upload with a row length), on zink and Venus and on llvmpipe in the same
-    guest, the two compared under the scene's bound in `guest/scenes.list` (WebRender's reftest
-    `fuzzy(<channel>,<pixels>)`; exact where every pixel is a copied texel or an uninterpolated
-    colour). A scene beyond its bound keeps both renderings and their difference as PNGs;
-  - `vk-copy`: dEQP-VK's copies between buffers and images under deqp-runner, against
-    `guest/venus-kk-fails.txt` (Mesa CI's baseline form; an improvement is a line to remove);
-  - `firefox-windowed-<width>`, `firefox-fullscreen`: Firefox draws `guest/pattern.html`, a
-    pattern whose every pixel names its own place, and the display's snapshot must hold it
-    exactly (`pattern::find`). niri offers a full-screen window its scanout tranche first, whose
-    formats carry no modifier: without the WSI patch its swapchain takes Venus's prime blit,
-    whose row pitch is not the one niri imports (see "Display"); a windowed one has modifier 0
-    and the linear path. Full screen at 3600 pixels is the case the prime blit broke;
-  - `rate-<work>`: a workload full screen, Firefox in kiosk mode on a page of `guest/pages/`
-    (`text-script`, a long article that its own script scrolls with `scrollTo` each frame, on
-    Firefox's main thread; `text-wheel`, the same article scrolled by the wheel, a quarter of a
-    detent each 120 Hz refresh given to an input agent inside the guest as the window's view
-    gives it a trackpad's scrolling, which Firefox scrolls on its compositor's thread (APZ): a
-    user's scrolling; `webgl`, 20,000 instanced triangles; `heavy`, cards of backdrop filters,
-    shadows, gradients and canvases under a blurred header, scrolled by its script) or foot
-    printing numbers (`terminal`). Its speed is the frames the presenter showed (`shown` events
-    of `HYPERVISOR_RECORD`) in 5 s of the Mac's clock, begun 2 s after the page's title says it
-    has drawn 60 frames (2 s after the terminal's window opens), with the frames the guest
-    flushed, the refreshes that presented no frame (a 25 ms interval misses two), and the 99th
-    percentile of the intervals between frames shown (the longest is printed beside it: one
-    late frame sets it, to a whole number of refreshes). With it are the Mac's one-minute load
-    average and the CPUs busy over the window (two listings of `ps`): the test guest's (its
-    hypervisor, render server and workers, and its virtual machine's process) and the rest of
-    the Mac's. A rate measured while the rest kept more than 2 CPUs busy (`rate::LOADED`) says
-    `measured under load`: another guest's build takes the CPUs and the GPU's clock the rate
-    depends on, and the row's verdict does not change. Its verdict is its still picture
-    (`#still`, the same page held at one frame) on zink and Venus against the same picture drawn on the CPU, taken
-    first (WebRender's software renderer presenting shared memory, WebGL on llvmpipe; foot draws
-    on the CPU either way), under its bound in `guest/rates.list`: glyph edges for the text rows, edge
-    pixels for `webgl`, and for `heavy` a coarse bound, as the two blend its gradients and
-    translucent layers a step or two apart across most of the page. llvmpipe's own buffers are
-    dma-bufs niri scans out full screen and the device cannot show.
-  - `displays-<row>`, last, as each starts from the state the one before leaves (`displays.rs`):
-    niri restarted with every display closed stays up with no output (`start-off`); the display
-    `Open` opens is display 0, an output with its EDID's identity and the offscreen mode
-    (`open`); a second is display 1, a second output (`second`); with display 1's output put
-    left of display 0's in niri, against their order, the hypervisor logs that layout from the
-    guest's session and a click at the middle of each display, placed by it, focuses the
-    maximized window on that display's output (`pointer`); display 1 closed, its window moves to
-    display 0's output (`closed`). Then display 0 alone, at niri's own place, without windows.
-  A row's speed is printed only when every check of the gate ran in the run and passed:
-  otherwise it says `speed withheld`.
-- The rates are of the offscreen display, which shows at most one frame each refresh of a fixed
-  120 Hz clock of its own (`core::display::offscreen`): a frame copied by a time takes the first
-  refresh after it that no frame took. On a screen the presenter waits for a `CAMetalLayer`'s
-  drawable instead, the built-in panel is adaptive (a burst after stillness waits for its slow
-  refresh unless the `CADisplayLink` hold runs) and WindowServer composites the window. So
-  offscreen counts what the guest and the GPU path deliver at 120 Hz without the window server's
-  pacing: for a steady animation it is what the panel shows; a burst after stillness and the
-  wait for a drawable are not in it.
-- `--env VAR=value` runs the guest's programs with a driver variant; `--host-env VAR=value` runs
-  the hypervisor, and so the render server and its workers, with a variant of the Mac's driver
-  (`VK_DRIVER_FILES=<a KosmicKrisp build's ICD file>`), so a driver change is judged without a
-  new app. `--only <prefix>` runs some checks; `--keep` leaves the guest up for the next run.
-- `gputest accept` is the gate's own acceptance, in one boot: the Firefox checks with nixpkgs'
-  stock Venus driver, without the WSI patch
-  (`VK_DRIVER_FILES=/etc/mesa-stock/share/vulkan/icd.d/virtio_icd.aarch64.json`), where
-  `firefox-fullscreen` must fail, then with the image's, where all must pass.
-- What runs the checks is a guest image and a scratch app, in `~/Library/Caches/hypervisor-scratch`
-  on the Mac (`session::MAC`). `--image` is a flake output (default this tree's `#gputest-image`) or
-  an image's store path; it is built on Linux and copied once per store path to `image/<hash>.raw`
-  (the two used last kept). `--app` is a Hypervisor.app on the Mac (default `Hypervisor Scratch.app`,
-  built from the commit `--rev`, which is sent as `source`).
-- Each run starts the guest `gputest` from a clone of the image, offscreen (`HYPERVISOR_TEST_SCREEN`;
-  another mode with `--host-env HYPERVISOR_TEST_SCREEN=offscreen:<width>x<height>@<hz>`, or a window
-  of the scratch app with `--window`), under the Mac's lock, and opens display 0 on the app's
-  control socket. The Mac stops a guest 300 s after its start whatever became of the run
-  (`session::LIMIT`). Frames and scenes are kept on Linux in `$TMPDIR/gputest-frames/`.
-- `mac/mac.sh` is what a run does on the Mac, an action a connection of `locket run`; the guest's
-  shell is ssh to `scratch.local` through the Mac. The app is started with `open` and a native
-  program by launchd (`ProcessType = Interactive`), both in the login session, as a program that
-  `locket run` starts inherits a lower priority than an app's.
-- The Mac's GPU also draws the owner's screens: the pattern page draws for 5 s after each layout
-  and then rests, deqp-runner runs two tests at a time, and runs on the Mac go through the
-  coordinator, each under 30 s with two minutes between; long suites only while the owner is away.
-  The rate pages draw only while their rate is measured: a still picture repaints one pixel a
-  channel apart for 5 s, so the display has frames to snapshot, then rests.
+`nix develop -c cargo run --release -p gputest -- change` tests the whole path from Firefox to the Mac's screen
+in a test guest on the Mac, and prints a table: a check, its verdict, its seconds, and what it saw or measured. Run
+it for any change to the driver stack, the device, the presenter or the guest module.
+
+| Check | Passes if |
+|---|---|
+| `gpu-check`, `replay` | on the Mac without a guest: the draws of `nix/gpu-check` are right; a capture of Firefox's frames is replayed, with its render passes and GPU time a frame |
+| `start` | no unit of the guest failed in its start |
+| `upload` | 900 texture uploads read back as they were sent, on OpenGL ES 3.2 and 4.6 |
+| `scenes` | still scenes differ from llvmpipe's by no more than their bound in `guest/scenes.list` |
+| `vk-copy` | dEQP-VK's copies differ from `guest/venus-kk-fails.txt` only for the better |
+| `firefox-*` | the display's snapshot holds every pixel of `guest/pattern.html`, in windows and full screen |
+| `rate-*` | a workload full screen: its still picture is the CPU's, within `guest/rates.list` |
+| `keys` | every key typed into a terminal was answered with a frame |
+| `idle`, `disk` | they ran: what a guest without windows costs the Mac, and fio's speeds |
+| `displays` | niri follows displays as they open and close, and a click lands on the display it was made on |
+
+- `rate-*`, `keys` and `idle` measure 5 s of the presenter's recording and of the Mac's processes: frames shown and
+  missed, the times between frames, from input to flush and from flush to screen, CPUs, and the app's memory. They
+  fail if a class of the kernel's objects grew with the frames. `MEASURED UNDER LOAD` says that the rest of the Mac
+  kept more than two CPUs busy: such a figure is not to be compared.
+- The display is offscreen, at 3600x2338 and 120 Hz, and shows what the guest and the GPU path deliver without the
+  window server. `--window` opens a window of the scratch app instead: only on a Mac that nobody has touched for five
+  minutes, and until somebody does. The layer's drawables, and what they hold of the kernel's, exist only there.
+- `--only <prefix>` runs some checks, `--keep` leaves the guest up for the next run, `--env VAR=value` is for the guest's
+  programs, `--host-env VAR=value` for the app and the render server it starts: `VK_DRIVER_FILES=<icd.json>` there tests
+  another build of the Mac's driver.
+- `gputest accept` tests the pattern check itself: with nixpkgs' Venus driver `firefox-fullscreen` must fail.
+- `mac/mac.sh` is what a run does on the Mac, in `~/Library/Caches/hypervisor-scratch`; `guest/guest.sh` what it does in the
+  guest. The guest ends 300 s after its start whatever becomes of the run. Pictures that differ are kept in
+  `$TMPDIR/gputest-frames`.
+
+The driver alone, on the Mac without a guest: `nix run .#gpu-replay` replays `nix/gpu-replay/heavy.gfxr.zst` and prints
+the passes, GPU time and wall time a frame. It has the frames' passes and submits and none of their fragment work, so it
+judges a change to how the driver encodes them. A capture is taken as `nix/gpu-replay.nix` says. With
+`KK_PASS_TIME=1` and that file's build of the driver, a guest's worker prints its passes' times too.
 
 ## Build and test
 
@@ -198,87 +139,8 @@ module does.
 - A scratch guest: build `.#packages.aarch64-linux.scratch` (or `scratch-display`, with niri), copy its
   `disk.raw` to `$S/home/scratch/` with mode 600, write a small `memory` and no sound into `config.toml`, and
   run `HYPERVISOR_TEST_SCREEN=offscreen "$S/Hypervisor Scratch.app/Contents/MacOS/hypervisor" start scratch`.
-  It answers as `scratch.local`, where root logs in
-  over ssh with an empty password. A Unix socket's path is at most 104 bytes.
-- The GPU driver's benchmark, on the Mac with no guest: `nix run .#gpu-replay` replays
-  `nix/gpu-replay/heavy.gfxr.zst`, a gfxreconstruct capture of forty frames of Firefox's zink on
-  gputest's heavy page, on KosmicKrisp, twice, then once more with a timer
-  (`nix/gpu-replay/pass-time.patch`, `KK_PASS_TIME=1`), and prints one line: a frame's wall time
-  in the faster of the two, which the replay tool measures after it has loaded the capture's
-  state, and the timed run's passes and GPU time a frame. The GPU time is the commits': the timer
-  prints each second, as `KKGPU`, the process's commits and the GPU time Metal reports for them,
-  by class of commit (the size of its first pass's target and its count of passes), which holds
-  for a guest's worker too
-  (`--host-env VK_DRIVER_FILES=<the timer build's ICD file> --host-env KK_PASS_TIME=1`). Its
-  `KKPASS` lines class the passes by target and load action; a pass's time runs from the end of
-  the pass before it, so it is the pass's own only while the GPU is never idle. The wall time
-  holds a wait wherever the client polled a submission and found it done, about nineteen a frame,
-  so it is the stream's time on one thread, not a frame rate. `VK_DRIVER_FILES` names another
-  build of the driver, so a change is measured from an incremental build in seconds. A render
-  pass has a fixed cost on the Mac's GPU, 25 to 29 µs in a Metal program whose 288 passes each
-  draw one small quad, whatever the target's size and load action, so the pass count is the
-  first thing to read: this capture's 281 passes cost 7 ms a frame before they draw. The times
-  follow the Mac's load and the GPU's clock, which falls when the CPU cannot keep the GPU busy:
-  on an M3 Pro, 2026-12-03, GPU 11.8 ms (the frame's own commit 8.8 ms) and wall 14.5 ms a frame
-  at load 5 with the GPU at its highest clock, and GPU 18 to 35 ms and wall 45 to 100 ms a frame
-  at load 8 to 13. A capture is taken in the test guest with the layer as `nix/gpu-replay.nix`
-  says, so it follows the guest's Mesa.
-- The replay draws black frames (`gfxrecon-replay --screenshots`): it has the page's passes,
-  draws and submits, and none of its fragment work. Two replays at once run 147 frames/s in all
-  at 4 W of GPU power; the same page in a guest holds the GPU at 100% and 12 W for 46 frames/s.
-  The replay measures what the driver spends on passes and submits, on the CPU and as the GPU's
-  fixed cost of a pass. A page's cost on the GPU is measured in a guest, with the timer and
-  `macmon` (GPU frequency, use and power). So the replay tests one thing, in seconds and with
-  no guest: a change to how the driver encodes passes, draws and submits shows in its pass
-  count and GPU time a frame. Its wall time is one thread's way through the stream with the
-  client's waits and its GPU time has no fragment work, so neither is a frame's cost end to
-  end and neither has a refresh's 8.3 ms as a target; the heavy page's frame time is its rate
-  row's.
-- gputest's heavy page is bound by the GPU (measured in a guest, M3 Pro, 3600x2338, 2026-12-04):
-  43 to 46 frames/s with the GPU at its highest clock and 12 W, about 20 ms of GPU time a frame.
-  WebRender's frame is one commit of about 200 render passes and 86 texture copies that takes
-  16.7 ms: for each of the 20 cards on screen with a backdrop filter, two to four copies of
-  the tiles under it, five passes on 2048x2048 render-task targets (0.6 ms together), and the
-  tiles' passes begun again with their contents loaded. The 64 canvases are another commit of
-  65 passes (2.2 ms) and 25 commits of one pass. At 25 to 29 µs a pass before it draws, the
-  frame's 290 passes cost 7.3 to 8.4 ms, a 120 Hz refresh's whole time, on any driver that
-  gives each of them a Metal pass; none follows another on the same target. The cost is the
-  GPU's for any pass: in a Metal program, passes of one small draw each, back to back in one
-  command buffer, take 25 to 31 µs a pass on targets of 256x256 to 3600x2338, whether their
-  colour is loaded and stored or neither (2026-12-04), so only fewer passes lower it. A native
-  `WKWebView` (WebKit, a different renderer) shows the same page at 52 rising to 73 frames/s
-  with the GPU as busy, at 6 to 9 W.
-- gputest's text page scrolled by its script (`rate-text-script`) misses a refresh where Firefox dispatches a frame callback late (measured
-  from its Wayland log, `WAYLAND_DEBUG=1`, the Mac otherwise idle, 2026-12-04): niri sends the
-  callbacks 8 ms apart by their own times, Firefox commits 1.8 ms after it dispatches one
-  (4.6 ms at the 99th percentile), and two to five times in 8 s it dispatches one 20 to 40 ms
-  after the one before. Through each such gap Firefox's main thread runs its own code, in no
-  system call (sampled each millisecond: 27 ms of CPU time in a gap of 25 ms), its Renderer
-  thread waits, the GPU is idle (a frame is 0.7 ms of its time), and no guest CPU is taken
-  away: a guest process that only reads the clock sees no gap over 1 ms.
-- gputest's webgl page is three passes over the whole 3600x2338 target a frame, all Firefox's
-  (measured in a guest, 2026-12-04): the canvas's draw of 20,000 triangles with a depth
-  attachment that is cleared and stored, the copy of the canvas into the buffer Firefox's
-  compositor reads, and WebRender's frame. Their GPU time is 2.7 to 6.1 ms a frame (10th to
-  90th percentile) with the GPU half busy, so below its highest clock. The same draw in a Metal
-  program takes 0.6 to 0.9 ms when drawn back to back, of which storing the depth attachment is
-  0.3 ms, and 1.6 ms when drawn once a refresh; the driver's shaders for it are the page's own
-  arithmetic. Firefox invalidates the canvas's attachments (`InvalidateFramebuffer`) after its
-  copy, once zink's threaded context has ended the canvas's pass with its depth stored: zink
-  discards the depth only when the invalidate comes within the pass.
-- gputest's terminal page is bound by the guest's CPUs (measured, 9 CPUs, 88 frames/s with the
-  Mac otherwise idle): `seq` takes 77% of a CPU, foot's main thread 71% and its nine render
-  threads 17% each, the kernel's pty workers 35% together, and niri 27%, which is 3 ms a frame
-  to upload the 33.6 MB buffer. niri commits 9.2 ms after a flush, its GPU work (the upload's
-  copy and one pass) ends 1.9 ms later, and it flushes 0.2 ms after that. A scroll changes every
-  row and niri uploads only the damage (Smithay's `import_shm_buffer`), so the whole buffer is
-  the frame's change. A `wl_shm` buffer is guest memory, which the render server cannot import,
-  so it reaches the Mac's GPU only as that copy; foot draws only into `wl_shm` buffers, and the
-  image has no terminal that draws with the GPU.
-- `nix run .#gpu-check`, on the Mac with no guest: `nix/gpu-check/unroll.c` draws three
-  flat-shaded triangles with last-vertex provoking from one index range, across a copy into the
-  index buffer and a change of vertex offset, reads the target back and exits 0 when each has its
-  last vertex's colour.
+  It answers as `scratch.local`, where root logs in over ssh with an empty password. A Unix socket's path is at most
+  104 bytes.
 
 ## Mac rules
 
