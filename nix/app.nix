@@ -11,12 +11,27 @@ let
     CFBundleIdentifier = "local.hypervisor";
     CFBundleExecutable = "hypervisor";
     CFBundleName = "Hypervisor";
+    CFBundleIconFile = "icon";
     CFBundlePackageType = "APPL";
     CFBundleShortVersionString = hypervisor.version;
     CFBundleVersion = hypervisor.version;
     LSMinimumSystemVersion = "27.0";
     NSMicrophoneUsageDescription = "Guests use the microphone.";
   });
+
+  # The icon as one full, opaque square, which macOS rounds and scales.
+  icon =
+    pkgs.runCommand "icon.icns"
+      {
+        nativeBuildInputs = [
+          pkgs.resvg
+          pkgs.libicns
+        ];
+      }
+      ''
+        resvg --width 1024 --height 1024 ${./icon.svg} icon.png
+        png2icns $out icon.png
+      '';
 
   # The only entitlement the app uses.
   entitlements = pkgs.writeText "entitlements.plist" (plist {
@@ -32,6 +47,7 @@ let
       ''
         contents=$out/Applications/Hypervisor.app/Contents
         install -D -m 0644 ${info} $contents/Info.plist
+        install -D -m 0644 ${icon} $contents/Resources/icon.icns
         install -D -m 0755 ${lib.getExe hypervisor} $contents/MacOS/hypervisor
         mkdir -p $out/bin
         ln -s $contents/MacOS/hypervisor $out/bin/hypervisor
