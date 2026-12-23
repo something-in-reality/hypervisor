@@ -43,17 +43,13 @@
       # The Mac's side, for nix-darwin: `services.hypervisor`.
       darwinModules.default = import ./nix/darwin.nix self;
 
-      # Scratch guests for short runs on the Mac, headless, with a desktop and for GPU tests;
-      # `config.system.build.image` is each one's raw disk image.
-      nixosConfigurations = lib.genAttrs [ "scratch" "scratch-display" "gputest" ] (
-        name:
-        lib.nixosSystem {
-          system = "aarch64-linux";
-          modules = [
-            self.nixosModules.guest
-            ./nix/${name}.nix
-          ];
-        }
-      );
+      # The test guest, whose disk image is the package `gputest-image`.
+      nixosConfigurations.gputest = lib.nixosSystem {
+        system = "aarch64-linux";
+        modules = [
+          self.nixosModules.guest
+          ./nix/gputest.nix
+        ];
+      };
     };
 }

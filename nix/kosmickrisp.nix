@@ -48,9 +48,7 @@ driverOnly.overrideAttrs (old: {
 
   mesonFlags =
     lib.filter (
-      flag:
-      !(lib.hasPrefix "-Dclang-libdir" flag)
-      && !(lib.hasPrefix "-Dglx" flag)
+      flag: !(lib.hasPrefix "-Dclang-libdir" flag) && !(lib.hasPrefix "-Dglx" flag)
     ) old.mesonFlags
     ++ [
       (lib.mesonOption "glx" "disabled")

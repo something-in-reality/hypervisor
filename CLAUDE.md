@@ -16,7 +16,7 @@ module does.
 | `gputest` | The GPU path's checks in a test guest on the Mac; see "GPU tests" | Linux |
 
 `nix/`: `app.nix` (Hypervisor.app and its installer), `darwin.nix` and `guest.nix` (the two modules),
-`scratch*.nix` and `gputest.nix` (test images), `workspace.nix` (crane).
+`gputest.nix` (the test guest), `workspace.nix` (crane).
 
 ## Rules
 
@@ -136,11 +136,9 @@ judges a change to how the driver encodes them. A capture is taken as `nix/gpu-r
 - What touches macOS has no tests: what it decides is a function of `core` or `devices`.
 - The scratch app, on the Mac in a copy of the tree under a directory `$S` of your own: `nix run
   "path:$PWD#install" -- --identity $S/identity.pem --destination $S --test scratch`.
-- A scratch guest: build `.#packages.aarch64-linux.scratch` (or `scratch-display`, with niri), copy its
-  `disk.raw` to `$S/home/scratch/` with mode 600, write a small `memory` and no sound into `config.toml`, and
-  run `HYPERVISOR_TEST_SCREEN=offscreen "$S/Hypervisor Scratch.app/Contents/MacOS/hypervisor" start scratch`.
-  It answers as `scratch.local`, where root logs in over ssh with an empty password. A Unix socket's path is at most
-  104 bytes.
+- The test guest by hand: `gputest change --only start --keep` leaves it up, and `ssh -F crates/gputest/mac/ssh_config
+  gputest` is a root shell in it. Its home on the Mac is `~/Library/Caches/hypervisor-scratch/home`. A Unix socket's
+  path is at most 104 bytes.
 
 ## Mac rules
 

@@ -1,5 +1,5 @@
 # The Cargo workspace through crane: the Mac's `hypervisor`, the guest's `hypervisor-agent`, the
-# scratch guest's image, and the dev shell.
+# test guest's image, and the dev shell.
 {
   self,
   lib,
@@ -11,8 +11,8 @@ let
   craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
   inherit (pkgs.stdenv) hostPlatform;
 
-  # The Mac's side of the GPU: the renderer `vz` links, with its render server.
-  gpu = pkgs.callPackage ./gpu-host.nix { };
+  # The Mac's side of the GPU: the renderer that `vz` links, with its render server.
+  virglrenderer = pkgs.callPackage ./virglrenderer.nix { };
 
   commonArgs = {
     src = craneLib.cleanCargoSource ../.;
@@ -23,7 +23,7 @@ let
     nativeBuildInputs = lib.optionals hostPlatform.isDarwin [ pkgs.pkg-config ];
     buildInputs = lib.optionals hostPlatform.isDarwin [
       pkgs.apple-sdk_27
-      gpu.virglrenderer
+      virglrenderer
     ];
   };
   args = commonArgs // {
@@ -120,8 +120,6 @@ in
     }
     // lib.optionalAttrs hostPlatform.isLinux {
       hypervisor-agent = binary "hypervisor-agent";
-      scratch = self.nixosConfigurations.scratch.config.system.build.image;
-      scratch-display = self.nixosConfigurations.scratch-display.config.system.build.image;
       gputest-image = self.nixosConfigurations.gputest.config.system.build.image;
     };
 
@@ -142,7 +140,7 @@ in
 
   # On Linux the Mac's crates are type-checked for the darwin target, where rutabaga's build
   # script asks pkg-config for virglrenderer's version and nothing is linked: the shell answers
-  # for that target with the version of ./gpu-host.nix's.
+  # for that target with the version of ./virglrenderer.nix's.
   devShells.default = craneLib.devShell (
     {
       inherit (commonArgs) buildInputs;
@@ -150,13 +148,12 @@ in
     }
     // lib.optionalAttrs hostPlatform.isLinux {
       PKG_CONFIG_ALLOW_CROSS_aarch64_apple_darwin = "1";
-      PKG_CONFIG_PATH_aarch64_apple_darwin =
-        pkgs.writeTextDir "virglrenderer.pc" ''
-          Name: virglrenderer
-          Description: virglrenderer's version, for type-checking the Mac's crates
-          Version: ${gpu.virglrenderer.version}
-          Libs: -lvirglrenderer
-        '';
+      PKG_CONFIG_PATH_aarch64_apple_darwin = pkgs.writeTextDir "virglrenderer.pc" ''
+        Name: virglrenderer
+        Description: virglrenderer's version, for type-checking the Mac's crates
+        Version: ${virglrenderer.version}
+        Libs: -lvirglrenderer
+      '';
     }
   );
 }
