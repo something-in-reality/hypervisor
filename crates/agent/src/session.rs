@@ -17,6 +17,7 @@ use std::thread;
 
 use hypervisor_core::clipboard::{self, COPIES, Clipboard, Peer, Served, URI_LIST};
 use hypervisor_core::input::Output;
+use hypervisor_core::log;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
@@ -310,7 +311,7 @@ impl Dispatch<ExtDataControlSourceV1, ()> for State {
                 let session = Arc::clone(session);
                 thread::spawn(move || {
                     if let Err(error) = session.paste(&mime_type, fd) {
-                        eprintln!("paste of `{mime_type}` from the Mac: {error}");
+                        log!("paste of `{mime_type}` from the Mac: {error}");
                     }
                 });
             }

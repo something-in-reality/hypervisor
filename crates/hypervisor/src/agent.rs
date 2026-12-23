@@ -3,6 +3,7 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use hypervisor_core::log;
 use hypervisor_core::protocol::{Power, ToGuest, ToHost};
 
 pub struct Agent<S> {
@@ -39,7 +40,7 @@ impl<S: Read + Write> Agent<S> {
         }
         if self.power != Some(power) {
             if let ToHost::Error { message } = self.ask(&ToGuest::Power(power))? {
-                eprintln!("power not set in the guest: {message}");
+                log!("power not set in the guest: {message}");
             }
             self.power = Some(power);
         }

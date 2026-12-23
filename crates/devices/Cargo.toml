@@ -13,6 +13,7 @@ workspace = true
 gpu = ["dep:rutabaga_gfx"]
 
 [dependencies]
+hypervisor-core.workspace = true
 thiserror = { workspace = true }
 zerocopy = { version = "0.8", features = ["derive"] }
 rutabaga_gfx = { version = "0.1.90", features = ["virgl_renderer"], optional = true }

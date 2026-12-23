@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use hypervisor_core::chain;
 use hypervisor_core::config::{Bytes, Config, Hardware};
+use hypervisor_core::log;
 use hypervisor_core::protocol::{self, ToGuest};
 use rustix::net::sockopt::{Timeout, set_socket_timeout};
 use rustix::process::{Resource, getrlimit, setrlimit};
@@ -67,7 +68,7 @@ pub fn run(store: &Store, name: Option<&str>) -> Result<(), Error> {
             false => Ok(()),
         };
     }
-    eprintln!("{}", command::BEGINS);
+    log!("{}", command::BEGINS);
     raise_descriptors();
     let (events, received) = mpsc::channel();
     let app = App {
@@ -135,7 +136,7 @@ fn show(store: &Store, name: &str) {
 
 fn open(screens: &Screens) {
     if let Err(error) = screens.open() {
-        eprintln!("{error}");
+        log!("{error}");
     }
 }
 
@@ -159,7 +160,7 @@ fn raise_descriptors() {
     if limit.current.is_some_and(|current| current < most) {
         limit.current = Some(most);
         if let Err(error) = setrlimit(Resource::Nofile, limit) {
-            eprintln!("no more than the default open descriptors: {error}");
+            log!("no more than the default open descriptors: {error}");
         }
     }
 }
@@ -258,7 +259,7 @@ impl Running {
     fn start(&self, boot: u32) -> Result<Machine, Error> {
         let (config, hardware) = command::read(&self.guest, &vz::host())?;
         for key in &config.unknown {
-            eprintln!("`config.toml`: no such key as `{key}`");
+            log!("`config.toml`: no such key as `{key}`");
         }
         self.grow(&config)?;
         let log = self.guest.console_log();
@@ -283,7 +284,7 @@ impl Running {
         *self.started.lock().unwrap() = Some(SystemTime::now());
         let Hardware { cpus, memory, .. } = hardware;
         let name = &self.guest.name;
-        eprintln!("guest `{name}` runs: {cpus} cpus, {}", Bytes(memory));
+        log!("guest `{name}` runs: {cpus} cpus, {}", Bytes(memory));
         Ok(machine)
     }
 
@@ -322,7 +323,7 @@ impl Running {
                     return Ok(false);
                 }
                 Ok(Event::Restarted) => {
-                    eprintln!("the guest restarts");
+                    log!("the guest restarts");
                     cut(machine);
                     return Ok(true);
                 }
@@ -333,7 +334,7 @@ impl Running {
                                 after: after.as_secs_f32(),
                             }),
                             _ => {
-                                eprintln!("the guest powered off");
+                                log!("the guest powered off");
                                 Ok(false)
                             }
                         },
@@ -352,7 +353,7 @@ impl Running {
             false => machine.resume(),
         };
         if let Err(error) = done {
-            eprintln!("{}", chain(&error));
+            log!("{}", chain(&error));
             return !paused;
         }
         match paused {
@@ -360,7 +361,7 @@ impl Running {
                 let looking = self.screens.any_open();
                 thread::spawn(move || tell(looking, &Error::Full(room::ENOUGH)));
             }
-            false => eprintln!("the guest goes on"),
+            false => log!("the guest goes on"),
         }
         paused
     }
@@ -369,16 +370,16 @@ impl Running {
     fn power_off(&self, machine: &Machine, boot: u32) {
         let began = Instant::now();
         while began.elapsed() < POWERS_OFF {
-            eprintln!("asking the guest to power off");
+            log!("asking the guest to power off");
             if let Err(error) = machine.request_stop() {
-                eprintln!("{}", chain(&error));
+                log!("{}", chain(&error));
             }
             let pressed = Instant::now();
             while let Some(wait) = PRESS.checked_sub(pressed.elapsed()) {
                 match self.received.recv_timeout(wait) {
                     Ok(Event::Stopped(of, _)) if of == boot => {
                         let took = began.elapsed().as_secs_f32();
-                        eprintln!("the guest powered off in {took:.1} s");
+                        log!("the guest powered off in {took:.1} s");
                         return;
                     }
                     Ok(Event::Restarted) => return cut(machine),
@@ -387,14 +388,14 @@ impl Running {
             }
         }
         let synced = connect(machine).and_then(|mut agent| agent.ask(&ToGuest::Sync));
-        eprintln!("the guest does not power off: its power is cut; its last sync: {synced:?}");
+        log!("the guest does not power off: its power is cut; its last sync: {synced:?}");
         cut(machine);
     }
 }
 
 fn cut(machine: &Machine) {
     if let Err(error) = machine.stop() {
-        eprintln!("{}", chain(&error));
+        log!("{}", chain(&error));
     }
 }
 
@@ -462,7 +463,7 @@ impl Links<'_> {
             match agent.update(clock, vz::power()) {
                 Ok(()) if new => {
                     let after = self.started.elapsed().as_secs_f32();
-                    eprintln!("the agent answered {after:.1} s after the start");
+                    log!("the agent answered {after:.1} s after the start");
                 }
                 Ok(()) => {}
                 Err(_) => self.agent = None,
@@ -471,7 +472,7 @@ impl Links<'_> {
         if self.input.lock().unwrap().is_none()
             && let Ok(connection) = self.machine.connect(protocol::INPUT_PORT)
         {
-            eprintln!("connected the guest's input devices");
+            log!("connected the guest's input devices");
             *self.input.lock().unwrap() = Some(connection);
         }
         self.session.connect(self.machine);

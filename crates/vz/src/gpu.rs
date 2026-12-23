@@ -10,6 +10,7 @@
               keeps mapped while its blob lives"
 )]
 
+use hypervisor_core::log;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -185,7 +186,7 @@ impl log::Log for RendererLog {
 
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
-            eprintln!("gpu: renderer: {}", record.args().to_string().trim_end());
+            log!("gpu: renderer: {}", record.args().to_string().trim_end());
         }
     }
 
@@ -315,7 +316,7 @@ impl GpuDevice {
     /// Hands `job` to the renderer's thread.
     fn job(&self, job: Job) {
         if self.ivars().jobs.send(OnQueue(job)).is_err() {
-            eprintln!("gpu: the renderer's thread has stopped");
+            log!("gpu: the renderer's thread has stopped");
         }
     }
 
@@ -333,7 +334,7 @@ impl GpuDevice {
             let unmapped = Cell::new(Some(unmapped.clone()));
             let handler = RcBlock::new(move |failure: *mut NSError| {
                 if let Some(failure) = unsafe { failure.as_ref() } {
-                    eprintln!(
+                    log!(
                         "gpu: unmap {size:#x} bytes at offset {offset:#x}: {}",
                         crate::message(failure)
                     );
@@ -396,7 +397,7 @@ impl GpuDevice {
                     match unsafe { failure.as_ref() } {
                         None => answer(&resets, &taken, &ok),
                         Some(failure) => {
-                            eprintln!(
+                            log!(
                                 "gpu: map {size:#x} bytes at {address:#x} to offset {offset:#x}: {}",
                                 crate::message(failure)
                             );
@@ -420,7 +421,7 @@ impl GpuDevice {
                 let ok = reply.bytes;
                 let handler = RcBlock::new(move |failure: *mut NSError| {
                     if let Some(failure) = unsafe { failure.as_ref() } {
-                        eprintln!(
+                        log!(
                             "gpu: unmap {size:#x} bytes at offset {offset:#x}: {}",
                             crate::message(failure)
                         );
@@ -446,7 +447,7 @@ impl GpuDevice {
         );
         let handler = RcBlock::new(|error: *mut NSError| {
             if let Some(error) = unsafe { error.as_ref() } {
-                eprintln!("gpu: display change: {}", crate::message(error));
+                log!("gpu: display change: {}", crate::message(error));
             }
         });
         unsafe { device.updateDeviceSpecificConfiguration_completionHandler(&specific, &handler) };
@@ -518,7 +519,7 @@ fn render(
                 Answer::Request(taken, gpu.process(&request, &memory))
             }
             Job::Features(features) => {
-                eprintln!(
+                log!(
                     "gpu: the driver accepted features {features:#x}, flushes {}",
                     if features & 1 << virtio_gpu::F_FLUSH_REFRESH != 0 {
                         "answered at the display's refresh"
@@ -543,9 +544,9 @@ fn render(
                 }
                 if all.recv_timeout(Duration::from_secs(5)) == Err(mpsc::RecvTimeoutError::Timeout)
                 {
-                    eprintln!("gpu: reset: the host-visible region kept blobs mapped for 5 s");
+                    log!("gpu: reset: the host-visible region kept blobs mapped for 5 s");
                 }
-                eprintln!("gpu: reset by the driver");
+                log!("gpu: reset by the driver");
                 gpu.reset();
                 Answer::Reset
             }
@@ -557,7 +558,7 @@ fn render(
             }
             Job::Display(index, display) => {
                 match display {
-                    Some(mode) => eprintln!(
+                    Some(mode) => log!(
                         "gpu: display {index} {}x{}, {}x{} mm, {} Hz",
                         mode.pixels.0,
                         mode.pixels.1,
@@ -565,12 +566,12 @@ fn render(
                         mode.millimetres.1,
                         mode.refresh
                     ),
-                    None => eprintln!("gpu: display {index} unplugged"),
+                    None => log!("gpu: display {index} unplugged"),
                 }
                 match gpu.display(index, display) {
                     Some(config) => Answer::Config(config),
                     None => {
-                        eprintln!("gpu: display {index}: no such scanout");
+                        log!("gpu: display {index}: no such scanout");
                         continue;
                     }
                 }
@@ -593,7 +594,7 @@ fn answer(resets: &AtomicU64, taken: &Taken, bytes: &[u8]) {
     if length > 0
         && let Err(error) = element.writeData_error(&NSData::with_bytes(&bytes[..length]))
     {
-        eprintln!("gpu: answer: {}", crate::message(&error));
+        log!("gpu: answer: {}", crate::message(&error));
     }
     element.returnToQueue();
 }

@@ -10,6 +10,7 @@ use std::ptr::NonNull;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use hypervisor_core::input::Pointer;
+use hypervisor_core::log;
 use hypervisor_core::protocol::InputEvent;
 use hypervisor_devices::gpu::{CURSOR, Cursor};
 use objc2::rc::Retained;
@@ -221,7 +222,7 @@ pub(super) fn cursor(cursor: Cursor) {
         return;
     };
     let (width, height) = hypervisor_core::display::drawn(&pixels, CURSOR as usize);
-    eprintln!(
+    log!(
         "display {scanout}: pointer image {width}x{height} drawn of {CURSOR}x{CURSOR}, hot spot {hot:?}"
     );
     let shown = Shown::Image(CursorImage(image), hot);

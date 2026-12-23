@@ -9,6 +9,16 @@ pub mod display;
 pub mod input;
 pub mod protocol;
 
+/// Writes a line to the standard error. One that finds no room there, as on a full disk, is dropped, where
+/// `eprintln` panics.
+#[macro_export]
+macro_rules! log {
+    ($($line:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr(), $($line)*);
+    }};
+}
+
 /// An error's message and its sources', joined with `: `, as the binaries print an error.
 pub fn chain(error: &dyn Error) -> String {
     let mut line = error.to_string();

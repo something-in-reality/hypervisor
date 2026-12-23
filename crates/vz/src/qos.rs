@@ -1,5 +1,6 @@
 //! Threads at the quality of service of the work between a key and its frame on the screen.
 
+use hypervisor_core::log;
 use std::io;
 use std::thread::{self, JoinHandle};
 
@@ -68,6 +69,6 @@ fn set_time_constraint() {
         )
     };
     if result != mach2::kern_return::KERN_SUCCESS {
-        eprintln!("display: no time-constraint policy for an answering thread: {result}");
+        log!("display: no time-constraint policy for an answering thread: {result}");
     }
 }

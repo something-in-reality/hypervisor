@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use hypervisor_core::display::snapshot::png;
+use hypervisor_core::log;
 
 /// Whether a frame is being written.
 static WRITING: AtomicBool = AtomicBool::new(false);
@@ -36,7 +37,7 @@ pub(super) fn offer(pixels: &[u8], stride: usize, width: usize, height: usize) {
             .and_then(|bytes| std::fs::write(&partial, bytes))
             .and_then(|()| std::fs::rename(&partial, file));
         if let Err(error) = written {
-            eprintln!("display: no snapshot at {}: {error}", file.display());
+            log!("display: no snapshot at {}: {error}", file.display());
         }
         WRITING.store(false, Ordering::Release);
     });

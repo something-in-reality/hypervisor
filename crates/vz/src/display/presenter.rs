@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use hypervisor_core::display::{Clock, DRAWABLES, Event, Frames, Mailbox};
+use hypervisor_core::log;
 use hypervisor_devices::gpu::{Frame, Pixels};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
@@ -61,9 +62,7 @@ impl Pixels for FrameBuffer {
             )
         };
         if buffer.is_none() {
-            eprintln!(
-                "display: no Metal buffer over {len:#x} bytes of host memory at {address:#x}"
-            );
+            log!("display: no Metal buffer over {len:#x} bytes of host memory at {address:#x}");
         }
         buffer.map(FrameBuffer)
     }
@@ -275,7 +274,7 @@ impl Presenter {
         }
         let index = self.index;
         if let Some(idle) = self.frames.lock().unwrap().flushed(flushed) {
-            eprintln!(
+            log!(
                 "display {index}: frame after {idle:.1} s idle flushed at {:.3}",
                 wall(flushed)
             );
@@ -363,7 +362,7 @@ impl Presenter {
             let mut mailbox = self.mailbox.lock().unwrap();
             let (width, height) = loop {
                 if since.elapsed() >= Duration::from_secs(5) {
-                    eprintln!(
+                    log!(
                         "display {index}: {} frames staged, {taken} taken, {undrawn} without a drawable in 5 s",
                         mailbox.staged() - staged_since
                     );
@@ -389,13 +388,14 @@ impl Presenter {
                     match self.layer() {
                         Some(layer) => {
                             let bounds = layer.bounds().size;
-                            eprintln!(
+                            log!(
                                 "display {index}: first frame {width}x{height} into a layer of {}x{} points",
-                                bounds.width, bounds.height
+                                bounds.width,
+                                bounds.height
                             );
                         }
                         None => {
-                            eprintln!("display {index}: first frame {width}x{height}, offscreen")
+                            log!("display {index}: first frame {width}x{height}, offscreen")
                         }
                     }
                 }
@@ -516,7 +516,7 @@ impl Presenter {
             move |commands: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 let commands = unsafe { commands.as_ref() };
                 if let Some(error) = commands.error() {
-                    eprintln!("display {index}: Metal: {}", crate::message(&error));
+                    log!("display {index}: Metal: {}", crate::message(&error));
                 }
                 presenter.frames.lock().unwrap().copied(
                     committed,
@@ -549,20 +549,20 @@ impl Presenter {
         let mut frames = self.frames.lock().unwrap();
         if time == 0.0 {
             if let Some(unshown) = frames.unshown() {
-                eprintln!("display {index}: {unshown} frames not shown");
+                log!("display {index}: {unshown} frames not shown");
             }
             return;
         }
         let before = frames.counted();
         let report = frames.presented(flushed, time);
         if before == 0 && frames.counted() == 1 {
-            eprintln!(
+            log!(
                 "display {index}: first frame presented at {:.3}",
                 wall(time)
             );
         }
         if let Some(report) = report {
-            eprintln!("display {index}: {report}");
+            log!("display {index}: {report}");
             if let Some(overlay) = &self.overlay {
                 // A transaction of its own, as this thread has no run loop.
                 CATransaction::begin();

@@ -24,6 +24,9 @@ tempfile = "3"
 [workspace.lints.rust]
 unsafe_code = "deny"
 
+[workspace.lints.clippy]
+print_stderr = "deny"
+
 [profile.dev]
 debug = false
 

@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use clap::Parser;
 use hypervisor_core::chain;
+use hypervisor_core::log;
 
 mod checks;
 mod displays;
@@ -156,7 +157,7 @@ fn main() -> ExitCode {
         Command::Stop => match session::stop() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("gputest: {}", chain(&error));
+                log!("gputest: {}", chain(&error));
                 ExitCode::FAILURE
             }
         },
@@ -268,7 +269,7 @@ fn session(
         .image
         .clone()
         .unwrap_or_else(|| format!("{}#gputest-image", tree.display()));
-    let failed = |error: session::Error| eprintln!("gputest: {}", chain(&error));
+    let failed = |error: session::Error| log!("gputest: {}", chain(&error));
     let rev = target.rev.clone().map_or_else(|| head(&tree), Ok);
     let rev = rev.map_err(failed).ok()?;
     session::send(&tree, &rev).map_err(failed).ok()?;
@@ -293,7 +294,7 @@ fn session(
     });
     let boot = guest.boot;
     if let Err(error) = guest.end(target.keep) {
-        eprintln!("gputest: stop: {}", chain(&error));
+        log!("gputest: stop: {}", chain(&error));
     }
     print(&rows);
     let boot = boot.map_or("guest was up".into(), |boot| format!("boot {boot:.1} s"));

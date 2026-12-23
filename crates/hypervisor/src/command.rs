@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use hypervisor_core::chain;
 use hypervisor_core::config::{Config, Hardware, Host};
+use hypervisor_core::log;
 use serde::Serialize;
 
 use crate::control::{self, Request};
@@ -148,7 +149,7 @@ struct Listed {
 pub fn list(store: &Store) -> Result<(), Error> {
     let listed = |guest: Guest| {
         let config = guest.read().map_err(|error| {
-            eprintln!("guest `{}`: {}", guest.name, chain(&error));
+            log!("guest `{}`: {}", guest.name, chain(&error));
         });
         let state = control::state(&guest.socket());
         Some(Listed {

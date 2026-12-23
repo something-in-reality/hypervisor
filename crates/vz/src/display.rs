@@ -25,6 +25,7 @@ use dispatch2::{DispatchQueue, run_on_main};
 use hypervisor_core::display::offscreen::{Mode as OffscreenMode, mode as offscreen_mode};
 use hypervisor_core::display::{Event, Refresh};
 use hypervisor_core::input::{Keyboard, Output};
+use hypervisor_core::log;
 use hypervisor_core::protocol::{Device, InputEvent};
 use hypervisor_devices::gpu::{Cursor, Display, Frame};
 use hypervisor_devices::virtio_gpu::MAX_SCANOUTS;
@@ -167,7 +168,7 @@ impl Screens {
                     )
                 })
                 .collect();
-            eprintln!("layout: {}", placed.join(", "));
+            log!("layout: {}", placed.join(", "));
             *layout = outputs;
         }
     }
@@ -200,9 +201,13 @@ impl Screens {
             input::set_rate(index, mode.refresh as f32);
         }
         if before != mode {
-            eprintln!(
+            log!(
                 "display {index}: {}x{} pixels, {}x{} mm at {} Hz",
-                mode.pixels.0, mode.pixels.1, mode.millimetres.0, mode.millimetres.1, mode.refresh
+                mode.pixels.0,
+                mode.pixels.1,
+                mode.millimetres.0,
+                mode.millimetres.1,
+                mode.refresh
             );
             self.notify(index, Some(mode));
         }
@@ -263,14 +268,18 @@ impl Screens {
             refresh: Mutex::default(),
         };
         self.0.slots[index].lock().unwrap().screen = Some(Arc::new(screen));
-        eprintln!(
+        log!(
             "display {index} opened, {}x{} pixels, {}x{} mm at {} Hz",
-            mode.pixels.0, mode.pixels.1, mode.millimetres.0, mode.millimetres.1, mode.refresh
+            mode.pixels.0,
+            mode.pixels.1,
+            mode.millimetres.0,
+            mode.millimetres.1,
+            mode.refresh
         );
         self.notify(index, Some(mode));
         if self.0.offscreen.is_none() {
             if !self.0.scratch && !input::ask_for_keys() {
-                eprintln!("display: without Accessibility, macOS keeps Command-Tab and its like");
+                log!("display: without Accessibility, macOS keeps Command-Tab and its like");
             }
             window::show(mtm, index, !self.0.scratch);
         }
@@ -289,7 +298,7 @@ impl Screens {
             slot.staged = screen.presenter.end();
         }
         window::closed(mtm, index);
-        eprintln!("display {index} closed");
+        log!("display {index} closed");
         self.notify(index, None);
     }
 
@@ -383,11 +392,11 @@ impl Screens {
         let mut moved = screen.moved.lock().unwrap();
         match moved.map(|moved| now - moved) {
             Some(still) if still < 1.0 => {}
-            Some(still) => eprintln!(
+            Some(still) => log!(
                 "display {index}: guest pointer moved after {still:.1} s at {:.3}",
                 wall(now)
             ),
-            None => eprintln!(
+            None => log!(
                 "display {index}: guest pointer moved first at {:.3}",
                 wall(now)
             ),

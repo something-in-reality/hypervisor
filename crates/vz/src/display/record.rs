@@ -6,6 +6,7 @@ use std::io::{LineWriter, Write};
 use std::sync::{Mutex, OnceLock};
 
 use hypervisor_core::display::Event;
+use hypervisor_core::log;
 
 /// The file of `HYPERVISOR_RECORD`, if it is set and can be created.
 fn file() -> Option<&'static Mutex<LineWriter<File>>> {
@@ -15,7 +16,7 @@ fn file() -> Option<&'static Mutex<LineWriter<File>>> {
         match File::create(&path) {
             Ok(file) => Some(Mutex::new(LineWriter::new(file))),
             Err(error) => {
-                eprintln!("display: no recording at {}: {error}", path.display());
+                log!("display: no recording at {}: {error}", path.display());
                 None
             }
         }

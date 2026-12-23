@@ -1,6 +1,7 @@
 //! A virtio-gpu device: Venus contexts and blob resources forwarded to a [`Renderer`], and 2D
 //! resources (the guest's dumb buffers) in host memory for the scanout.
 
+use hypervisor_core::log;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::DerefMut;
 
@@ -493,7 +494,7 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
         let mut reply = match answer {
             Ok(reply) => reply,
             Err(type_) => {
-                eprintln!("gpu: command {:#06x} failed: {type_:#06x}", hdr.type_);
+                log!("gpu: command {:#06x} failed: {type_:#06x}", hdr.type_);
                 return now(ok(type_));
             }
         };
@@ -588,7 +589,7 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
             CMD_RESOURCE_CREATE_2D => {
                 let (c, _) = parse::<resource_create_2d>(body)?;
                 if c.resource_id == 0 || self.images.contains_key(&c.resource_id) {
-                    eprintln!("gpu: 2D resource {} is not new", c.resource_id);
+                    log!("gpu: 2D resource {} is not new", c.resource_id);
                     return Err(RESP_ERR_INVALID_RESOURCE_ID);
                 }
                 let size = image_size(c.width, c.height).ok_or(RESP_ERR_INVALID_PARAMETER)?;
@@ -806,9 +807,10 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                 let map_info = self.renderer.map_info(c.resource_id).map_err(unspec)?;
                 let size = blob.size.next_multiple_of(PAGE);
                 if address % PAGE != 0 || c.offset % PAGE != 0 {
-                    eprintln!(
+                    log!(
                         "gpu: blob {} at {address:#x} or offset {:#x} is not 16 KiB aligned",
-                        c.resource_id, c.offset
+                        c.resource_id,
+                        c.offset
                     );
                     return Err(RESP_ERR_INVALID_PARAMETER);
                 }

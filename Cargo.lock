@@ -430,6 +430,7 @@ dependencies = [
 name = "hypervisor-devices"
 version = "0.1.0"
 dependencies = [
+ "hypervisor-core",
  "rutabaga_gfx",
  "thiserror 2.0.21",
  "zerocopy",

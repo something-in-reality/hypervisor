@@ -54,12 +54,15 @@ let
       cp -r ${real}/. $out/
     '';
   # The guest agent and the guest images follow the guest's code, not the Mac's crates or
-  # gputest; the `devices` crate's tests follow that crate.
+  # gputest; the `devices` crate's tests follow that crate and `core`.
   agentSrc = only "agent" [
     ../crates/agent
     ../crates/core
   ];
-  devicesSrc = only "devices" [ ../crates/devices ];
+  devicesSrc = only "devices" [
+    ../crates/devices
+    ../crates/core
+  ];
   vendored = craneLib.vendorCargoDeps { inherit (commonArgs) src; };
 
   # The workspace member `pname`'s binaries.

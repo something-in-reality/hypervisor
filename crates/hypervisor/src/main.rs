@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use hypervisor_core::chain;
 use hypervisor_core::config::Bytes;
+use hypervisor_core::log;
 
 use store::Store;
 
@@ -99,7 +100,7 @@ const ERROR: &str = "error: ";
 
 /// Prints `error` and what caused it on one line.
 fn report(error: &Error) {
-    eprintln!("{ERROR}{}", chain(error));
+    log!("{ERROR}{}", chain(error));
 }
 
 /// An I/O error with the path that it concerns.

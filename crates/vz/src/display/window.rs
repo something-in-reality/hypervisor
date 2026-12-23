@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use dispatch2::{DispatchQueue, MainThreadBound};
 use hypervisor_core::display::mode;
+use hypervisor_core::log;
 use hypervisor_devices::gpu::Display;
 use hypervisor_devices::virtio_gpu::MAX_SCANOUTS;
 use objc2::rc::Retained;
@@ -126,7 +127,7 @@ pub(super) fn open(
     if let Some(screen) = window.screen() {
         // A panel with an adaptive refresh rate slows down while its picture is still, and the
         // first frame after a pause waits for its slow refresh.
-        eprintln!(
+        log!(
             "display {index} is on {}, refreshed every {:.1} to {:.1} ms",
             screen.localizedName(),
             screen.minimumRefreshInterval() * 1e3,

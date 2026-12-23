@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use hypervisor_core::clipboard::{self, COPIES, PNG, Peer, Served, TEXT, URI_LIST};
 use hypervisor_core::input::Output;
+use hypervisor_core::log;
 use vz::Machine;
 use vz::pasteboard::{Contents, Kind, Pasteboard};
 
@@ -69,7 +70,7 @@ impl Session {
             })
             .flatten();
         if clipboard && pasteboard.is_none() {
-            eprintln!("no pasteboard outside the login session: the clipboard is off");
+            log!("no pasteboard outside the login session: the clipboard is off");
         }
         let mac = Arc::new_cyclic(|this| Mac {
             this: this.clone(),
@@ -95,7 +96,7 @@ impl Session {
             return;
         }
         if self.connection.take().is_some() {
-            eprintln!("the guest's session is disconnected");
+            log!("the guest's session is disconnected");
         }
         let Ok(connection) = machine.connect(clipboard::PORT) else {
             return;
@@ -109,7 +110,7 @@ impl Session {
         let peer = clipboard::connect(File::from(reader), File::from(writer), self.mac.clone());
         *self.mac.peer.lock().unwrap() = Some(peer);
         self.connection = Some(connection);
-        eprintln!("the guest's session is connected");
+        log!("the guest's session is connected");
         // Off the tick: the pasteboard's thread may be waiting for the owner to allow a paste.
         let mac = Arc::clone(&self.mac);
         std::thread::spawn(move || {
@@ -167,7 +168,7 @@ impl clipboard::Clipboard for Mac {
         };
         std::thread::spawn(move || {
             if let Err(error) = mac.copy(&types) {
-                eprintln!("the guest's clipboard was not copied: {error}");
+                log!("the guest's clipboard was not copied: {error}");
             }
         });
     }

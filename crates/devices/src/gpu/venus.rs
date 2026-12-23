@@ -8,6 +8,7 @@ use rutabaga_gfx::{
 use super::{CreateBlob, Fence, Refused, Region, Renderer, Ring};
 use crate::Error;
 use crate::virtio_gpu::{FLAG_FENCE, FLAG_INFO_RING_IDX};
+use hypervisor_core::log;
 
 /// virglrenderer's Venus, in its render server: a process of its own with one worker process per
 /// context, so a fault in the Vulkan driver ends that context alone.
@@ -39,7 +40,7 @@ impl Venus {
 
 /// Logs the renderer's error and refuses the call.
 fn refused(error: RutabagaError) -> Refused {
-    eprintln!("gpu: renderer: {error}");
+    log!("gpu: renderer: {error}");
     Refused
 }
 
