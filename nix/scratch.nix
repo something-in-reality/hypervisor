@@ -1,6 +1,5 @@
-# A scratch guest for short runs on the Mac: root with an empty password on the serial console and
-# on vsock sshd, the user `scratch` whose home the Mac mounts and whose headless Wayland session
-# holds the clipboard.
+# A guest for short runs on the Mac: `scratch.local`, whose root logs in with an empty password on the
+# console and over ssh, and a user `scratch` with a headless Wayland session.
 #
 # `system.build.image` is `disk.raw`, a GPT disk systemd-repart writes in the build sandbox: an ESP
 # with systemd-boot at the fallback path, one entry, the kernel and the initrd, and an ext4 root
@@ -100,18 +99,23 @@ in
     "panic=10"
   ];
 
-  # root logs in with an empty password on the console and through vsock sshd. The firewall stays
-  # on and keeps TCP port 22 closed.
   users.mutableUsers = false;
   users.users.root.hashedPassword = "";
   services.openssh = {
-    openFirewall = false;
+    enable = true;
     settings = {
       PermitRootLogin = "yes";
       PermitEmptyPasswords = "yes";
     };
   };
   security.pam.services.sshd.allowNullPassword = true;
+  services.avahi = {
+    enable = true;
+    settings.publish = {
+      disable-publishing = false;
+      publish-addresses = true;
+    };
+  };
 
   users.users.scratch = {
     isNormalUser = true;
@@ -120,7 +124,6 @@ in
     # The user's manager, and with it the session, runs from boot.
     linger = true;
   };
-  hypervisor.home = "scratch";
 
   # A Wayland session without a display: sway on wlroots' headless backend, as the graphical
   # session of `scratch` alone. User units are every user's, so `session` starts sway only in the
@@ -153,23 +156,6 @@ in
     ''}";
   };
 
-  # An HTTP responder on vsock port 8080, for a `[[forward]]` from the Mac.
-  systemd.sockets.scratch-http = {
-    wantedBy = [ "sockets.target" ];
-    listenStreams = [ "vsock::8080" ];
-    socketConfig.Accept = true;
-  };
-  systemd.services."scratch-http@" = {
-    serviceConfig = {
-      ExecStart = pkgs.writeShellScript "scratch-http" ''
-        read -r _
-        printf 'HTTP/1.0 200 OK\r\nContent-Length: 8\r\n\r\nscratch\n'
-      '';
-      StandardInput = "socket";
-      StandardOutput = "socket";
-    };
-  };
-
   environment.systemPackages = with pkgs; [
     stress-ng
     fio
@@ -184,8 +170,6 @@ in
     wl-clipboard
     # aplay, without PipeWire's ALSA plugin.
     (alsa-utils.override { withPipewireLib = false; })
-    # GNU hello built for x86_64-linux, which runs through Rosetta.
-    (import pkgs.path { system = "x86_64-linux"; }).hello
   ];
 
   nix.enable = false;

@@ -37,11 +37,10 @@
       apps = lib.mapAttrs (_: s: s.apps) systems;
       devShells = lib.mapAttrs (_: s: s.devShells) systems;
 
-      # The guest side: sshd, the home export and the agent, each on virtio-vsock.
+      # The guest's side.
       nixosModules.guest = import ./nix/guest.nix self;
 
-      # The Mac's side, for nix-darwin: `services.hypervisor`, the app installed and signed,
-      # `hypervisor` on the PATH, and the guests declared there applied.
+      # The Mac's side, for nix-darwin: `services.hypervisor`.
       darwinModules.default = import ./nix/darwin.nix self;
 
       # Scratch guests for short runs on the Mac, headless, with a desktop and for GPU tests;

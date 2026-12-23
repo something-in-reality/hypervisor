@@ -14,7 +14,6 @@ let
     CFBundlePackageType = "APPL";
     CFBundleShortVersionString = hypervisor.version;
     CFBundleVersion = hypervisor.version;
-    LSUIElement = true;
     LSMinimumSystemVersion = "27.0";
     NSMicrophoneUsageDescription = "Guests use the microphone.";
   });
@@ -41,15 +40,10 @@ in
 {
   inherit package;
 
-  # `install [--app <bundle>] [--identity <file>] [--destination <dir>] [--identifier <id>]` places
-  # the bundle `<bundle>` (default this build's) at `<destination>/Hypervisor.app` (default
-  # ~/Applications), with bundle identifier `<id>` (default `local.hypervisor`; scratch builds use
-  # `local.hypervisor.scratch`, so they never share the owner's permissions), signed with the
-  # identity in `<file>`: one PEM file holding the key and its self-signed code-signing
-  # certificate (default ~/.hypervisor/identity.pem, created there when missing). Without the
-  # hardened runtime and with the one entitlement, so the designated requirement names the
-  # certificate and is the same for every build signed with it. It asks nothing, and does nothing
-  # when this build is already installed.
+  # Places the bundle at `<destination>/Hypervisor.app`, signed with the key and the self-signed
+  # certificate of the PEM file `<identity>`, which is made if it is missing. A test build has the
+  # bundle identifier `local.hypervisor.scratch`. Without the hardened runtime, the designated
+  # requirement is the same for every build that one certificate signs.
   install = pkgs.writeShellApplication {
     name = "hypervisor-install";
     runtimeInputs = [ pkgs.rcodesign ];
