@@ -429,15 +429,14 @@ hypervisor writes its files. A Mac's own guests are declared in its nix-darwin c
   the compositor puts an output and at any scale; a display not yet reported spans the axes,
   which is right while it is the only one. A view tracks the pointer whenever the cursor is over
   it, its window key or not (`NSTrackingArea`, active always).
-- Keys go to the guest while one of its windows is key, and a window that stops being key or closes
-  releases the keys it holds (`core::input::Keyboard`). Every key up comes from one local event
-  monitor (`NSEvent addLocalMonitorForEventsMatchingMask:`, as GLFW's): `NSApplication` sends a
-  window none for a key released while Command is held. The keys macOS keeps for itself (Command-Tab,
-  Mission Control) go to it through an event tap from an `Open` or a click in one of its windows
-  until Control-Option-Command-Escape: one state per guest, not per window. Its image over
-  the view is the guest's cursor plane image and hot spot (`UPDATE_CURSOR`); `MOVE_CURSOR` is
-  answered on the device's queue and dropped. So the pointer never waits for a guest frame, and
-  pointer motion costs the renderer nothing.
+- The guest has the keyboard while one of its windows is key, and then every key is the guest's
+  (`core::input::Keyboard`). Control-Option-Command-Escape gives the Mac the keyboard, and a click in
+  a window takes it again. An event tap hands over the keys before macOS acts on them (Command-Tab,
+  Mission Control), which needs Accessibility; without it the guest has only the keys macOS gives an
+  app.
+- The cursor's image over the view is the guest's cursor plane image and hot spot
+  (`UPDATE_CURSOR`); `MOVE_CURSOR` is answered on the device's queue and dropped. So the pointer
+  never waits for a guest frame, and pointer motion costs the renderer nothing.
 - Linux shows virtio-gpu's cursor plane only to atomic clients that set
   `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT` and the plane's hot spot. `nix/niri.nix` is niri with
   Smithay patched to do so, and the guest module's default `programs.niri.package`; a compositor

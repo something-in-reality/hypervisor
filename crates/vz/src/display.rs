@@ -19,14 +19,13 @@ mod record;
 mod snapshot;
 mod window;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use dispatch2::{DispatchQueue, run_on_main};
 use hypervisor_core::display::offscreen::{Mode as OffscreenMode, mode as offscreen_mode};
 use hypervisor_core::display::{Event, Refresh};
-use hypervisor_core::input::Output;
+use hypervisor_core::input::{Keyboard, Output};
 use hypervisor_core::protocol::InputEvent;
 use hypervisor_devices::gpu::{Cursor, Display, Frame};
 use hypervisor_devices::virtio_gpu::MAX_SCANOUTS;
@@ -58,9 +57,7 @@ struct Shared {
     changed: Mutex<Option<Changed>>,
     /// Takes the windows' input events for the guest.
     input: Mutex<Option<mpsc::Sender<Vec<InputEvent>>>>,
-    /// Whether the keys macOS keeps for itself go to the guest while one of its windows is key:
-    /// from an `open` or a click in one of its windows until the release chord.
-    captured: AtomicBool,
+    keyboard: Mutex<Keyboard>,
     /// The guest's outputs as its compositor lays them out, which place the pointer.
     layout: Mutex<Vec<Output>>,
 }
@@ -258,10 +255,10 @@ impl Screens {
         );
         self.notify(index, Some(mode));
         if self.0.offscreen.is_none() {
-            window::show(mtm, index, !self.0.scratch);
             if !self.0.scratch {
-                self.0.captured.store(true, Ordering::Relaxed);
+                input::ask_for_keys();
             }
+            window::show(mtm, index, !self.0.scratch);
         }
         Ok(index)
     }
@@ -293,16 +290,6 @@ impl Screens {
         })
         .expect("an input thread");
         *self.0.input.lock().unwrap() = Some(events);
-    }
-
-    /// Whether the keys macOS keeps for itself go to the guest.
-    fn captured(&self) -> bool {
-        self.0.captured.load(Ordering::Relaxed)
-    }
-
-    /// The keys macOS keeps for itself go to the guest, or with `false` stay with macOS.
-    fn capture(&self, captured: bool) {
-        self.0.captured.store(captured, Ordering::Relaxed);
     }
 
     /// The guest took input or flushed a frame for display `index`: its Mac display is asked for
@@ -421,15 +408,12 @@ pub fn run<T: Send + 'static>(guest: &str, body: impl FnOnce(Screens) -> T + Sen
         scratch,
         changed: Mutex::new(None),
         input: Mutex::new(None),
-        captured: AtomicBool::new(false),
+        keyboard: Mutex::default(),
         layout: Mutex::default(),
     }));
     // Each pointer move reaches the guest as it happens.
     NSEvent::setMouseCoalescingEnabled(false);
-    input::monitor_key_ups(mtm);
-    if !scratch {
-        input::tap_keys();
-    }
+    input::monitor_keys();
 
     let worker = {
         let screens = screens.clone();

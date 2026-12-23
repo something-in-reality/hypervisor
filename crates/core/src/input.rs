@@ -1,6 +1,4 @@
-//! The Mac's keyboard and pointer as the guest's evdev devices: key codes, and an absolute pointer
-//! whose position is the Mac cursor's over the guest's displays, with a mouse's buttons and
-//! high-resolution wheels.
+//! The Mac's keyboard and pointer as the guest's evdev devices.
 
 use std::collections::BTreeSet;
 
@@ -24,8 +22,9 @@ pub const REL_HWHEEL_HI_RES: u16 = 0x0c;
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
 
-/// The Linux key code (`KEY_*`) of a Mac virtual key code (`kVK_*`).
-fn key(mac: u16) -> Option<u16> {
+/// The Linux key code (`KEY_*`) of a Mac virtual key code (`kVK_*`). A key that is not here stays
+/// the Mac's, as do the volume and brightness keys that macOS reports as system-defined events.
+fn linux(mac: u16) -> Option<u16> {
     let linux = match mac {
         0x00 => 30,  // A
         0x01 => 31,  // S
@@ -124,7 +123,7 @@ fn key(mac: u16) -> Option<u16> {
         0x64 => 66,  // F8
         0x65 => 67,  // F9
         0x67 => 87,  // F11
-        0x69 => 183, // F13
+        0x69 => 99,  // F13, Print Screen on PC keyboards: KEY_SYSRQ
         0x6a => 186, // F16
         0x6b => 184, // F14
         0x6d => 68,  // F10
@@ -144,73 +143,94 @@ fn key(mac: u16) -> Option<u16> {
         0x7c => 106, // Right
         0x7d => 108, // Down
         0x7e => 103, // Up
+        0x83 => 204, // Launchpad: KEY_DASHBOARD
+        0xa0 => 120, // Mission Control: KEY_SCALE
+        0xb1 => 217, // Spotlight: KEY_SEARCH
         _ => return None,
     };
     Some(linux)
 }
 
-/// Caps Lock's Mac virtual key code.
-const CAPS_LOCK: u16 = 0x39;
+const CAPS_LOCK: u16 = 58;
 
-/// The modifier keys' Mac virtual key codes with their device-dependent flags in
-/// `NSEvent.modifierFlags`.
-const MODIFIERS: [(u16, usize); 8] = [
-    (0x3b, 0x0001), // Control
-    (0x38, 0x0002), // Shift
-    (0x3c, 0x0004), // right Shift
-    (0x37, 0x0008), // Command
-    (0x36, 0x0010), // right Command
-    (0x3a, 0x0020), // Option
-    (0x3d, 0x0040), // right Option
-    (0x3e, 0x2000), // right Control
+/// The modifiers in the flags of a Mac key event: the flag of either side, then the flag and the
+/// Linux key code of the left key and of the right.
+const MODIFIERS: [(u64, [(u64, u16); 2]); 4] = [
+    (0x02_0000, [(0x0002, 42), (0x0004, 54)]),   // Shift
+    (0x04_0000, [(0x0001, 29), (0x2000, 97)]),   // Control
+    (0x08_0000, [(0x0020, 56), (0x0040, 100)]),  // Option
+    (0x10_0000, [(0x0008, 125), (0x0010, 126)]), // Command
 ];
 
-/// The guest's keyboard as a window's key events drive it, by Mac virtual key code: the keys it
-/// holds down. Each method returns the events that bring the guest's device to the new state,
-/// none where it is there already.
+/// The chord that gives the Mac the keyboard: Escape with Control, Option and Command.
+const CHORD: (u16, u64) = (1, 0x1c_0000);
+
+/// The keyboard, which either the guest or the Mac has.
+///
+/// ```
+/// # use hypervisor_core::input::Keyboard;
+/// let mut keyboard = Keyboard::default();
+/// assert_eq!(keyboard.key(0x26, true, 0), None); // J is the Mac's.
+/// keyboard.take();
+/// let pressed = keyboard.key(0x26, true, 0).expect("the guest's");
+/// let released = keyboard.release();
+/// assert_eq!((pressed.len(), released.len()), (2, 2));
+/// ```
 #[derive(Default)]
 pub struct Keyboard {
-    /// The Linux codes of the keys held down.
-    held: BTreeSet<u16>,
+    /// The Linux codes of the keys the guest holds down; `None` while the Mac has the keyboard.
+    held: Option<BTreeSet<u16>>,
 }
 
 impl Keyboard {
-    /// Key `mac` goes down or up. A key the guest's keyboard lacks sends nothing.
-    pub fn key(&mut self, mac: u16, down: bool) -> Vec<InputEvent> {
-        let Some(code) = key(mac) else {
-            return Vec::new();
-        };
-        let changed = if down {
-            self.held.insert(code)
-        } else {
-            self.held.remove(&code)
-        };
-        if changed {
-            press(code, down).into()
-        } else {
-            Vec::new()
-        }
+    /// Gives the guest the keyboard.
+    pub fn take(&mut self) {
+        self.held.get_or_insert_default();
     }
 
-    /// Modifier key `mac` changed, after which the modifiers held are `flags`
-    /// (`NSEvent.modifierFlags`). Caps Lock, which macOS reports once a toggle, is pressed and
-    /// released.
-    pub fn modifier(&mut self, mac: u16, flags: usize) -> Vec<InputEvent> {
-        if mac == CAPS_LOCK {
-            return [self.key(mac, true), self.key(mac, false)].concat();
-        }
-        match MODIFIERS.iter().find(|(key, _)| *key == mac) {
-            Some((_, flag)) => self.key(mac, flags & flag != 0),
-            None => Vec::new(),
-        }
-    }
-
-    /// Releases every key held.
+    /// Gives the Mac the keyboard. Returns the release of every key the guest holds.
     pub fn release(&mut self) -> Vec<InputEvent> {
-        std::mem::take(&mut self.held)
-            .into_iter()
+        let held = self.held.take().unwrap_or_default();
+        held.into_iter()
             .flat_map(|code| press(code, false))
             .collect()
+    }
+
+    /// Returns what the guest is sent for a key event of the Mac's, or `None` where the event is
+    /// the Mac's.
+    ///
+    /// The event is of the key `mac`, which went `down` or up, with the modifiers in `flags`
+    /// (`CGEventFlags`, `NSEventModifierFlags`). The modifier keys follow `flags` alone, whatever
+    /// key the event is of.
+    pub fn key(&mut self, mac: u16, down: bool, flags: u64) -> Option<Vec<InputEvent>> {
+        let held = self.held.as_mut()?;
+        let code = linux(mac)?;
+        if down && code == CHORD.0 && flags & CHORD.1 == CHORD.1 {
+            return Some(self.release());
+        }
+        let mut hold = |code, down| {
+            let changed = if down {
+                held.insert(code)
+            } else {
+                held.remove(&code)
+            };
+            changed.then(|| press(code, down)).into_iter().flatten()
+        };
+        let mut events = Vec::new();
+        for (either, [(left, left_code), (right, right_code)]) in MODIFIERS {
+            // An event that a program made may name no side: it is the left key.
+            let unsided = flags & either != 0 && flags & (left | right) == 0;
+            events.extend(hold(left_code, unsided || flags & left != 0));
+            events.extend(hold(right_code, flags & right != 0));
+        }
+        let mut modifiers = MODIFIERS.iter().flat_map(|(_, sides)| sides);
+        if code == CAPS_LOCK {
+            // macOS reports a toggle once, down or up.
+            events.extend([press(code, true), press(code, false)].concat());
+        } else if !modifiers.any(|&(_, modifier)| modifier == code) {
+            events.extend(hold(code, down));
+        }
+        Some(events)
     }
 }
 
@@ -379,18 +399,13 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn keys_map_letters_modifiers_and_arrows() {
-        assert_eq!(key(0x00), Some(30));
-        assert_eq!(key(0x37), Some(125));
-        assert_eq!(key(0x7e), Some(103));
-        assert_eq!(key(0x3f), None);
-    }
-
+    /// Mac key codes, and flags as a hardware keyboard's events have them.
+    const J: u16 = 0x26;
     const COMMAND: u16 = 0x37;
     const RIGHT_COMMAND: u16 = 0x36;
-    const J: u16 = 0x26;
-    const COMMAND_FLAG: usize = 0x0008;
+    const ESCAPE: u16 = 0x35;
+    const WITH_COMMAND: u64 = 0x10_0008;
+    const WITH_RIGHT_COMMAND: u64 = 0x10_0010;
 
     /// The keys pressed (`true`) and released, in order.
     fn keys(events: &[InputEvent]) -> Vec<(u16, bool)> {
@@ -402,73 +417,111 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn a_key_pressed_with_command_is_released_at_its_own_key_up() {
+    /// What the guest is sent for each of the Mac's `events` once it has the keyboard, and then for
+    /// the keyboard's release.
+    fn sent(events: &[(u16, bool, u64)]) -> Vec<Vec<(u16, bool)>> {
         let mut keyboard = Keyboard::default();
+        keyboard.take();
+        let mut sent: Vec<_> = events
+            .iter()
+            .map(|&(mac, down, flags)| keys(&keyboard.key(mac, down, flags).expect("the guest's")))
+            .collect();
+        sent.push(keys(&keyboard.release()));
+        sent
+    }
+
+    #[test]
+    fn a_key_is_released_at_its_own_key_up_whenever_command_is() {
         let events = [
-            keyboard.modifier(COMMAND, COMMAND_FLAG),
-            keyboard.key(J, true),
-            keyboard.key(J, false),
-            keyboard.key(J, true),
-            keyboard.key(J, false),
-            keyboard.modifier(COMMAND, 0),
-        ]
-        .concat();
-        assert_eq!(
-            keys(&events),
-            [
-                (125, true),
-                (36, true),
-                (36, false),
-                (36, true),
-                (36, false),
-                (125, false)
-            ]
-        );
+            (COMMAND, true, WITH_COMMAND),
+            (J, true, WITH_COMMAND),
+            (J, false, WITH_COMMAND),
+            (J, true, WITH_COMMAND),
+            (COMMAND, false, 0),
+            (J, false, 0),
+        ];
+        let expected = [
+            vec![(125, true)],
+            vec![(36, true)],
+            vec![(36, false)],
+            vec![(36, true)],
+            vec![(125, false)],
+            vec![(36, false)],
+            vec![],
+        ];
+        assert_eq!(sent(&events), expected);
     }
 
     #[test]
-    fn a_key_held_longer_than_command_stays_held_until_its_key_up() {
-        let mut keyboard = Keyboard::default();
-        keyboard.modifier(COMMAND, COMMAND_FLAG);
-        keyboard.key(J, true);
-        assert_eq!(keys(&keyboard.modifier(COMMAND, 0)), [(125, false)]);
-        assert_eq!(keys(&keyboard.key(J, false)), [(36, false)]);
-        assert!(keyboard.release().is_empty());
+    fn a_repeat_sends_nothing() {
+        let events = [(J, true, 0), (J, true, 0)];
+        assert_eq!(sent(&events), [vec![(36, true)], vec![], vec![(36, false)]]);
     }
 
     #[test]
-    fn each_command_key_is_held_by_its_own_flag() {
-        let mut keyboard = Keyboard::default();
-        keyboard.modifier(COMMAND, COMMAND_FLAG);
-        assert_eq!(
-            keys(&keyboard.modifier(RIGHT_COMMAND, COMMAND_FLAG | 0x0010)),
-            [(126, true)]
-        );
-        assert_eq!(keys(&keyboard.modifier(COMMAND, 0x0010)), [(125, false)]);
-        assert_eq!(keys(&keyboard.modifier(RIGHT_COMMAND, 0)), [(126, false)]);
-    }
-
-    #[test]
-    fn a_release_lifts_every_key_and_a_late_key_up_sends_nothing() {
-        let mut keyboard = Keyboard::default();
-        keyboard.modifier(COMMAND, COMMAND_FLAG);
-        keyboard.key(J, true);
-        assert_eq!(keys(&keyboard.release()), [(36, false), (125, false)]);
-        assert!(keyboard.key(J, false).is_empty());
-        assert!(keyboard.modifier(COMMAND, 0).is_empty());
+    fn the_modifiers_follow_the_flags_of_every_event() {
+        let events = [
+            (COMMAND, true, WITH_COMMAND),
+            (RIGHT_COMMAND, true, WITH_COMMAND | WITH_RIGHT_COMMAND),
+            (COMMAND, false, WITH_RIGHT_COMMAND),
+            // The right key's own event was missed.
+            (J, true, 0),
+            // A program's event names no side.
+            (J, false, 0x10_0000),
+        ];
+        let expected = [
+            vec![(125, true)],
+            vec![(126, true)],
+            vec![(125, false)],
+            vec![(126, false), (36, true)],
+            vec![(125, true), (36, false)],
+            vec![(125, false)],
+        ];
+        assert_eq!(sent(&events), expected);
     }
 
     #[test]
     fn caps_lock_is_pressed_and_released_at_each_toggle() {
+        let toggle = vec![(58, true), (58, false)];
+        let events = [(0x39, true, 0x1_0000), (0x39, false, 0)];
+        assert_eq!(sent(&events), [toggle.clone(), toggle, vec![]]);
+    }
+
+    #[test]
+    fn the_chord_gives_the_mac_the_keyboard() {
+        let chord = 0x1c_0029;
         let mut keyboard = Keyboard::default();
-        for flags in [0x1_0000, 0] {
-            assert_eq!(
-                keys(&keyboard.modifier(CAPS_LOCK, flags)),
-                [(58, true), (58, false)]
-            );
-        }
-        assert!(keyboard.release().is_empty());
+        keyboard.take();
+        keyboard.key(J, true, chord);
+        let released = keyboard.key(ESCAPE, true, chord).expect("the guest's");
+        assert_eq!(
+            keys(&released),
+            [(29, false), (36, false), (56, false), (125, false)]
+        );
+        assert_eq!(keyboard.key(ESCAPE, false, chord), None);
+        assert_eq!(keyboard.key(J, true, 0), None);
+        keyboard.take();
+        assert_eq!(
+            keyboard.key(ESCAPE, true, 0).map(|e| keys(&e)),
+            Some(vec![(1, true)])
+        );
+    }
+
+    /// Two Mac keys that were one of the guest's would release each other, and the agent's keyboard
+    /// has the codes up to `KEY_MICMUTE`.
+    #[test]
+    fn each_mac_key_is_a_key_of_its_own_that_the_guest_has() {
+        let codes: Vec<u16> = (0..=0xff).filter_map(linux).collect();
+        assert_eq!(codes.iter().collect::<BTreeSet<_>>().len(), codes.len());
+        assert!(codes.iter().all(|code| (1..=248).contains(code)));
+        assert_eq!(linux(0x69), Some(99));
+    }
+
+    #[test]
+    fn a_key_the_guest_lacks_is_the_macs() {
+        let mut keyboard = Keyboard::default();
+        keyboard.take();
+        assert_eq!(keyboard.key(0x3f, true, 0x80_0000), None); // Fn
     }
 
     fn output(display: usize, x: i32, y: i32, width: u32, height: u32) -> Output {
@@ -562,6 +615,38 @@ mod tests {
     }
 
     proptest! {
+        /// Whatever the Mac reports and whoever has the keyboard, the guest sees each key go down
+        /// and up in turn, and none is down while the Mac has the keyboard.
+        #[test]
+        fn a_key_goes_down_and_up_in_turn(
+            steps in proptest::collection::vec(
+                (0u8..10, 0u16..0xc0, any::<bool>(), 0u64..0x20_0000),
+                0..60,
+            ),
+        ) {
+            let mut keyboard = Keyboard::default();
+            let mut down = BTreeSet::new();
+            for (step, mac, pressed, flags) in steps {
+                let (events, macs) = match step {
+                    0 => (keyboard.release(), true),
+                    1 | 2 => {
+                        keyboard.take();
+                        (Vec::new(), false)
+                    }
+                    _ => (keyboard.key(mac, pressed, flags).unwrap_or_default(), false),
+                };
+                for (code, press) in keys(&events) {
+                    let changed = if press { down.insert(code) } else { down.remove(&code) };
+                    prop_assert!(changed);
+                }
+                prop_assert!(!macs || down.is_empty());
+            }
+            for (code, press) in keys(&keyboard.release()) {
+                prop_assert!(!press && down.remove(&code));
+            }
+            prop_assert!(down.is_empty());
+        }
+
         /// A point of a display is where the compositor maps the axes over its layout's bounding
         /// box: on that display's output, to within a unit of the axes.
         #[test]

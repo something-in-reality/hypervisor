@@ -117,7 +117,6 @@ pub(super) fn open(
     view.setWantsLayer(true);
     view.setLayer(presenter.layer().map(|layer| &**layer));
     window.setContentView(Some(&view));
-    window.makeFirstResponder(Some(&view));
     let mode = display(&window);
     view.request_refresh(mode.refresh as f32);
     let delegate = WindowDelegate::new(mtm, screens.clone(), index);
@@ -187,9 +186,8 @@ pub(super) fn closed(mtm: MainThreadMarker, index: usize, regular: bool) {
     let Some(closing) = closing else {
         return;
     };
-    closing.view.release_keys();
-    closing.window.setDelegate(None);
-    // The window and its delegate are released once the close that runs the delegate is over.
+    // The window and its delegate are released once the close is over, which the delegate is still
+    // told of: a key window resigns.
     let closing = MainThreadBound::new(closing, mtm);
     DispatchQueue::main().exec_async(move || drop(closing));
     if !open {
@@ -276,8 +274,8 @@ pub(super) struct Ivars {
 define_class!(
     /// Sets a display's mode from its window: when a live resize ends, when the window has
     /// entered or left full screen, when it is resized otherwise (zoomed, tiled), and when it
-    /// moves to another screen or its scale changes. Its close is the display's, and the keys held
-    /// in it are released when it stops being the key window: their key ups go elsewhere.
+    /// moves to another screen or its scale changes. Its close is the display's, and the guest has
+    /// the keyboard while it is the key window.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = Ivars]
@@ -343,11 +341,14 @@ define_class!(
             self.settled(notification);
         }
 
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _notification: &NSNotification) {
+            self.ivars().screens.take_keys();
+        }
+
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
-            if let Some(view) = view(self.ivars().index) {
-                view.release_keys();
-            }
+            self.ivars().screens.release_keys();
         }
 
         #[unsafe(method(windowWillClose:))]

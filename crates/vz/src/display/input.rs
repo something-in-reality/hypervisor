@@ -1,11 +1,8 @@
 //! A display's view: the keyboard and the pointer for the guest's input devices, and the guest's
 //! pointer image as the Mac's cursor over it.
 //!
-//! Keys go to the guest while one of its windows is key; a window that stops being key, or
-//! closes, releases the keys it holds. The keys macOS keeps for itself (Command-Tab, Mission
-//! Control) and Command's key equivalents go to it too while the guest has them captured: from an
-//! `open` or a click in one of its windows until Control-Option-Command-Escape, which gives them
-//! back to macOS.
+//! The guest has the keyboard (`core::input::Keyboard`) while one of its windows is key, until its
+//! chord gives it back; a click in the window takes it again.
 
 use std::cell::{OnceCell, RefCell};
 use std::ffi::c_void;
@@ -13,7 +10,7 @@ use std::ptr::NonNull;
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
-use hypervisor_core::input::{Keyboard, Pointer};
+use hypervisor_core::input::Pointer;
 use hypervisor_core::protocol::InputEvent;
 use hypervisor_devices::gpu::{CURSOR, Cursor};
 use objc2::rc::Retained;
@@ -21,17 +18,17 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage,
-    NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSApplication, NSCursor, NSEvent, NSEventMask, NSEventType, NSImage, NSResponder,
+    NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_core_foundation::{
     CFData, CFMachPort, CFRetained, CFRunLoop, CGPoint, CGRect, CGSize, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGEvent, CGEventField,
-    CGEventFlags, CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
-    CGEventTapProxy, CGEventType, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
-    CGPreflightPostEventAccess, kCGColorSpaceSRGB,
+    CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy,
+    CGEventType, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGPreflightPostEventAccess,
+    CGRequestPostEventAccess, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{NSObject, NSRunLoop, NSRunLoopCommonModes};
 use objc2_quartz_core::{CACurrentMediaTime, CADisplayLink, CAFrameRateRange};
@@ -72,25 +69,35 @@ fn cursor_image(pixels: &[u8]) -> Option<CFRetained<CGImage>> {
 }
 
 thread_local! {
-    /// The session event tap that takes the keys macOS keeps for itself, on the main thread.
+    /// The event tap, on the main thread, once it was made.
     static TAP: RefCell<Option<CFRetained<CFMachPort>>> = const { RefCell::new(None) };
 }
 
-/// Takes the keys macOS keeps for itself (Command-Tab, Mission Control, the app switcher's and
-/// the Dock's shortcuts) before macOS acts on them: a session event tap at the head hands every
-/// key down and up to the captured view of the key window instead. A tap that consumes keys
-/// needs Accessibility for the app; without it none is created and the view takes the keys AppKit
-/// gives it.
-pub(super) fn tap_keys() {
-    if !CGPreflightPostEventAccess() {
+/// Asks the user for the Accessibility access that the event tap needs, unless the app has it.
+pub(super) fn ask_for_keys() {
+    if !CGPreflightPostEventAccess() && !CGRequestPostEventAccess() {
         eprintln!(
-            "display: no Accessibility access: Command-Tab and Mission Control's keys stay with macOS"
+            "display: Command-Tab and its like stay with macOS until Accessibility is granted"
         );
-        return;
     }
-    let keys: CGEventMask = 1 << CGEventType::KeyDown.0 | 1 << CGEventType::KeyUp.0;
+}
+
+/// Makes the tap that is handed the login session's key events before macOS acts on them.
+/// `None` without Accessibility.
+fn make_tap() -> Option<CFRetained<CFMachPort>> {
+    if !CGPreflightPostEventAccess() {
+        return None;
+    }
+    let kinds = [
+        CGEventType::KeyDown,
+        CGEventType::KeyUp,
+        CGEventType::FlagsChanged,
+    ];
+    let keys = kinds
+        .iter()
+        .fold(0, |mask: CGEventMask, kind| mask | 1 << kind.0);
     // `tapped` takes no user data and runs on the main run loop.
-    let port = unsafe {
+    let tap = unsafe {
         CGEvent::tap_create(
             CGEventTapLocation::SessionEventTap,
             CGEventTapPlacement::HeadInsertEventTap,
@@ -99,22 +106,26 @@ pub(super) fn tap_keys() {
             Some(tapped),
             std::ptr::null_mut(),
         )
-    };
-    let Some(port) = port else {
-        eprintln!("display: no event tap for the keys macOS keeps");
-        return;
-    };
-    let source = CFMachPort::new_run_loop_source(None, Some(&port), 0);
-    if let (Some(run_loop), Some(source)) = (CFRunLoop::main(), source) {
-        // A constant CoreFoundation defines.
-        run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
-        TAP.set(Some(port));
-        eprintln!("display: the keys macOS keeps go to the guest");
-    }
+    }?;
+    let source = CFMachPort::new_run_loop_source(None, Some(&tap), 0)?;
+    // A constant CoreFoundation defines.
+    CFRunLoop::main()?.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+    Some(tap)
 }
 
-/// The event tap's callback: a key of the captured key window goes to its view and no further;
-/// the tap is enabled again when macOS disables it.
+/// Turns the tap on or off, making it first if it can be made.
+fn tap(on: bool) {
+    TAP.with_borrow_mut(|tap| {
+        if on && tap.is_none() {
+            *tap = make_tap();
+        }
+        if let Some(tap) = tap {
+            CGEvent::tap_enable(tap, on);
+        }
+    });
+}
+
+/// The tap's callback: hands on what is not the guest's.
 unsafe extern "C-unwind" fn tapped(
     _proxy: CGEventTapProxy,
     kind: CGEventType,
@@ -122,57 +133,86 @@ unsafe extern "C-unwind" fn tapped(
     _user: *mut c_void,
 ) -> *mut CGEvent {
     if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
-        TAP.with_borrow(|tap| {
-            if let Some(tap) = tap {
-                CGEvent::tap_enable(tap, true);
-            }
-        });
+        if key_view().is_some() {
+            tap(true);
+        }
         return event.as_ptr();
     }
-    let Some(view) = captured_view() else {
-        return event.as_ptr();
-    };
     // The event the tap was handed, valid during the callback.
-    let event = Some(unsafe { event.as_ref() });
-    let code = CGEvent::integer_value_field(event, CGEventField::KeyboardEventKeycode) as u16;
-    let repeat = CGEvent::integer_value_field(event, CGEventField::KeyboardEventAutorepeat) != 0;
-    let chord = CGEventFlags::MaskControl | CGEventFlags::MaskAlternate | CGEventFlags::MaskCommand;
-    let chord = CGEvent::flags(event).contains(chord);
-    view.typed(code, kind == CGEventType::KeyDown, chord, repeat);
-    std::ptr::null_mut()
+    let key = Some(unsafe { event.as_ref() });
+    let code = CGEvent::integer_value_field(key, CGEventField::KeyboardEventKeycode) as u16;
+    let down = kind == CGEventType::KeyDown;
+    if typed(code, down, CGEvent::flags(key).0) {
+        std::ptr::null_mut()
+    } else {
+        event.as_ptr()
+    }
+}
+
+/// Hands the guest the app's key events before AppKit dispatches them. These are the ones that the
+/// tap did not see: without Accessibility, or while another app has secure input.
+pub(super) fn monitor_keys() {
+    let handler = RcBlock::new(|event: NonNull<NSEvent>| {
+        // The event the monitor was handed, valid during the call.
+        let key = unsafe { event.as_ref() };
+        let down = key.r#type() == NSEventType::KeyDown;
+        if typed(key.keyCode(), down, key.modifierFlags().0 as u64) {
+            std::ptr::null_mut()
+        } else {
+            event.as_ptr()
+        }
+    });
+    let keys = NSEventMask::KeyDown | NSEventMask::KeyUp | NSEventMask::FlagsChanged;
+    // The block returns the event it was given, or null to end its dispatch.
+    let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(keys, &handler) };
+    // Installed for as long as the app runs.
+    std::mem::forget(monitor);
 }
 
 /// The key window's view.
-fn key_view(app: &NSApplication) -> Option<Retained<InputView>> {
+fn key_view() -> Option<Retained<InputView>> {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new()?);
     app.keyWindow()?.contentView()?.downcast().ok()
 }
 
-/// The key window's view while this app is active and its guest has the keys captured.
-fn captured_view() -> Option<Retained<InputView>> {
-    let app = NSApplication::sharedApplication(MainThreadMarker::new()?);
-    key_view(&app).filter(|view| app.isActive() && view.ivars().screens.captured())
+/// Hands a key event to the guest of the key window. Returns whether the event was the guest's.
+fn typed(code: u16, down: bool, flags: u64) -> bool {
+    let Some(view) = key_view() else {
+        return false;
+    };
+    let screens = &view.ivars().screens;
+    let events = screens.0.keyboard.lock().unwrap().key(code, down, flags);
+    if let Some(events) = &events {
+        screens.send_keys(events);
+    }
+    events.is_some()
 }
 
-/// Hands every key up of the app to the key window's view: `NSApplication` sends a window none
-/// for a key released while Command is held.
-pub(super) fn monitor_key_ups(mtm: MainThreadMarker) {
-    let released = RcBlock::new(move |event: NonNull<NSEvent>| {
-        // The event the monitor was handed, valid during the call.
-        let key = unsafe { event.as_ref() }.keyCode();
-        match key_view(&NSApplication::sharedApplication(mtm)) {
-            Some(view) => {
-                view.typed(key, false, false, false);
-                std::ptr::null_mut()
-            }
-            None => event.as_ptr(),
+impl Screens {
+    /// Gives the guest the keyboard.
+    pub(super) fn take_keys(&self) {
+        self.0.keyboard.lock().unwrap().take();
+        if !self.0.scratch {
+            tap(true);
         }
-    });
-    // The block returns the event it was given, or null to end its dispatch.
-    let monitor = unsafe {
-        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyUp, &released)
-    };
-    // Installed for as long as the app runs.
-    std::mem::forget(monitor);
+    }
+
+    /// Gives the Mac the keyboard, with every key the guest holds released.
+    pub(super) fn release_keys(&self) {
+        tap(false);
+        let events = self.0.keyboard.lock().unwrap().release();
+        self.send_keys(&events);
+    }
+
+    /// Sends the keyboard's `events`, if any; a press among them is what the next frame answers.
+    fn send_keys(&self, events: &[InputEvent]) {
+        if events.iter().any(|event| event.value != 0) {
+            self.pressed();
+        }
+        if !events.is_empty() {
+            self.input(events);
+        }
+    }
 }
 
 /// The guest's pointer image on a display becomes the Mac cursor's image over its view; where the
@@ -230,26 +270,19 @@ pub(super) struct ViewIvars {
     index: usize,
     pointer: RefCell<Pointer>,
     shown: RefCell<Shown>,
-    keyboard: RefCell<Keyboard>,
     /// The display link whose frame rate is the request for the display's full refresh rate,
     /// paused while the guest is quiet.
     link: OnceCell<Retained<CADisplayLink>>,
 }
 
 define_class!(
-    /// A display window's view: the layer the scanout is presented into, the keyboard and the
-    /// pointer.
+    /// A display window's view: the layer the scanout is presented into, and the pointer.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = ViewIvars]
     pub(super) struct InputView;
 
     impl InputView {
-        #[unsafe(method(acceptsFirstResponder))]
-        fn accepts_first_responder(&self) -> bool {
-            true
-        }
-
         /// The display refreshed while its full rate is requested: the paced answers whose frame
         /// is copied are given, and the request ends once the guest is quiet.
         #[unsafe(method(refreshed:))]
@@ -263,31 +296,6 @@ define_class!(
             if quiet {
                 link.setPaused(true);
             }
-        }
-
-        #[unsafe(method(keyDown:))]
-        fn key_down(&self, event: &NSEvent) {
-            self.pressed(event);
-        }
-
-        #[unsafe(method(performKeyEquivalent:))]
-        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
-            let taken = self.ivars().screens.captured() && event.r#type() == NSEventType::KeyDown;
-            if taken {
-                self.pressed(event);
-            }
-            taken
-        }
-
-        #[unsafe(method(flagsChanged:))]
-        fn flags_changed(&self, event: &NSEvent) {
-            let flags = event.modifierFlags().0;
-            let events = self
-                .ivars()
-                .keyboard
-                .borrow_mut()
-                .modifier(event.keyCode(), flags);
-            self.send_keys(&events);
         }
 
         /// A click on the window of an inactive app reaches the guest as well as activating it.
@@ -304,10 +312,10 @@ define_class!(
             }
         }
 
-        /// A click captures the keys macOS keeps for itself, and reaches the guest.
+        /// A click takes the keyboard, and reaches the guest.
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            self.ivars().screens.capture(true);
+            self.ivars().screens.take_keys();
             self.button(event, true);
         }
 
@@ -372,7 +380,6 @@ impl InputView {
             index,
             pointer: RefCell::default(),
             shown: RefCell::new(Shown::Arrow),
-            keyboard: RefCell::default(),
             link: OnceCell::new(),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -405,46 +412,8 @@ impl InputView {
         let _ = self.ivars().link.set(link);
     }
 
-    fn pressed(&self, event: &NSEvent) {
-        let chord = NSEventModifierFlags::Control
-            | NSEventModifierFlags::Option
-            | NSEventModifierFlags::Command;
-        let chord = event.modifierFlags().contains(chord);
-        self.typed(event.keyCode(), true, chord, event.isARepeat());
-    }
-
-    /// A key pressed or released, `chord` with Control, Option and Command held:
-    /// Control-Option-Command-Escape releases the keys macOS keeps, any other goes to the guest;
-    /// macOS's repeats do not, the guest repeats keys itself.
-    fn typed(&self, code: u16, down: bool, chord: bool, repeat: bool) {
-        if down && chord && code == 0x35 {
-            self.release_keys();
-            self.ivars().screens.capture(false);
-        } else if !(down && repeat) {
-            let events = self.ivars().keyboard.borrow_mut().key(code, down);
-            self.send_keys(&events);
-        }
-    }
-
     fn send(&self, events: &[InputEvent]) {
         self.ivars().screens.input(events);
-    }
-
-    /// Sends the keyboard's `events`, if any; a press among them is what the next frame answers.
-    fn send_keys(&self, events: &[InputEvent]) {
-        if events.is_empty() {
-            return;
-        }
-        if events.iter().any(|event| event.value != 0) {
-            self.ivars().screens.pressed();
-        }
-        self.send(events);
-    }
-
-    /// Releases every key the view holds down in the guest.
-    pub(super) fn release_keys(&self) {
-        let events = self.ivars().keyboard.borrow_mut().release();
-        self.send_keys(&events);
     }
 
     /// The guest's pointer image changed.
