@@ -17,8 +17,8 @@
 #                            shows its still picture
 #   disk                     fio's JSON on the disk: 1 GiB written and synced, 1 GiB read past the page
 #                            cache, and 4 KiB written and synced again and again for 5 s
-#   width <pixels>           the focused column that wide, windowed
-#   fullscreen               the focused window full screen
+#   width <pixels>           the pattern's page that wide, windowed
+#   fullscreen               the pattern's page as large as the display
 #   title                    the focused window's title, once it has been the same for 0.6 s
 #   upload [software]        the GL upload test, on llvmpipe with `software`
 #   scenes                   the scenes on the device and on llvmpipe, into $D/scenes/{device,llvmpipe};
@@ -124,8 +124,12 @@ case $1 in
       --name=read --stonewall --rw=read --direct=1 \
       --name=sync --stonewall --rw=randwrite --bs=4k --fsync=1 --time_based --runtime=5
     rm /var/tmp/fio ;;
-  width) niri action set-column-width "$2" ;;
-  fullscreen) niri action fullscreen-window ;;
+  width)
+    niri action set-column-width "$2"
+    await "pattern $2x" ;;
+  fullscreen)
+    niri action fullscreen-window
+    await "pattern $(niri outputs | sed -n 's/^ *Current mode: \([0-9x]*\) .*/\1/p')" ;;
   title)
     last=; same=0
     while [ $same -lt 3 ]; do now=$(title); [ "$now" = "$last" ] && same=$((same + 1)) || same=0; last=$now; sleep 0.2; done

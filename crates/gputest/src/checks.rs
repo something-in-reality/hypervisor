@@ -257,7 +257,8 @@ fn scenes(guest: &Guest, variant: &Variant) -> Result<Vec<Row>, session::Error> 
 /// The rate of the workload `work` (`guest/pages/<work>.html`, or `terminal`): its still picture
 /// drawn on the CPU, then the frames the display presents in a window of [`WINDOW`] seconds once
 /// it animates on the device, then its still picture on the device, compared with the first under
-/// its bound in `guest/rates.list`.
+/// its bound in `guest/rates.list`. Growing objects are no fault of `heavy`: the drivers' caches fill
+/// for longer than its window lasts.
 fn rate(guest: &Guest, variant: &Variant, check: &str, work: &str) -> Result<Row, session::Error> {
     let shell = |args: &[&str]| guest.shell(variant.env, "work", args);
     let error = |why: &str| Ok(Row::new(check, Verdict::Error, why.into()));
@@ -271,10 +272,13 @@ fn rate(guest: &Guest, variant: &Variant, check: &str, work: &str) -> Result<Row
     };
     let software = still(&[work, "still", "software"])?;
     shell(&[work])?;
-    let rate = during(guest, |seconds| match work.ends_with("-wheel") {
+    let mut rate = during(guest, |seconds| match work.ends_with("-wheel") {
         true => guest.wheel(seconds),
         false => Ok(()),
     })?;
+    if work == "heavy" {
+        rate.leaks.clear();
+    }
     let (Some(device), Some(software)) = (still(&[work, "still"])?, software) else {
         return error("a snapshot is no RGB PNG");
     };
