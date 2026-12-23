@@ -58,6 +58,18 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
+impl Image {
+    /// The opaque image of packed RGB rows.
+    pub fn opaque((rgb, width, height): (Vec<u8>, u32, u32)) -> Image {
+        let pixels = rgb.as_chunks::<3>().0.iter();
+        Image {
+            width,
+            height,
+            rgba: pixels.flat_map(|&[r, g, b]| [r, g, b, 255]).collect(),
+        }
+    }
+}
+
 /// Files as the guest hands them back: a line naming each, then the file, a PAM of RGBA. An
 /// error names the file it cannot read.
 pub fn files(mut bytes: &[u8]) -> Result<Vec<(String, Image)>, String> {

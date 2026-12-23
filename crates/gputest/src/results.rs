@@ -1,5 +1,5 @@
-//! What the guest's programs hand back: deqp-runner's unexpected results and the display's
-//! snapshots.
+//! What the guest's programs hand back: deqp-runner's unexpected results, fio's speeds and the
+//! display's snapshots.
 
 use std::fmt;
 
@@ -37,6 +37,24 @@ impl fmt::Display for Unexpected {
         }
         Ok(())
     }
+}
+
+/// The speeds of `guest.sh disk`'s jobs `write`, `read` and `sync` in fio's JSON, on one line; `None`
+/// for another text.
+pub fn disk(output: &str) -> Option<String> {
+    let output: serde_json::Value = serde_json::from_str(output).ok()?;
+    let jobs = output["jobs"].as_array()?;
+    let job = |name: &str| jobs.iter().find(|job| job["jobname"] == name);
+    let rate = |name: &str| Some(job(name)?[name]["bw_bytes"].as_f64()? / 1e6);
+    let sync = &job("sync")?["sync"]["lat_ns"];
+    let sync = |percentile: &str| Some(sync["percentile"][percentile].as_f64()? / 1e6);
+    Some(format!(
+        "MB/s: write and sync {:.0}, read {:.0}; ms 50/99 %: fsync of 4 KiB {:.2}/{:.2}",
+        rate("write")?,
+        rate("read")?,
+        sync("50.000000")?,
+        sync("99.000000")?,
+    ))
 }
 
 /// A PNG's pixels as packed 8-bit RGB rows, with its width and height; `None` for a file that
@@ -79,6 +97,21 @@ mod tests {
             }
         );
         assert_eq!(unexpected(""), Unexpected::default());
+    }
+
+    #[test]
+    fn fio_s_jobs_are_read_by_name() {
+        let output = r#"{"fio version": "fio-3.41", "jobs": [
+            {"jobname": "write", "write": {"bw_bytes": 1500000000}},
+            {"jobname": "read", "read": {"bw_bytes": 4000400000}},
+            {"jobname": "sync", "sync": {"lat_ns": {"percentile":
+                {"50.000000": 4100000, "99.000000": 9030000}}}}]}"#;
+        assert_eq!(
+            disk(output).as_deref(),
+            Some("MB/s: write and sync 1500, read 4000; ms 50/99 %: fsync of 4 KiB 4.10/9.03")
+        );
+        assert_eq!(disk("fio: No space left on device"), None);
+        assert_eq!(disk(r#"{"jobs": []}"#), None);
     }
 
     #[test]

@@ -10,13 +10,19 @@
 #   close <n>                display <n> closed; the answer
 #   layout                   the last layout of the guest's outputs that its process logged
 #   snapshot                 the next frame, as a PNG file; nothing after 5 s without one
-#   window <seconds>         what the presenters record meanwhile, after `<start> <end> <pid> <load>`
-#                            and the listings of `ps` at the start and the end
+#   window <seconds>         `<start> <end> <pid> <load> <hz>`, then parts that lines `--- gputest ---`
+#                            divide: the processes and the kernel's objects by class, each at the start
+#                            and at the end, the memory of the guest's processes, and what the
+#                            presenters recorded meanwhile
+#   input <period> <ticks>   the guest's devices given <ticks>, each some events in hexadecimal, with
+#                            `.` between two, one each <period> seconds
 #   native <package> <seconds>
 #                            the flake output <package> of `source`, run for at most <seconds>
 #
 # A guest and a native program hold the Mac's lock for scratch guests while they run; an action that
-# waited for it in vain exits with lockf's 75.
+# waited for it in vain exits with lockf's 75. Without `HYPERVISOR_TEST_SCREEN` the display is a window,
+# which needs a Mac that nobody uses: `start` exits with 69 if somebody does, and the guest ends at the
+# first touch.
 set -eu
 export HYPERVISOR_HOME="$PWD/home"
 GUEST=home/gputest
@@ -27,6 +33,13 @@ program() { echo "$(cat app 2>/dev/null || echo none)/Contents/MacOS/hypervisor"
 pid() { pgrep -f "^$(program) run gputest$"; }
 ask() { printf '%s\n' "$1" | /usr/bin/nc -U $GUEST/control.sock; }
 fail() { echo "$1" >&2; exit "${2:-1}"; }
+# Whether nobody has touched the Mac for five minutes, it is unlocked, and its displays may sleep.
+unused() {
+  idle=$(ioreg -r -d 4 -c IOHIDSystem | sed -n 's/.*"HIDIdleTime" = \([0-9]*\)$/\1/p' | head -1)
+  [ "$idle" -gt 300000000000 ] &&
+    ! ioreg -n Root -d 1 | grep -q '"CGSSessionScreenIsLocked"=Yes' &&
+    ! pmset -g assertions | grep -q '^ *PreventUserIdleDisplaySleep *[1-9]'
+}
 
 app() {
   nix run $BUILD "path:$PWD/source#install" -- \
@@ -43,6 +56,8 @@ start() {
   fi
   free=$(memory_pressure | sed -n 's/.*free percentage: \([0-9]*\)%.*/\1/p')
   [ "${free:-0}" -gt 25 ] || fail "only $free% of the Mac's memory is free"
+  case "$*" in *HYPERVISOR_TEST_SCREEN=*) windowed= ;; *) windowed=1 ;; esac
+  [ -z "$windowed" ] || unused || fail "somebody uses the Mac" 69
   rm -rf $GUEST snap.png record
   mkdir -p $GUEST
   cp -c "$image" $GUEST/disk.raw
@@ -69,7 +84,14 @@ start() {
   done
   ask '"display"' >/dev/null
   mine=$(pid)
-  (trap '' HUP; sleep "$seconds"; [ "$(pid)" = "$mine" ] && "$(program)" stop gputest) </dev/null >/dev/null 2>&1 &
+  (
+    trap '' HUP
+    end=$(($(date +%s) + seconds))
+    while [ "$(date +%s)" -lt $end ] && { [ -z "$windowed" ] || unused; }; do sleep 1; done
+    [ "$(pid)" = "$mine" ] || exit 0
+    [ -z "$windowed" ] || ask '{"close":0}'
+    "$(program)" stop gputest
+  ) </dev/null >/dev/null 2>&1 &
   echo started
 }
 
@@ -90,19 +112,46 @@ snapshot() {
 }
 
 now() { perl -MTime::HiRes=time -e 'printf "%.6f", time'; }
-processes() { ps -A -o pid=,ppid=,etime=,time=,comm=; }
+counts() {
+  ps -A -o pid=,ppid=,etime=,time=,comm=
+  echo "--- gputest ---"
+  ioclasscount
+  echo "--- gputest ---"
+}
 
 window() {
-  before=$(processes)
+  before=$(counts)
   first=$(wc -l <record)
   start=$(now)
   sleep "$1"
   last=$(wc -l <record)
   end=$(now)
-  after=$(processes)
-  echo "$start $end $(pid) $(sysctl -n vm.loadavg | tr -d '{}')"
-  printf '%s\n' "$before" "--- gputest ---" "$after" "--- gputest ---"
+  after=$(counts)
+  ours=$(pid)
+  hz=$(sed -n 's/^display 0.* at \([0-9]*\) Hz$/\1/p' $GUEST/hypervisor.log | tail -1)
+  echo "$start $end $ours $(sysctl -n vm.loadavg | cut -d' ' -f2) $hz"
+  echo "$before"
+  echo "$after"
+  for process in $ours $(pgrep -P "$ours") $(pgrep -P "$ours" | xargs -n1 pgrep -P); do
+    footprint -p "$process" | sed -n 's/^ *phys_footprint: //p'
+  done
+  echo "--- gputest ---"
   sed -n "$((first + 1)),${last}p" record
+}
+
+input() {
+  perl -MTime::HiRes=time,sleep -MIO::Socket::UNIX -e '
+    my ($period, $ticks, $socket) = @ARGV;
+    my $guest = IO::Socket::UNIX->new(Peer => $socket) or die "$socket: $!";
+    $guest->autoflush(1);
+    print $guest qq("input"\n);
+    my $due = time;
+    for my $tick (split /\./, $ticks) {
+      print $guest pack "H*", $tick;
+      $due += $period;
+      my $wait = $due - time;
+      sleep $wait if $wait > 0;
+    }' "$1" "$2" $GUEST/control.sock
 }
 
 # launchd runs the program in the login session at an app's priority, which a program started from

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use hypervisor_core::input::{BTN_LEFT, Pointer};
+use hypervisor_core::input::{BTN_LEFT, Keyboard, Pointer};
 use hypervisor_core::protocol::InputEvent;
 use serde::de::DeserializeOwned;
 
@@ -17,19 +17,29 @@ pub const MAC: &str = "~/Library/Caches/hypervisor-scratch";
 /// Seconds that a test guest runs at most, also when the session that started it is gone.
 const LIMIT: &str = "300";
 
+/// Seconds between two keys that [`Guest::keys`] types.
+pub const KEY: f64 = 0.137;
+
 /// The line between the parts of [`Guest::window`]'s answer.
 const SPLIT: &str = "--- gputest ---\n";
 
-/// A window of the presenters' recording: its seconds on the Mac's clock and its lines, the process that
-/// runs the test guest, the Mac's one-minute load average at its end, and the Mac's processes
-/// (`ps -A -o pid=,ppid=,etime=,time=,comm=`) at its start and end.
+/// A window of seconds on the Mac's clock, as `mac/mac.sh window` prints it.
 pub struct Measured {
     pub seconds: f64,
-    pub record: String,
+    /// The process that runs the test guest.
     pub pid: u32,
+    /// The Mac's one-minute load average at the end.
     pub load: f64,
-    pub before: String,
-    pub after: String,
+    /// Display 0's refreshes a second.
+    pub hz: f64,
+    /// `ps -A -o pid=,ppid=,etime=,time=,comm=` at the start and at the end.
+    pub processes: [String; 2],
+    /// `ioclasscount` at the start and at the end.
+    pub classes: [String; 2],
+    /// The footprint of the app and of each of its descendants, a line each.
+    pub memory: String,
+    /// The presenters' recording.
+    pub record: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -55,6 +65,8 @@ pub enum Error {
     OtherGuest(String),
     #[error("another run held the Mac's lock for scratch guests")]
     Locked,
+    #[error("somebody uses the Mac: a window opens once it was idle for 5 min and is unlocked")]
+    Used,
     #[error("{0} is not a store path")]
     NotStorePath(String),
 }
@@ -101,6 +113,7 @@ fn mac(action: &str, args: &[&str]) -> Result<Vec<u8>, Error> {
     match run("locket", &["run", "laptop", &shell], script) {
         Ok(output) => Ok(output.stdout),
         Err(Error::Failed { status, .. }) if status.code() == Some(75) => Err(Error::Locked),
+        Err(Error::Failed { status, .. }) if status.code() == Some(69) => Err(Error::Used),
         Err(error) => Err(error),
     }
 }
@@ -227,65 +240,70 @@ impl Guest {
         }
     }
 
-    /// What the presenters recorded (`HYPERVISOR_RECORD`, a line an event) over `seconds` of the Mac's
-    /// clock, and what the Mac ran meanwhile.
+    /// What the Mac shows and spends over `seconds` of its clock.
     pub fn window(&self, seconds: f64) -> Result<Measured, Error> {
         let output = mac("window", &[&seconds.to_string()])?;
         let output = String::from_utf8_lossy(&output);
         let measured = output.split_once('\n').and_then(|(head, rest)| {
             let mut head = head.split_whitespace();
-            let start: f64 = head.next()?.parse().ok()?;
-            let end: f64 = head.next()?.parse().ok()?;
-            let mut parts = rest.splitn(3, SPLIT).map(str::to_owned);
+            let mut number = || head.next()?.parse::<f64>().ok();
+            let (start, end) = (number()?, number()?);
+            let mut parts = rest.splitn(6, SPLIT).map(str::to_owned);
+            let mut part = || parts.next();
+            let (ps, classes, ps_after, classes_after) = (part()?, part()?, part()?, part()?);
             Some(Measured {
                 seconds: end - start,
-                pid: head.next()?.parse().ok()?,
-                load: head.next()?.parse().ok()?,
-                before: parts.next()?,
-                after: parts.next()?,
-                record: parts.next()?,
+                pid: number()? as u32,
+                load: number()?,
+                hz: number()?,
+                processes: [ps, ps_after],
+                classes: [classes, classes_after],
+                memory: part()?,
+                record: part()?,
             })
         });
         measured.ok_or_else(|| Error::Answer(output.lines().next().unwrap_or_default().to_owned()))
     }
 
     /// Turns the guest's wheel down a quarter of a detent at each refresh of a 120 Hz display, for
-    /// `seconds`, with the pointer in the middle of display 0. Returns at once.
+    /// `seconds`, with the pointer in the middle of display 0.
     pub fn wheel(&self, seconds: f64) -> Result<(), Error> {
         const RATE: f64 = 120.0;
-        let mut ticks = vec![Pointer::position(&[], 0, 0.5, 0.5).to_vec()];
-        // The compositor takes the device meanwhile.
-        ticks.extend((0..(RATE / 2.0) as usize).map(|_| Vec::new()));
         let mut pointer = Pointer::default();
-        ticks.extend((0..(seconds * RATE) as usize).map(|_| pointer.wheel(0.0, -0.25)));
-        self.input(&ticks, RATE, "&")
+        let turns = (0..(seconds * RATE) as usize).map(|_| pointer.wheel(0.0, -0.25));
+        let place = Pointer::position(&[], 0, 0.5, 0.5).to_vec();
+        self.input(1.0 / RATE, [place].into_iter().chain(turns))
+    }
+
+    /// Types the letter A each [`KEY`] seconds, for `seconds`.
+    pub fn keys(&self, seconds: f64) -> Result<(), Error> {
+        /// The Mac's code of the key.
+        const A: u16 = 0;
+        let mut keyboard = Keyboard::default();
+        let mut key = |down| keyboard.key(A, down, 0).unwrap_or_default();
+        let keys = (seconds / KEY) as usize;
+        let ticks: Vec<_> = (0..keys).flat_map(|_| [key(true), key(false)]).collect();
+        self.input(KEY / 2.0, ticks)
     }
 
     /// Clicks the left button with the pointer at `position` (`Pointer::position`'s events).
     pub fn click(&self, position: &[InputEvent]) -> Result<(), Error> {
         let button = |down| Pointer::button(BTN_LEFT, down).to_vec();
-        let mut ticks = vec![Vec::new(); 5];
-        ticks.extend([position.to_vec(), Vec::new(), button(true), button(false)]);
-        ticks.extend([Vec::new(), Vec::new()]);
-        self.input(&ticks, 10.0, "")
+        self.input(0.1, [position.to_vec(), button(true), button(false)])
     }
 
-    /// Gives `ticks`, `rate` of them a second, to an input agent of the guest's, as the app does.
-    fn input(&self, ticks: &[Vec<InputEvent>], rate: f64, end: &str) -> Result<(), Error> {
-        let mut hex = String::new();
-        for events in ticks {
+    /// Gives the app `ticks` for the guest's devices, one each `period` seconds.
+    fn input(
+        &self,
+        period: f64,
+        ticks: impl IntoIterator<Item = Vec<InputEvent>>,
+    ) -> Result<(), Error> {
+        let hex = |events: Vec<InputEvent>| -> String {
             let bytes = events.iter().flat_map(InputEvent::encode);
-            hex.extend(bytes.map(|byte| format!("{byte:02x}")));
-            hex.push('\n');
-        }
-        self.put("/tmp/gputest/input", hex.as_bytes())?;
-        self.put("/tmp/gputest/pace.py", include_bytes!("../guest/pace.py"))?;
-        let agent = "$(systemctl cat hypervisor-input@ | sed -n 's/^ExecStart=//p')";
-        self.run(
-            &format!("(python3 /tmp/gputest/pace.py {rate} </tmp/gputest/input | {agent}) >/dev/null 2>&1 {end}"),
-            &[],
-        )
-        .map(drop)
+            bytes.map(|byte| format!("{byte:02x}")).collect()
+        };
+        let ticks: Vec<String> = ticks.into_iter().map(hex).collect();
+        mac("input", &[&period.to_string(), &ticks.join(".")]).map(drop)
     }
 
     /// Opens a display; its number.

@@ -2,17 +2,21 @@
 # this file on standard input. Its files are in /tmp/gputest, which gputest fills first.
 #
 #   ready                    the session is up
+#   failed                   the units of the system and of the session that failed
 #   clear                    no windows, the output at scale 1 and powered on
 #   firefox                  Firefox on the pattern page, in a profile of its own
 #   work <name> [still] [software]
 #                            the workload <name> full screen: Firefox in kiosk mode on
-#                            $D/pages/<name>.html, or foot printing numbers for `terminal`;
+#                            $D/pages/<name>.html, or foot, printing numbers for `terminal` and
+#                            showing what is typed for `typed`;
 #                            <page>-script is the page scrolled by its own script, <page>-wheel the
 #                            page left to the wheel (`#wheel`), each still as the page's still; with
 #                            `software` Firefox draws with WebRender's software renderer and
 #                            llvmpipe's GL, and presents shared memory; returns once it animates
 #                            (a page's 60th frame, a terminal's window), or with `still` once it
 #                            shows its still picture
+#   disk                     fio's JSON on the disk: 1 GiB written and synced, 1 GiB read past the page
+#                            cache, and 4 KiB written and synced again and again for 5 s
 #   width <pixels>           the focused column that wide, windowed
 #   fullscreen               the focused window full screen
 #   title                    the focused window's title, once it has been the same for 0.6 s
@@ -68,6 +72,9 @@ profile() {
 }
 case $1 in
   ready) ls /run/user/1000/niri.*.sock >/dev/null 2>&1 ;;
+  failed)
+    systemctl --failed --plain --no-legend
+    user systemctl --user --failed --plain --no-legend ;;
   clear)
     closeall
     output=$(niri -j outputs | grep -o '"name":"[^"]*"' | head -1 | cut -d'"' -f4)
@@ -83,6 +90,9 @@ case $1 in
     still=${3:-}; [ "$still" = still ] || still=
     software=; [ "${3:-}" = software ] || [ "${4:-}" = software ] && software=true
     case $2 in
+      typed)
+        niri action spawn -- env ${GPUTEST_ENV:-} foot --fullscreen --font=monospace:size=13 --title=typed cat
+        await typed ;;
       terminal)
         # Animating, it prints numbers without end. Still, 60 rows of ten numbers without a cursor,
         # then the title `still`, under them one cell whose background turns between two colours
@@ -108,6 +118,12 @@ case $1 in
         niri action spawn -- env ${GPUTEST_ENV:-} ${software:+LIBGL_ALWAYS_SOFTWARE=1} firefox --new-instance --profile $D/ff --kiosk "file://$D/pages/$page.html${mode:+#$mode}"
         if [ -n "$still" ]; then await still; else await animating; fi ;;
     esac ;;
+  disk)
+    fio --output-format=json --directory=/var/tmp --filename=fio --size=1g --bs=1m --ioengine=psync \
+      --name=write --rw=write --end_fsync=1 \
+      --name=read --stonewall --rw=read --direct=1 \
+      --name=sync --stonewall --rw=randwrite --bs=4k --fsync=1 --time_based --runtime=5
+    rm /var/tmp/fio ;;
   width) niri action set-column-width "$2" ;;
   fullscreen) niri action fullscreen-window ;;
   title)

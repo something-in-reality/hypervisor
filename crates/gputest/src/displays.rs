@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::session::Guest;
-use crate::{Outcome, Verdict};
+use crate::{Row, Verdict};
 
 /// How long a row waits for niri to follow a change.
 const WAIT: Duration = Duration::from_secs(10);
@@ -65,14 +65,14 @@ struct Workspace {
 }
 
 /// A row's verdict and what was observed, or why it could not run.
-type Row = Result<(Verdict, String), String>;
+type Seen = Result<(Verdict, String), String>;
 
 /// What runs a row.
-type Step = fn(&Guest) -> Row;
+type Step = fn(&Guest) -> Seen;
 
 /// The rows, run in order until one does not pass, then the guest as it started: display 0 open
 /// alone, without windows.
-pub fn check(guest: &Guest) -> Vec<Outcome> {
+pub fn check(guest: &Guest) -> Vec<Row> {
     let rows: [(&str, Step); 5] = [
         ("displays-start-off", start_off),
         ("displays-open", opened),
@@ -83,19 +83,19 @@ pub fn check(guest: &Guest) -> Vec<Outcome> {
     let mut outcomes = Vec::new();
     for (row, run) in rows {
         let (verdict, detail) = run(guest).unwrap_or_else(|error| (Verdict::Error, error));
-        outcomes.push(Outcome::new(row, verdict, detail));
+        outcomes.push(Row::new(row, verdict, detail));
         if verdict != Verdict::Pass {
             break;
         }
     }
     if let Err(error) = restore(guest) {
-        outcomes.push(Outcome::new("displays-restore", Verdict::Error, error));
+        outcomes.push(Row::new("displays-restore", Verdict::Error, error));
     }
     outcomes
 }
 
 /// niri started with every display off stays up, with no output.
-fn start_off(guest: &Guest) -> Row {
+fn start_off(guest: &Guest) -> Seen {
     close(guest, 0)?;
     let pid = shell(guest, "restart", &[])?;
     thread::sleep(Duration::from_secs(3));
@@ -119,7 +119,7 @@ fn start_off(guest: &Guest) -> Row {
 
 /// The display `open` opens, the lowest that is off, becomes an output with its EDID's identity
 /// and the offscreen mode.
-fn opened(guest: &Guest) -> Row {
+fn opened(guest: &Guest) -> Seen {
     let index = open(guest)?;
     let laid = until(|| {
         let outputs: Outputs = msg(guest, "outputs")?;
@@ -154,7 +154,7 @@ fn opened(guest: &Guest) -> Row {
 }
 
 /// A second display opened is a second output beside the first.
-fn second(guest: &Guest) -> Row {
+fn second(guest: &Guest) -> Seen {
     let index = open(guest)?;
     let laid = until(|| {
         let outputs: Outputs = msg(guest, "outputs")?;
@@ -187,7 +187,7 @@ fn second(guest: &Guest) -> Row {
 /// With display 1's output put left of display 0's, against their order, and a maximized window
 /// on each: once the hypervisor has logged the layout the guest's session reports, a click at the
 /// middle of each display, placed by that layout, focuses the window on that display's output.
-fn pointer(guest: &Guest) -> Row {
+fn pointer(guest: &Guest) -> Seen {
     let outputs: Outputs = msg(guest, "outputs")?;
     let (Some((zero, first)), Some((one, second))) = (display(&outputs, 0), display(&outputs, 1))
     else {
@@ -264,7 +264,7 @@ fn pointer(guest: &Guest) -> Row {
 }
 
 /// Display 1 closed, its window moves to display 0's output.
-fn closed(guest: &Guest) -> Row {
+fn closed(guest: &Guest) -> Seen {
     let outputs: Outputs = msg(guest, "outputs")?;
     let (Some((zero, _)), Some((one, _))) = (display(&outputs, 0), display(&outputs, 1)) else {
         return Err(format!("not displays 0 and 1: {}", listed(&outputs)));

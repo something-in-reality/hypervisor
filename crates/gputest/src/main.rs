@@ -6,11 +6,12 @@
 //! ([`session`]); see CLAUDE.md, "GPU tests".
 
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use clap::Parser;
 use hypervisor_core::chain;
 
+mod checks;
 mod displays;
 mod image;
 mod pattern;
@@ -19,6 +20,7 @@ mod results;
 mod scenes;
 mod session;
 
+use checks::{Variant, gate, prepare};
 use session::Guest;
 
 #[derive(Parser)]
@@ -34,9 +36,9 @@ enum Command {
     /// Mac, GL uploads, the scenes against llvmpipe, dEQP-VK's copies between buffers and
     /// images, Firefox's frames compared with the pattern they draw, windowed and full screen,
     /// and the speed: the driver's replay of Firefox's frames and the frames presented of five
-    /// workloads, whose pictures are compared with llvmpipe's; then niri's outputs as displays
-    /// open and close, and the pointer placed over them. A speed is printed only when every check passed in the
-    /// same run.
+    /// workloads, whose pictures are compared with llvmpipe's; the time from a key to the screen,
+    /// what an idle guest costs, and the disk; then niri's outputs as displays open and close, and
+    /// the pointer placed over them.
     Change {
         /// Only the checks whose names begin with one of these.
         #[arg(long)]
@@ -97,13 +99,23 @@ enum Verdict {
 }
 
 /// A row of the table: a check, or one of its parts (a scene), with the check's seconds on its
-/// first row, and the speed it measured.
+/// first row.
 struct Row {
     check: String,
     verdict: Verdict,
     seconds: Option<f64>,
     detail: String,
-    speed: Option<String>,
+}
+
+impl Row {
+    fn new(check: &str, verdict: Verdict, detail: String) -> Row {
+        Row {
+            check: check.to_owned(),
+            verdict,
+            seconds: None,
+            detail,
+        }
+    }
 }
 
 /// The checks of gate 1 on the Mac without a guest, which run before the guest starts: the
@@ -113,7 +125,8 @@ const NATIVE: [&str; 2] = ["gpu-check", "replay"];
 /// The checks of gate 1 in the guest, in the order they run: Firefox's windowed widths come
 /// before its full screen, which is the state the last leaves; the displays come last, as they
 /// restart the guest's session.
-const CHANGE: [&str; 12] = [
+const CHANGE: [&str; 16] = [
+    "start",
     "upload",
     "scenes",
     "vk-copy",
@@ -125,22 +138,14 @@ const CHANGE: [&str; 12] = [
     "rate-webgl",
     "rate-heavy",
     "rate-terminal",
+    "keys",
+    "idle",
+    "disk",
     "displays",
 ];
 
 /// The Firefox checks, which the acceptance runs.
-const FIREFOX: [&str; 3] = [CHANGE[3], CHANGE[4], CHANGE[5]];
-
-/// The versions `upload` requires of the device's driver: zink's highest, which need the Mac
-/// driver's transform feedback and three-component texel buffers.
-const VERSIONS: [&str; 2] = ["OpenGL ES 3.2", "OpenGL 4.6"];
-
-/// The seconds of a rate's window of presented frames.
-const WINDOW: f64 = 5.0;
-
-/// Seconds between a workload's first frames and its window: a program's start (its fonts, its
-/// shaders, its first layouts) is not its rate.
-const START: Duration = Duration::from_secs(2);
+const FIREFOX: [&str; 3] = [CHANGE[4], CHANGE[5], CHANGE[6]];
 
 /// nixpkgs' Venus driver, whose WSI is without the image's patch.
 const STOCK_WSI: &str =
@@ -166,7 +171,7 @@ fn main() -> ExitCode {
                     .collect()
             };
             let checks = chosen(&CHANGE);
-            let Some(rows) = session(&target, &chosen(&NATIVE), only.is_empty(), |guest| {
+            let Some(rows) = session(&target, &chosen(&NATIVE), |guest| {
                 gate(
                     guest,
                     &checks,
@@ -181,7 +186,7 @@ fn main() -> ExitCode {
             status(rows.iter().all(|row| row.verdict == Verdict::Pass))
         }
         Command::Accept { target } => {
-            let Some(rows) = session(&target, &[], false, |guest| {
+            let Some(rows) = session(&target, &[], |guest| {
                 let stock = [STOCK_WSI.to_owned()];
                 let stock = gate(
                     guest,
@@ -249,13 +254,11 @@ fn status(success: bool) -> ExitCode {
 }
 
 /// Places `target`'s image, runs the `native` checks, brings the guest up, prepares it and runs
-/// `checks` on it, then stops it unless kept, and prints the table with the times, its speeds
-/// only when `complete` (every check of the gate ran) and every row passed; `None` when no guest
-/// came up.
+/// `checks` on it, then stops it unless kept, and prints the table with the times; `None` when no
+/// guest came up.
 fn session(
     target: &Target,
     native: &[&str],
-    complete: bool,
     checks: impl FnOnce(&Guest) -> Vec<Row>,
 ) -> Option<Vec<Row>> {
     let began = Instant::now();
@@ -286,26 +289,13 @@ fn session(
     let guest = Guest::up(&image, &app, &host_env).map_err(failed).ok()?;
     rows.extend(match prepare(&guest) {
         Ok(()) => checks(&guest),
-        Err(error) => vec![Row {
-            check: "prepare".into(),
-            verdict: Verdict::Error,
-            seconds: None,
-            detail: chain(&error),
-            speed: None,
-        }],
+        Err(error) => vec![Row::new("prepare", Verdict::Error, chain(&error))],
     });
     let boot = guest.boot;
     if let Err(error) = guest.end(target.keep) {
         eprintln!("gputest: stop: {}", chain(&error));
     }
-    let withheld = if !complete {
-        Some("not every check ran")
-    } else if rows.iter().any(|row| row.verdict != Verdict::Pass) {
-        Some("a check did not pass")
-    } else {
-        None
-    };
-    print(&rows, withheld);
+    print(&rows);
     let boot = boot.map_or("guest was up".into(), |boot| format!("boot {boot:.1} s"));
     let checks: f64 = rows.iter().filter_map(|row| row.seconds).sum();
     println!(
@@ -333,486 +323,28 @@ fn natively(check: &str, rev: &str) -> Row {
     } else {
         check
     };
-    let at = &rev[..rev.len().min(9)];
-    let (verdict, detail, speed) = match session::native(package, 120) {
-        Err(error) => (Verdict::Error, chain(&error), None),
-        Ok((output, exited)) => {
-            let lines: Vec<&str> = output.lines().map(str::trim).collect();
-            let said = if lines.is_empty() {
-                "no output".to_owned()
-            } else {
-                lines.join("; ")
-            };
-            match (check, exited) {
-                ("replay", true) => match rate::replay(&output) {
-                    Some(replay) => (
-                        Verdict::Pass,
-                        format!("{} frames replayed at {at}", replay.frames),
-                        Some(replay.to_string()),
-                    ),
-                    None => (
-                        Verdict::Error,
-                        format!("not the replay's line: {said}"),
-                        None,
-                    ),
-                },
-                (_, true) => (
-                    Verdict::Pass,
-                    format!("{}; at {at}", lines.last().unwrap_or(&"no output")),
-                    None,
-                ),
-                (_, false) => (Verdict::Fail, format!("{said}; at {at}"), None),
-            }
-        }
-    };
-    Row {
-        check: check.to_owned(),
-        verdict,
-        seconds: Some(start.elapsed().as_secs_f64()),
-        detail,
-        speed,
-    }
-}
-
-/// Runs `checks` under `variant`. Firefox starts afresh at the first Firefox check, so under the
-/// variant's environment.
-fn gate(guest: &Guest, checks: &[&str], variant: &Variant) -> Vec<Row> {
-    let first_firefox = checks.iter().position(|check| check.starts_with("firefox"));
-    checks
-        .iter()
-        .enumerate()
-        .flat_map(|(index, check)| {
-            let start = Instant::now();
-            let parts = match run(guest, variant, check, Some(index) == first_firefox) {
-                Ok(parts) => parts,
-                Err(error) => vec![Outcome::new(check, Verdict::Error, chain(&error))],
-            };
-            let seconds = start.elapsed().as_secs_f64();
-            parts
-                .into_iter()
-                .enumerate()
-                .map(move |(part, outcome)| Row {
-                    check: format!("{}{}", variant.prefix, outcome.check),
-                    verdict: outcome.verdict,
-                    seconds: (part == 0).then_some(seconds),
-                    detail: outcome.detail,
-                    speed: outcome.speed,
-                })
-        })
-        .collect()
-}
-
-/// The guest's files for the checks, and its desktop cleared.
-fn prepare(guest: &Guest) -> Result<(), session::Error> {
-    guest.put(
-        "/tmp/gputest/pattern.html",
-        include_bytes!("../guest/pattern.html"),
-    )?;
-    for (page, bytes) in [
-        (
-            "work.js",
-            include_bytes!("../guest/pages/work.js").as_slice(),
-        ),
-        ("text.html", include_bytes!("../guest/pages/text.html")),
-        ("heavy.html", include_bytes!("../guest/pages/heavy.html")),
-        ("webgl.html", include_bytes!("../guest/pages/webgl.html")),
-    ] {
-        guest.put(&format!("/tmp/gputest/pages/{page}"), bytes)?;
-    }
-    guest.put(
-        "/tmp/gputest/change.toml",
-        include_bytes!("../guest/change.toml"),
-    )?;
-    guest.put(
-        "/tmp/gputest/venus-kk-fails.txt",
-        include_bytes!("../guest/venus-kk-fails.txt"),
-    )?;
-    guest.run("chmod -R a+rX /tmp/gputest", &[])?;
-    guest.shell(&[], "clear", &[]).map(drop)
-}
-
-/// The outcome of a check or of each of its parts: its name, verdict, detail and the speed it
-/// measured.
-struct Outcome {
-    check: String,
-    verdict: Verdict,
-    detail: String,
-    speed: Option<String>,
-}
-
-impl Outcome {
-    fn new(check: &str, verdict: Verdict, detail: String) -> Outcome {
-        Outcome {
-            check: check.to_owned(),
-            verdict,
-            detail,
-            speed: None,
-        }
-    }
-}
-
-/// What the checks run under: the environment of every program they start in the guest, and the
-/// prefix of their rows and of the frames they keep.
-struct Variant<'a> {
-    env: &'a [String],
-    prefix: &'a str,
-}
-
-/// Runs `check` under `variant`; `fresh` starts Firefox anew.
-fn run(
-    guest: &Guest,
-    variant: &Variant,
-    check: &str,
-    fresh: bool,
-) -> Result<Vec<Outcome>, session::Error> {
-    match check {
-        "scenes" => scenes(guest, variant),
-        "displays" => Ok(displays::check(guest)),
-        _ => match check.strip_prefix("rate-") {
-            Some(work) => Ok(vec![rate(guest, variant, check, work)?]),
-            None => one(guest, variant, check, fresh)
-                .map(|(verdict, detail)| vec![Outcome::new(check, verdict, detail)]),
+    let (verdict, said) = match session::native(package, 120) {
+        Err(error) => (Verdict::Error, chain(&error)),
+        Ok((output, false)) => (Verdict::Fail, output),
+        Ok((output, true)) if check == "replay" => match rate::replay(&output) {
+            Some(replay) => (Verdict::Pass, replay.to_string()),
+            None => (Verdict::Error, format!("not the replay's line: {output}")),
         },
-    }
-}
-
-/// Runs `check`, a check of one row.
-fn one(
-    guest: &Guest,
-    variant: &Variant,
-    check: &str,
-    fresh: bool,
-) -> Result<(Verdict, String), session::Error> {
-    let shell = |action: &str, args: &[&str]| guest.shell(variant.env, action, args);
-    match check {
-        "upload" => {
-            // The test's output, also when it found failures.
-            let upload = |args: &[&str]| {
-                shell("upload", args).or_else(|error| match error {
-                    session::Error::Failed { output, .. } => Ok(output),
-                    error => Err(error),
-                })
-            };
-            let output = upload(&[])?;
-            let summary = |output: &str| {
-                output
-                    .lines()
-                    .rfind(|line| line.ends_with("failed"))
-                    .unwrap_or("no summary")
-                    .to_owned()
-            };
-            let renderer = output
-                .lines()
-                .find_map(|line| line.strip_prefix("renderer: "))
-                .unwrap_or("no renderer");
-            let versions = output
-                .lines()
-                .find_map(|line| line.strip_prefix("versions: "))
-                .unwrap_or("no versions");
-            let device = summary(&output);
-            if renderer.contains("Venus")
-                && VERSIONS.iter().all(|version| versions.contains(version))
-                && device.ends_with(" 0 failed")
-            {
-                return Ok((Verdict::Pass, format!("{device}; {versions}; {renderer}")));
-            }
-            let first = output
-                .lines()
-                .find(|line| line.starts_with("FAIL"))
-                .unwrap_or("");
-            let software = summary(&upload(&["software"])?);
-            Ok((
-                Verdict::Fail,
-                format!("{device}; {versions}; {renderer}; llvmpipe: {software}; {first}"),
-            ))
+        Ok((output, true)) => {
+            let last = output.lines().last().unwrap_or("no output");
+            (Verdict::Pass, last.to_owned())
         }
-        "vk-copy" => {
-            let output = shell("deqp", &["change"])?;
-            let (summary, failures) = output.split_once('\n').unwrap_or((&output, ""));
-            let unexpected = results::unexpected(failures);
-            let verdict = if unexpected.regressions.is_empty() {
-                Verdict::Pass
-            } else {
-                Verdict::Fail
-            };
-            Ok((verdict, format!("{}; {unexpected}", summary.trim())))
-        }
-        firefox => {
-            // A fresh check starts Firefox, the others reuse it.
-            if fresh || !shell("title", &[])?.starts_with("pattern") {
-                shell("clear", &[])?;
-                shell("firefox", &[])?;
-            }
-            match firefox.rsplit('-').next() {
-                Some("fullscreen") => shell("fullscreen", &[])?,
-                Some(width) => shell("width", &[width])?,
-                None => String::new(),
-            };
-            let title = shell("title", &[])?;
-            let Some(size) = page(&title) else {
-                return Ok((
-                    Verdict::Error,
-                    format!("the page is not drawn at 1:1: {}", title.trim()),
-                ));
-            };
-            let png = guest.snapshot()?;
-            let file = keep(variant, &format!("{firefox}.png"), &png);
-            let Some((rgb, width, height)) = results::rgb(&png) else {
-                return Ok((Verdict::Error, "the snapshot is no RGB PNG".into()));
-            };
-            let found = pattern::find(&rgb, width, height);
-            Ok(match found {
-                Some(found) if found.exact(size) => (
-                    Verdict::Pass,
-                    format!("page {}x{} exact at {:?}", size.0, size.1, found.origin),
-                ),
-                Some(found) => (
-                    Verdict::Fail,
-                    format!(
-                        "page {}x{}: pattern found {}x{} at {:?}, {} pixels wrong, first at {:?}; {}",
-                        size.0,
-                        size.1,
-                        found.size.0,
-                        found.size.1,
-                        found.origin,
-                        found.wrong,
-                        found.first_wrong,
-                        file.display()
-                    ),
-                ),
-                None => (Verdict::Fail, format!("no pattern; {}", file.display())),
-            })
-        }
+    };
+    let said: Vec<&str> = said.lines().map(str::trim).collect();
+    let detail = format!("{}; at {}", said.join("; "), &rev[..rev.len().min(9)]);
+    Row {
+        seconds: Some(start.elapsed().as_secs_f64()),
+        ..Row::new(check, verdict, detail)
     }
 }
 
-/// The scenes on the device against llvmpipe, a row each, under `guest/scenes.list`.
-fn scenes(guest: &Guest, variant: &Variant) -> Result<Vec<Outcome>, session::Error> {
-    let bounds = match scenes::manifest(include_str!("../guest/scenes.list")) {
-        Ok(bounds) => bounds,
-        Err(error) => return Ok(vec![Outcome::new("scenes", Verdict::Error, error)]),
-    };
-    let renderers = guest.shell(variant.env, "scenes", &[])?;
-    let renderers: Vec<&str> = renderers.lines().collect();
-    if !matches!(renderers[..], [device, software] if device.contains("zink") && software.contains("llvmpipe"))
-    {
-        return Ok(vec![Outcome::new(
-            "scenes",
-            Verdict::Error,
-            format!("not zink and llvmpipe: {}", renderers.join("; ")),
-        )]);
-    }
-    let bytes = guest.bytes(
-        "cd /tmp/gputest/scenes && for f in device/*.pam llvmpipe/*.pam; do echo $f; cat $f; done",
-        b"",
-    )?;
-    let files = match scenes::files(&bytes) {
-        Ok(files) => files,
-        Err(error) => return Ok(vec![Outcome::new("scenes", Verdict::Error, error)]),
-    };
-    let find = |driver: &str, scene: &str| {
-        let name = format!("{driver}/{scene}.pam");
-        files
-            .iter()
-            .find(|(file, _)| *file == name)
-            .map(|(_, image)| image)
-    };
-    Ok(bounds
-        .into_iter()
-        .map(|(scene, bound)| {
-            let row = format!("scene-{scene}");
-            let (Some(device), Some(software)) = (find("device", &scene), find("llvmpipe", &scene))
-            else {
-                return Outcome::new(&row, Verdict::Error, "not rendered on both".into());
-            };
-            let Some(difference) = scenes::compare(device, software) else {
-                return Outcome::new(
-                    &row,
-                    Verdict::Fail,
-                    format!(
-                        "{}x{} on the device, {}x{} on llvmpipe",
-                        device.width, device.height, software.width, software.height
-                    ),
-                );
-            };
-            let measured = format!(
-                "largest difference {} in {} pixels, {bound}",
-                difference.largest, difference.pixels
-            );
-            if bound.holds(&difference) {
-                return Outcome::new(&row, Verdict::Pass, measured);
-            }
-            let device_file = keep(
-                variant,
-                &format!("scene-{scene}-device.png"),
-                &scenes::png(device),
-            );
-            keep(
-                variant,
-                &format!("scene-{scene}-llvmpipe.png"),
-                &scenes::png(software),
-            );
-            keep(
-                variant,
-                &format!("scene-{scene}-diff.png"),
-                &scenes::png(&scenes::diff(device, software)),
-            );
-            Outcome::new(
-                &row,
-                Verdict::Fail,
-                format!(
-                    "{measured}; first at {:?}; {}",
-                    difference.first.unwrap_or_default(),
-                    device_file.display()
-                ),
-            )
-        })
-        .collect())
-}
-
-/// The rate of the workload `work` (`guest/pages/<work>.html`, or `terminal`): its still picture
-/// drawn on the CPU, then the frames the display presents in a window of [`WINDOW`] seconds once
-/// it animates on the device, then its still picture on the device, compared with the first under
-/// its bound in `guest/rates.list`.
-fn rate(
-    guest: &Guest,
-    variant: &Variant,
-    check: &str,
-    work: &str,
-) -> Result<Outcome, session::Error> {
-    let shell = |args: &[&str]| guest.shell(variant.env, "work", args);
-    let bound = scenes::manifest(include_str!("../guest/rates.list")).map(|bounds| {
-        bounds
-            .into_iter()
-            .find_map(|(name, bound)| (name == work).then_some(bound))
-    });
-    let Ok(Some(bound)) = bound else {
-        return Ok(Outcome::new(
-            check,
-            Verdict::Error,
-            "no bound in rates.list".into(),
-        ));
-    };
-    let still = |args: &[&str]| -> Result<Option<scenes::Image>, session::Error> {
-        shell(args)?;
-        let png = guest.snapshot()?;
-        Ok(
-            results::rgb(&png).map(|(rgb, width, height)| scenes::Image {
-                width,
-                height,
-                rgba: rgb
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .flat_map(|&[red, green, blue]| [red, green, blue, 255])
-                    .collect(),
-            }),
-        )
-    };
-    let software = still(&[work, "still", "software"])?;
-    shell(&[work])?;
-    if work.ends_with("-wheel") {
-        guest.wheel((START + Duration::from_secs(2)).as_secs_f64() + WINDOW)?;
-    }
-    std::thread::sleep(START);
-    let measured = guest.window(WINDOW)?;
-    let window = rate::window(measured.seconds, &measured.record);
-    let mac = rate::mac(
-        measured.seconds,
-        measured.pid,
-        measured.load,
-        &measured.before,
-        &measured.after,
-    );
-    let (Some(device), Some(software)) = (still(&[work, "still"])?, software) else {
-        return Ok(Outcome::new(
-            check,
-            Verdict::Error,
-            "a snapshot is no RGB PNG".into(),
-        ));
-    };
-    let Some(difference) = scenes::compare(&device, &software) else {
-        return Ok(Outcome::new(
-            check,
-            Verdict::Fail,
-            format!(
-                "{}x{} on the device, {}x{} on the CPU",
-                device.width, device.height, software.width, software.height
-            ),
-        ));
-    };
-    let measured = format!(
-        "still against the CPU's: largest difference {} in {} pixels, {bound}",
-        difference.largest, difference.pixels
-    );
-    let (verdict, detail) = if bound.holds(&difference) {
-        (Verdict::Pass, measured)
-    } else {
-        let file = keep(
-            variant,
-            &format!("{check}-device.png"),
-            &scenes::png(&device),
-        );
-        keep(
-            variant,
-            &format!("{check}-cpu.png"),
-            &scenes::png(&software),
-        );
-        keep(
-            variant,
-            &format!("{check}-diff.png"),
-            &scenes::png(&scenes::diff(&device, &software)),
-        );
-        (
-            Verdict::Fail,
-            format!(
-                "{measured}; first at {:?}; {}",
-                difference.first.unwrap_or_default(),
-                file.display()
-            ),
-        )
-    };
-    Ok(Outcome {
-        check: check.to_owned(),
-        verdict,
-        detail,
-        speed: Some(if mac.loaded() {
-            format!(
-                "measured under load, the rest of the Mac above {} CPUs: {window}; {mac}",
-                rate::LOADED
-            )
-        } else {
-            format!("{window}; {mac}")
-        }),
-    })
-}
-
-/// Writes `bytes` to `name` under `variant`'s prefix in `$TMPDIR/gputest-frames`, kept for
-/// looking at; its path.
-fn keep(variant: &Variant, name: &str, bytes: &[u8]) -> std::path::PathBuf {
-    let file = std::env::temp_dir()
-        .join("gputest-frames")
-        .join(format!("{}{name}", variant.prefix));
-    let Some(directory) = file.parent() else {
-        return file;
-    };
-    // A frame not written is only not kept: the row's verdict does not depend on it.
-    let _ = std::fs::create_dir_all(directory).and_then(|()| std::fs::write(&file, bytes));
-    file
-}
-
-/// The page's canvas size from its title, `pattern <width>x<height> at <ratio>`, when it is
-/// drawn one canvas pixel to a device pixel.
-fn page(title: &str) -> Option<(u32, u32)> {
-    let rest = title.trim().strip_prefix("pattern ")?;
-    let (size, ratio) = rest.split_once(" at ")?;
-    let ratio = ratio.split_whitespace().next()?;
-    let (width, height) = size.split_once('x')?;
-    (ratio == "1").then_some((width.parse().ok()?, height.parse().ok()?))
-}
-
-/// Prints the table, with the rows' speeds unless they are `withheld` for a reason.
-fn print(rows: &[Row], withheld: Option<&str>) {
+/// Prints the table.
+fn print(rows: &[Row]) {
     let width = rows
         .iter()
         .map(|row| row.check.len())
@@ -829,18 +361,16 @@ fn print(rows: &[Row], withheld: Option<&str>) {
         let seconds = row
             .seconds
             .map_or(String::new(), |seconds| format!("{seconds:.1}"));
-        let detail = match (&row.speed, withheld) {
-            (Some(speed), None) => format!("{speed}; {}", row.detail),
-            (Some(_), Some(why)) => format!("speed withheld, {why}; {}", row.detail),
-            (None, _) => row.detail.clone(),
-        };
-        println!("{:width$}  {verdict:7}  {seconds:>7}  {detail}", row.check);
+        println!(
+            "{:width$}  {verdict:7}  {seconds:>7}  {}",
+            row.check, row.detail
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{host_env, page};
+    use super::host_env;
 
     #[test]
     fn a_host_variable_is_named_and_quotable() {
@@ -851,16 +381,5 @@ mod tests {
         assert!(host_env("VK_DRIVER_FILES").is_err());
         assert!(host_env("=value").is_err());
         assert!(host_env("A=it's").is_err());
-    }
-
-    #[test]
-    fn a_page_counts_only_at_one_canvas_pixel_to_a_device_pixel() {
-        assert_eq!(page("pattern 1365x2290 at 1"), Some((1365, 2290)));
-        assert_eq!(
-            page("pattern 3600x2338 at 1 — Mozilla Firefox\n"),
-            Some((3600, 2338))
-        );
-        assert_eq!(page("pattern 1800x1169 at 2"), None);
-        assert_eq!(page("Mozilla Firefox"), None);
     }
 }

@@ -1,5 +1,5 @@
 # The GPU test guest (`crates/gputest`): the scratch guest with a desktop, plus the guest's side of
-# the checks: the GL upload test, the scenes, dEQP-VK and deqp-runner. The checks' pages, suites
+# the checks: the GL upload test, the scenes, dEQP-VK, deqp-runner and fio. The checks' pages, suites
 # and baselines are copied in by `gputest` at each run.
 { pkgs, ... }:
 let
@@ -20,6 +20,7 @@ in
     (program "scenes")
     pkgs.vulkan-cts
     pkgs.deqp-runner
+    pkgs.fio
   ];
   # dEQP-VK's case lists, which suites name.
   environment.etc."gputest/vk-default".source = "${pkgs.vulkan-cts}/vk-default";
