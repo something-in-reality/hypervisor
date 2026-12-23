@@ -117,14 +117,18 @@ fn make_tap() -> Option<CFRetained<CFMachPort>> {
     Some(tap)
 }
 
-/// Turns the tap on or off, making it first if it can be made.
+/// Turns the tap on or off. One that does not turn on, since macOS ends a tap when Accessibility is taken
+/// away, makes way for a new one, if that can be made.
 fn tap(on: bool) {
     TAP.with_borrow_mut(|tap| {
-        if on && tap.is_none() {
-            *tap = make_tap();
-        }
         if let Some(tap) = tap {
             CGEvent::tap_enable(tap, on);
+        }
+        if on && !tap.as_deref().is_some_and(CGEvent::tap_is_enabled) {
+            if let Some(ended) = tap.take() {
+                ended.invalidate();
+            }
+            *tap = make_tap();
         }
     });
 }

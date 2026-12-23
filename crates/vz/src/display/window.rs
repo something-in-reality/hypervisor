@@ -53,23 +53,22 @@ pub(super) fn key_view() -> Option<Retained<InputView>> {
 
 /// The screen a new window opens on: the screen with the key window, or with the menu bar
 /// (`mainScreen`).
-fn placed_on(mtm: MainThreadMarker) -> Retained<NSScreen> {
-    NSScreen::mainScreen(mtm)
-        .or_else(|| NSScreen::screens(mtm).firstObject())
-        .expect("a screen")
+fn placed_on(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
+    NSScreen::mainScreen(mtm).or_else(|| NSScreen::screens(mtm).firstObject())
 }
 
 /// Makes display `index`'s window, its view showing a new presenter's layer whose frames number
 /// on from `staged`, as macOS places a document window: its content two thirds of the visible
 /// frame of its screen, centred, and each further window cascaded from the last. Returns the
-/// presenter and the display's mode; the window is not shown until [`show`].
+/// presenter and the display's mode, or `None` if the Mac has no screen; the window is not shown until
+/// [`show`].
 pub(super) fn open(
     mtm: MainThreadMarker,
     screens: &Screens,
     index: usize,
     staged: u64,
-) -> (Arc<Presenter>, Display) {
-    let screen = placed_on(mtm);
+) -> Option<(Arc<Presenter>, Display)> {
+    let screen = placed_on(mtm)?;
     let (frame, visible) = (screen.frame(), screen.visibleFrame());
     let size = CGSize::new(
         (visible.size.width * 2.0 / 3.0).round(),
@@ -121,7 +120,7 @@ pub(super) fn open(
     view.setWantsLayer(true);
     view.setLayer(presenter.layer().map(|layer| &**layer));
     window.setContentView(Some(&view));
-    let mode = window.display();
+    let mode = window.display()?;
     view.request_refresh(mode.refresh as f32);
     window.setDelegate(Some(ProtocolObject::from_ref(&*window)));
     if let Some(screen) = window.screen() {
@@ -135,7 +134,7 @@ pub(super) fn open(
         );
     }
     WINDOWS.with_borrow_mut(|windows| windows[index] = Some(window));
-    (presenter, mode)
+    Some((presenter, mode))
 }
 
 /// Shows display `index`'s window in front of every app's, with the focus if `activate`.
@@ -294,15 +293,10 @@ define_class!(
 
 impl DisplayWindow {
     /// The content as the guest's display: its share of the screen's [`mode`] in pixels and of the panel
-    /// in millimetres, and the screen's refresh rate.
-    fn display(&self) -> Display {
-        let (Some(screen), Some(view)) = (self.screen(), self.contentView()) else {
-            return Display {
-                pixels: (0, 0),
-                millimetres: (0, 0),
-                refresh: 60,
-            };
-        };
+    /// in millimetres, and the screen's refresh rate. `None` while the window is on no screen, as when
+    /// the Mac's last one is unplugged.
+    fn display(&self) -> Option<Display> {
+        let (screen, view) = (self.screen()?, self.contentView()?);
         let number = screen_number(&screen);
         let frame = screen.frame().size;
         let backing = screen.convertRectToBacking(screen.frame()).size;
@@ -315,17 +309,18 @@ impl DisplayWindow {
             share(content.height, frame.height, grid.1 as f64),
         );
         let panel = CGDisplayScreenSize(number);
-        Display {
+        Some(Display {
             pixels,
             millimetres: (
                 share(content.width, frame.width, panel.width),
                 share(content.height, frame.height, panel.height),
             ),
             refresh: screen.maximumFramesPerSecond().max(1) as u32,
-        }
+        })
     }
 
     /// The window's size is settled: the display's mode is its content, and the layer follows its scale.
+    /// On no screen, the display keeps its mode.
     fn settled(&self) {
         let Ivars {
             screens,
@@ -338,6 +333,8 @@ impl DisplayWindow {
         {
             layer.setContentsScale(self.backingScaleFactor());
         }
-        screens.change(*index, self.display());
+        if let Some(mode) = self.display() {
+            screens.change(*index, mode);
+        }
     }
 }

@@ -77,6 +77,8 @@ struct Slot {
 pub enum Unopened {
     #[error("every display is open")]
     Full,
+    #[error("the Mac has no screen")]
+    NoScreen,
 }
 
 /// An open display.
@@ -252,7 +254,7 @@ impl Screens {
                     offscreen_display(mode),
                 )
             }
-            None => window::open(mtm, self, index, staged),
+            None => window::open(mtm, self, index, staged).ok_or(Unopened::NoScreen)?,
         };
         let screen = Screen {
             presenter,
