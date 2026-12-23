@@ -34,7 +34,7 @@ letters, digits and `-`.
   ```toml
   memory = "12GiB"      # the Mac's less 2 GiB
   disk_size = "200GiB"  # the disk grows to this at a start
-  sound = { output = true, input = true }
+  sound = { output = true, input = false }  # `input` is the microphone
   nested_virtualization = false  # /dev/kvm in the guest, from an M3 on; its threads wake more slowly
   ```
 
@@ -69,7 +69,7 @@ on standard error, `error: …`.
 ```json
 {"directory": "/Users/a/.hypervisor",
  "guests": [{"name": "work", "running": true, "changed": false,
-             "memory": "12GiB", "disk_size": null, "sound": {"output": true, "input": true},
+             "memory": "12GiB", "disk_size": null, "sound": {"output": true, "input": false},
              "nested_virtualization": false}]}
 ```
 

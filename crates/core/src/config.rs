@@ -2,8 +2,8 @@
 //!
 //! ```
 //! # use hypervisor_core::config::Config;
-//! let config = Config::parse("memory = \"12GiB\"\nsound = { input = false }")?;
-//! assert!(config.sound.output && !config.sound.input);
+//! let config = Config::parse("memory = \"12GiB\"\nsound = { input = true }")?;
+//! assert!(config.sound.output && config.sound.input);
 //! # Ok::<_, hypervisor_core::config::Error>(())
 //! ```
 
@@ -86,7 +86,7 @@ impl<'de> Deserialize<'de> for Bytes {
     }
 }
 
-/// The sound streams that the guest has.
+/// The sound streams that the guest has: the Mac's output, and its microphone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sound {
@@ -98,7 +98,7 @@ impl Default for Sound {
     fn default() -> Sound {
         Sound {
             output: true,
-            input: true,
+            input: false,
         }
     }
 }
@@ -220,8 +220,8 @@ nested_virtualization = true
 home = true
 
 [sound]
-output = true
-input = false
+output = false
+input = true
 video = true
 
 [labels]
@@ -233,8 +233,8 @@ a = "b"
             memory: Some(Bytes(12 * GIB)),
             disk_size: Some(Bytes(250 * GIB)),
             sound: Sound {
-                output: true,
-                input: false,
+                output: false,
+                input: true,
             },
             nested_virtualization: true,
             unknown: vec!["home".into(), "labels".into(), "sound.video".into()],
@@ -245,8 +245,12 @@ a = "b"
     }
 
     #[test]
-    fn an_empty_file_is_the_default() {
-        assert_eq!(Config::parse("").unwrap(), Config::default());
+    fn a_guest_has_the_microphone_only_if_its_file_says_so() {
+        let sound = |text| Config::parse(text).unwrap().sound;
+        for text in ["", "[sound]", "sound = { output = true }"] {
+            assert!(sound(text).output && !sound(text).input, "{text}");
+        }
+        assert!(sound("sound = { input = true }").input);
     }
 
     #[test]

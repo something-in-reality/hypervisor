@@ -204,7 +204,7 @@ mod tests {
                     "changed": false,
                     "memory": "12GiB",
                     "disk_size": null,
-                    "sound": { "output": true, "input": true },
+                    "sound": { "output": true, "input": false },
                     "nested_virtualization": false,
                 }],
             })
