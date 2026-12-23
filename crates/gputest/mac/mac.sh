@@ -67,7 +67,7 @@ start() {
     }
     sleep 0.1
   done
-  "$(program)" display gputest
+  ask '"display"' >/dev/null
   mine=$(pid)
   (trap '' HUP; sleep "$seconds"; [ "$(pid)" = "$mine" ] && "$(program)" stop gputest) </dev/null >/dev/null 2>&1 &
   echo started

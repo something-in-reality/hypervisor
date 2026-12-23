@@ -174,8 +174,8 @@ module does.
   built from the commit `--rev`, which is sent as `source`).
 - Each run starts the guest `gputest` from a clone of the image, offscreen (`HYPERVISOR_TEST_SCREEN`;
   another mode with `--host-env HYPERVISOR_TEST_SCREEN=offscreen:<width>x<height>@<hz>`, or a window
-  of the scratch app with `--window`), under the Mac's lock, and opens display 0 with the app's
-  `display` command. The Mac stops a guest 300 s after its start whatever became of the run
+  of the scratch app with `--window`), under the Mac's lock, and opens display 0 on the app's
+  control socket. The Mac stops a guest 300 s after its start whatever became of the run
   (`session::LIMIT`). Frames and scenes are kept on Linux in `$TMPDIR/gputest-frames/`.
 - `mac/mac.sh` is what a run does on the Mac, an action a connection of `locket run`; the guest's
   shell is ssh to `scratch.local` through the Mac. The app is started with `open` and a native

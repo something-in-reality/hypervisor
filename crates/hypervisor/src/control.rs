@@ -20,8 +20,6 @@ pub enum Request {
     Display,
     /// Closes a display. Answered with a `Result<(), String>`.
     Close(usize),
-    /// Boots the guest again as its file now says. Answered with a `Result<(), String>`.
-    Restart,
     /// Powers the guest off. The connection ends when the guest's process does.
     Stop,
     /// The connection becomes the serial console's stream.

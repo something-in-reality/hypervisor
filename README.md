@@ -40,8 +40,15 @@ letters, digits and `-`.
 With `home = true` in the file, a guest that has the NixOS module's `hypervisor.home` shows its user's home on
 the Mac at `~/<guest>` while it runs.
 
-The app reads the file when the guest starts. It ignores a key that it does not know, and names it in
+The app reads the file at each boot. It ignores a key that it does not know, and names it in
 `hypervisor.log`, which is beside the file with the serial console's `console.log`.
+
+A guest's window takes keys once the guest has booted. If it does not get that far, its serial console takes
+them, from a terminal of the Mac. What you type shows there, a password too:
+
+```sh
+(echo '"console"'; cat) | nc -U ~/.hypervisor/work/control.sock
+```
 
 ## From a program
 
@@ -54,14 +61,12 @@ while they are logged in:
 |---|---|
 | `start <guest>` | Returns once the guest's machine has run for 2 s. It opens no window and leaves the focus where it is. |
 | `stop <guest>` | Powers the guest off and returns once it is. After 45 s its power is cut. |
-| `restart <guest>` | Boots a running guest again, as its file now says. |
-| `display <guest>` | Opens a display in a new window, and starts the guest if it is off. |
-| `console <guest>` | Joins the terminal to the serial console, until Control-]. |
-| `list [--json]` | Prints every guest. |
+| `list --json` | Prints every guest. |
 
-`start` of a guest that runs and `stop` of one that is off succeed and do nothing. `start` and `restart`
-refuse a file that does not read, a missing disk, and more memory than the Mac can give, and leave the
-guest as it was. `start` also fails if another machine runs the disk, and if nothing on the disk boots. A command that fails exits with 1 and says why in one line on standard error, `error: …`.
+`start` of a guest that runs and `stop` of one that is off succeed and do nothing. `start` refuses a file
+that does not read, a missing disk, and more memory than the Mac can give. It also fails if another machine
+runs the disk, and if nothing on the disk boots. A command that fails exits with 1 and says why in one line
+on standard error, `error: …`.
 
 ```json
 {"directory": "/Users/a/.hypervisor",
@@ -69,7 +74,7 @@ guest as it was. `start` also fails if another machine runs the disk, and if not
              "memory": "12GiB", "disk_size": null, "sound": {"output": true, "input": true}}]}
 ```
 
-`changed` says that the file was written since the guest started, so a restart may change it.
+`changed` says that the file was written since the guest started; the guest's next boot reads it.
 `HYPERVISOR_HOME` names another directory than `~/.hypervisor`.
 
 ## Install

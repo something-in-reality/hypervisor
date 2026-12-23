@@ -39,16 +39,10 @@ enum Command {
     Start { guest: String },
     /// Power a guest off and wait until it is. Does nothing if it is off.
     Stop { guest: String },
-    /// Boot a running guest again, as its file now says.
-    Restart { guest: String },
-    /// Open a display of a guest in a new window. Starts the guest if it is off.
-    Display { guest: String },
-    /// Join the terminal to a running guest's serial console; Control-] leaves it.
-    Console { guest: String },
     /// Print every guest, and whether it runs.
     List {
-        /// As JSON.
-        #[arg(long)]
+        /// As JSON, the one form there is.
+        #[arg(long, required = true)]
         json: bool,
     },
     /// Run a guest in this process, without a window.
@@ -128,10 +122,7 @@ fn main() -> ExitCode {
         Some(Command::Run { guest }) => guest::run(&store, Some(&guest)),
         Some(Command::Start { guest }) => command::start(&store.guest(&guest)?),
         Some(Command::Stop { guest }) => command::stop(&store.guest(&guest)?),
-        Some(Command::Restart { guest }) => command::restart(&store.guest(&guest)?),
-        Some(Command::Display { guest }) => command::display(&store.guest(&guest)?),
-        Some(Command::Console { guest }) => console::console(&store.guest(&guest)?),
-        Some(Command::List { json }) => command::list(&store, json),
+        Some(Command::List { .. }) => command::list(&store),
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -39,7 +39,6 @@ const DESCRIPTORS: u64 = 10240;
 enum Event {
     /// The app is asked to quit.
     Quit,
-    Restart,
     /// The machine of boot `.0` stopped by itself.
     Stopped(u32, Stopped),
     /// The guest restarts itself: its firmware runs again.
@@ -194,7 +193,7 @@ impl Running {
         let started = Arc::new(Mutex::new(None));
         let log = guest.console_log();
         let console = Arc::new(Console::open(&log).map_err(file(&log))?);
-        serve(&guest, &screens, &console, &started, &events)?;
+        serve(&guest, &screens, &console, &started)?;
         let input: Arc<Mutex<Option<Connection>>> = Arc::default();
         let to = Arc::clone(&input);
         screens.on_input(move |events| {
@@ -329,10 +328,6 @@ impl Running {
                     self.power_off(machine, boot);
                     return Ok(false);
                 }
-                Ok(Event::Restart) => {
-                    drop(home);
-                    return Ok(!self.power_off(machine, boot));
-                }
                 Ok(Event::Restarted) => {
                     eprintln!("the guest restarts");
                     cut(machine);
@@ -357,11 +352,9 @@ impl Running {
         }
     }
 
-    /// Powers the guest off, by force after [`POWERS_OFF`]. Returns whether the app was asked to
-    /// quit meanwhile.
-    fn power_off(&self, machine: &Machine, boot: u32) -> bool {
+    /// Powers the guest off, by force after [`POWERS_OFF`].
+    fn power_off(&self, machine: &Machine, boot: u32) {
         let began = Instant::now();
-        let mut quit = false;
         while began.elapsed() < POWERS_OFF {
             eprintln!("asking the guest to power off");
             if let Err(error) = machine.request_stop() {
@@ -373,13 +366,9 @@ impl Running {
                     Ok(Event::Stopped(of, _)) if of == boot => {
                         let took = began.elapsed().as_secs_f32();
                         eprintln!("the guest powered off in {took:.1} s");
-                        return quit;
+                        return;
                     }
-                    Ok(Event::Restarted) => {
-                        cut(machine);
-                        return quit;
-                    }
-                    Ok(Event::Quit) => quit = true,
+                    Ok(Event::Restarted) => return cut(machine),
                     Ok(_) | Err(_) => {}
                 }
             }
@@ -387,7 +376,6 @@ impl Running {
         let synced = connect(machine).and_then(|mut agent| agent.ask(&ToGuest::Sync));
         eprintln!("the guest does not power off: its power is cut; its last sync: {synced:?}");
         cut(machine);
-        quit
     }
 }
 
@@ -403,15 +391,8 @@ fn serve(
     screens: &Screens,
     console: &Arc<Console>,
     started: &Arc<Mutex<Option<SystemTime>>>,
-    events: &Sender<Event>,
 ) -> Result<(), Error> {
     let (screens, console, started) = (screens.clone(), console.clone(), started.clone());
-    let (events, of) = (Mutex::new(events.clone()), guest.clone());
-    let restart = move || {
-        command::read(&of, &vz::host()).map_err(|error| chain(&error))?;
-        drop(events.lock().unwrap().send(Event::Restart));
-        Ok::<_, String>(())
-    };
     let handle = move |request, mut stream: UnixStream| match request {
         Request::State => {
             let started = *started.lock().unwrap();
@@ -426,7 +407,6 @@ fn serve(
             let closed = closed.ok_or_else(|| format!("display {index} is not open"));
             control::answer(&stream, &closed);
         }
-        Request::Restart => control::answer(&stream, &restart()),
         Request::Stop => {
             vz::quit();
             // The stream is held until the process ends or the client goes.

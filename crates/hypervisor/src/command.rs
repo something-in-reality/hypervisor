@@ -8,14 +8,14 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use hypervisor_core::chain;
-use hypervisor_core::config::{Bytes, Config, Hardware, Host};
+use hypervisor_core::config::{Config, Hardware, Host};
 use serde::Serialize;
 
 use crate::control::{self, Request};
 use crate::store::{Guest, Store};
 use crate::{ERROR, Error, file};
 
-/// How long a guest may take to start, or to power off and start again.
+/// How long a guest may take to start.
 const STARTS: Duration = Duration::from_secs(60);
 /// How long a machine runs before its guest counts as started: the firmware powers off sooner if
 /// nothing on the disk boots.
@@ -52,7 +52,7 @@ fn run(guest: &Guest, ran: Duration) -> Result<(), Error> {
     }
     read(guest, &host())?;
     let mut app = launch(guest)?;
-    let started = started(guest, None, ran, || {
+    let started = started(guest, ran, || {
         app.try_wait().is_ok_and(|ended| ended.is_some())
     });
     // `open` waits for the app no longer; the app runs on.
@@ -84,19 +84,13 @@ fn app() -> Result<PathBuf, Error> {
     }
 }
 
-/// Waits until a machine of `guest`, started after `before`, has `ran` that long, or its process has
-/// `ended`.
-fn started(
-    guest: &Guest,
-    before: Option<SystemTime>,
-    ran: Duration,
-    mut ended: impl FnMut() -> bool,
-) -> Result<(), Error> {
+/// Waits until a machine of `guest` has `ran` that long, or its process has `ended`.
+fn started(guest: &Guest, ran: Duration, mut ended: impl FnMut() -> bool) -> Result<(), Error> {
     let asked = Instant::now();
     let boots = |started: SystemTime| started.elapsed().is_ok_and(|elapsed| elapsed >= ran);
     while asked.elapsed() < STARTS && !ended() {
         let started = control::state(&guest.socket()).and_then(|state| state.started);
-        if started > before && started.is_some_and(boots) {
+        if started.is_some_and(boots) {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(50));
@@ -118,16 +112,6 @@ pub fn stop(guest: &Guest) -> Result<(), Error> {
         let _ = stream.read_to_end(&mut Vec::new());
     }
     Ok(())
-}
-
-/// Boots `guest` again as its file now says.
-pub fn restart(guest: &Guest) -> Result<(), Error> {
-    let running = control::state(&guest.socket()).ok_or_else(|| Error::Off(guest.name.clone()))?;
-    ask::<()>(guest, Request::Restart)?;
-    let socket = guest.socket();
-    started(guest, running.started, BOOTS, || {
-        control::state(&socket).is_none()
-    })
 }
 
 /// Opens a display of `guest` in a new window, and starts the guest first if it is off.
@@ -165,8 +149,8 @@ struct Listed {
     config: Config,
 }
 
-/// Prints every guest. One whose file does not read is named on standard error.
-pub fn list(store: &Store, json: bool) -> Result<(), Error> {
+/// Prints every guest as JSON. One whose file does not read is named on standard error.
+pub fn list(store: &Store) -> Result<(), Error> {
     let listed = |guest: Guest| {
         let config = guest.read().map_err(|error| {
             eprintln!("guest `{}`: {}", guest.name, chain(&error));
@@ -185,42 +169,9 @@ pub fn list(store: &Store, json: bool) -> Result<(), Error> {
         directory: store.directory.clone(),
         guests: store.guests().into_iter().filter_map(listed).collect(),
     };
-    match json {
-        true => {
-            let list = serde_json::to_string(&list);
-            println!("{}", list.expect("a list writes as JSON"));
-        }
-        false => print!("{}", table(&list.guests)),
-    }
+    let list = serde_json::to_string(&list);
+    println!("{}", list.expect("a list writes as JSON"));
     Ok(())
-}
-
-fn table(guests: &[Listed]) -> String {
-    let size = |size: Option<Bytes>| size.map_or_else(|| "-".to_owned(), |size| size.to_string());
-    let heading = ["NAME", "STATE", "MEMORY", "DISK"].map(str::to_owned);
-    let rows = guests.iter().map(|guest| {
-        let state = match (guest.running, guest.changed) {
-            (false, _) => "stopped",
-            (true, false) => "running",
-            (true, true) => "running (file changed)",
-        };
-        let sizes = [guest.config.memory, guest.config.disk_size].map(size);
-        let [memory, disk] = sizes;
-        [guest.name.clone(), state.to_owned(), memory, disk]
-    });
-    let rows: Vec<[String; 4]> = std::iter::once(heading).chain(rows).collect();
-    let width = |column: usize| rows.iter().map(|row| row[column].len()).max().unwrap_or(0);
-    let widths = [0, 1, 2, 3].map(width);
-    let mut table = String::new();
-    for row in &rows {
-        let cells = row.iter().zip(widths);
-        let cells: Vec<String> = cells
-            .map(|(cell, width)| format!("{cell:width$}"))
-            .collect();
-        table.push_str(cells.join("  ").trim_end());
-        table.push('\n');
-    }
-    table
 }
 
 #[cfg(test)]
@@ -234,27 +185,6 @@ mod tests {
             changed,
             config: Config::parse(file).unwrap(),
         }
-    }
-
-    #[test]
-    fn the_table() {
-        let guests = [
-            listed(
-                "vm",
-                true,
-                false,
-                "memory = \"12GiB\"\ndisk_size = \"200GiB\"",
-            ),
-            listed("dev", true, true, ""),
-            listed("scratch", false, false, ""),
-        ];
-        let expected = "\
-NAME     STATE                   MEMORY  DISK
-vm       running                 12GiB   200GiB
-dev      running (file changed)  -       -
-scratch  stopped                 -       -
-";
-        assert_eq!(table(&guests), expected);
     }
 
     #[test]
