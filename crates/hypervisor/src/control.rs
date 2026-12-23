@@ -92,8 +92,10 @@ pub fn request(socket: &Path, request: Request) -> io::Result<UnixStream> {
 /// Sends `request` and reads its answer, waiting for it at most `wait`. `None` where no process
 /// answers.
 pub fn ask<T: DeserializeOwned>(socket: &Path, request: Request, wait: Duration) -> Option<T> {
-    let stream = self::request(socket, request).ok()?;
+    let stream = UnixStream::connect(socket).ok()?;
+    // macOS refuses this once the other side has answered and hung up.
     stream.set_read_timeout(Some(wait)).ok()?;
+    answer(&stream, &request);
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).ok()?;
     serde_json::from_str(&line).ok()

@@ -77,6 +77,11 @@ enum Error {
     Undefined(String),
     #[error("guest `{0}` is off")]
     Off(String),
+    #[error("`{0}` is in use by another machine or program")]
+    InUse(PathBuf),
+    /// The machine powered off before a system can have started on it.
+    #[error("the guest powered off {after:.1} s after its start; does its disk boot by UEFI?")]
+    Unbooted { after: f32 },
     #[error("guest `{name}`: {reason}")]
     Refused { name: String, reason: String },
     #[error("guest `{name}` did not start: {said}")]
@@ -91,6 +96,14 @@ enum Error {
     #[cfg(not(target_os = "macos"))]
     #[error("guests run on macOS")]
     Unsupported,
+}
+
+/// How [`report`] begins its line, by which `start` finds it in a guest's log.
+const ERROR: &str = "error: ";
+
+/// Prints `error` and what caused it on one line.
+fn report(error: &Error) {
+    eprintln!("{ERROR}{}", chain(error));
 }
 
 /// An I/O error with the path that it concerns.
@@ -123,7 +136,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{}", chain(&error));
+            report(&error);
             ExitCode::FAILURE
         }
     }

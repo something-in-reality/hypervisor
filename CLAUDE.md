@@ -32,13 +32,17 @@ module does.
 - Every build is signed with a certificate that the user holds, without the hardened runtime, with the one
   entitlement `com.apple.security.virtualization`. macOS then sees one app across releases and keeps its
   permissions: the microphone, asked for when a guest with `sound.input` starts, and Accessibility, for the
-  keys that macOS keeps, asked for when a display opens. A scratch build has the bundle identifier
-  `local.hypervisor.scratch` and its own certificate.
+  keys that macOS keeps, asked for when a display opens. A test build has a name, a
+  bundle identifier and a certificate of its own, and its guests are in `home` beside it, so that nobody opens
+  one of them for the app: `scratch`, which takes no focus, no keys from macOS and no pasteboard, and any other
+  name, which behaves as the app does.
 
 ## The app
 
 - **One process is one guest**, since virglrenderer starts once in a process. A second guest is a second
-  instance of the app. The lock on the guest's directory keeps it to one process.
+  instance of the app.
+- **A disk never runs twice**: Virtualization holds an exclusive lock on it for as long as a machine runs. A lock
+  of the app's own would shut its own machine out.
 - AppKit has the main thread. The guest's thread (`guest::Running::run`) boots a machine, waits for one
   event, stops the machine and boots the next or ends. Displays, console, control socket and renderer
   outlive a machine, so a restart keeps its windows. The links to the guest's agents live for one boot, on
@@ -84,8 +88,7 @@ module does.
 - For tests: `HYPERVISOR_TEST_SCREEN=offscreen[:<width>x<height>@<hz>]` opens displays without windows,
   `HYPERVISOR_SNAPSHOT=<file>` writes the next frame as a PNG whenever the file is missing,
   `HYPERVISOR_RECORD=<file>` records what the presenters see for `core::display::replay`, and
-  `HYPERVISOR_OVERLAY=1` shows and logs each second's figures. A scratch app takes no focus, no keys from
-  macOS and no pasteboard.
+  `HYPERVISOR_OVERLAY=1` shows and logs each second's figures.
 
 ## GPU tests
 
@@ -203,12 +206,11 @@ module does.
   aarch64-apple-darwin` (the Mac's code, type-checked) and `cargo test --workspace`.
 - What touches macOS has no tests: what it decides is a function of `core` or `devices`.
 - The scratch app, on the Mac in a copy of the tree under a directory `$S` of your own: `nix run
-  "path:$PWD#install" -- --identity $S/identity.pem --destination $S --identifier
-  local.hypervisor.scratch`.
+  "path:$PWD#install" -- --identity $S/identity.pem --destination $S --test scratch`.
 - A scratch guest: build `.#packages.aarch64-linux.scratch` (or `scratch-display`, with niri), copy its
   `disk.raw` to `$S/home/scratch/` with mode 600, write a small `memory` and no sound into `config.toml`, and
-  run `HYPERVISOR_HOME=$S/home HYPERVISOR_TEST_SCREEN=offscreen
-  $S/Hypervisor.app/Contents/MacOS/hypervisor start scratch`. It answers as `scratch.local`, where root logs in
+  run `HYPERVISOR_TEST_SCREEN=offscreen "$S/Hypervisor Scratch.app/Contents/MacOS/hypervisor" start scratch`.
+  It answers as `scratch.local`, where root logs in
   over ssh with an empty password. A Unix socket's path is at most 104 bytes.
 - The GPU driver's benchmark, on the Mac with no guest: `nix run .#gpu-replay` replays
   `nix/gpu-replay/heavy.gfxr.zst`, a gfxreconstruct capture of forty frames of Firefox's zink on

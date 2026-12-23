@@ -1,9 +1,9 @@
 //! What `hypervisor <command>` does: it starts a guest's process and asks a running one.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -13,10 +13,15 @@ use serde::Serialize;
 
 use crate::control::{self, Request};
 use crate::store::{Guest, Store};
-use crate::{Error, file};
+use crate::{ERROR, Error, file};
 
 /// How long a guest may take to start, or to power off and start again.
 const STARTS: Duration = Duration::from_secs(60);
+/// How long a machine runs before its guest counts as started: the firmware powers off sooner if
+/// nothing on the disk boots.
+pub const BOOTS: Duration = Duration::from_secs(2);
+/// What a process logs once the guest is its own.
+pub const BEGINS: &str = concat!("hypervisor ", env!("CARGO_PKG_VERSION"), " runs the guest");
 
 #[cfg(target_os = "macos")]
 use vz::host;
@@ -35,32 +40,38 @@ pub fn read(guest: &Guest, host: &Host) -> Result<(Config, Hardware), Error> {
     Ok((config, hardware))
 }
 
-/// Starts `guest` without a window, unless it runs.
+/// Starts `guest` without a window, unless it runs, and returns once it boots.
 pub fn start(guest: &Guest) -> Result<(), Error> {
+    run(guest, BOOTS)
+}
+
+/// Starts `guest`, unless it runs, and returns once its machine has `ran` that long.
+fn run(guest: &Guest, ran: Duration) -> Result<(), Error> {
     if control::state(&guest.socket()).is_some() {
         return Ok(());
     }
     read(guest, &host())?;
-    launch(guest)?;
-    started(guest, None)
+    let mut app = launch(guest)?;
+    let started = started(guest, None, ran, || {
+        app.try_wait().is_ok_and(|ended| ended.is_some())
+    });
+    // `open` waits for the app no longer; the app runs on.
+    let _ = app.kill();
+    let _ = app.wait();
+    started
 }
 
-/// Asks macOS to run the app for `guest`, behind the other apps.
-fn launch(guest: &Guest) -> Result<(), Error> {
+/// Asks macOS to run the app for `guest`, behind the other apps. The process returned ends when the app
+/// does.
+fn launch(guest: &Guest) -> Result<Child, Error> {
     let mut open = Command::new("/usr/bin/open");
     // The app does not inherit this process's environment.
     for (name, value) in std::env::vars().filter(|(name, _)| name.starts_with("HYPERVISOR_")) {
         open.args(["--env", &format!("{name}={value}")]);
     }
-    open.args(["-n", "-g"]).arg(app()?);
-    let output = open.args(["--args", "run", &guest.name]).output();
-    let output = output.map_err(Error::Open)?;
-    match output.status.success() {
-        true => Ok(()),
-        false => Err(Error::Open(io::Error::other(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ))),
-    }
+    open.args(["-n", "-g", "-W"]).arg(app()?);
+    open.args(["--args", "run", &guest.name]);
+    open.stdin(Stdio::null()).spawn().map_err(Error::Open)
 }
 
 /// The app that this program is part of, `<app>/Contents/MacOS/hypervisor`.
@@ -73,23 +84,29 @@ fn app() -> Result<PathBuf, Error> {
     }
 }
 
-/// Waits until `guest` has started after `before`, or its process has ended.
-fn started(guest: &Guest, before: Option<SystemTime>) -> Result<(), Error> {
+/// Waits until a machine of `guest`, started after `before`, has `ran` that long, or its process has
+/// `ended`.
+fn started(
+    guest: &Guest,
+    before: Option<SystemTime>,
+    ran: Duration,
+    mut ended: impl FnMut() -> bool,
+) -> Result<(), Error> {
     let asked = Instant::now();
-    let mut answered = false;
-    while asked.elapsed() < STARTS {
-        match control::state(&guest.socket()) {
-            Some(state) if state.started > before => return Ok(()),
-            Some(_) => answered = true,
-            None if answered => break,
-            None => {}
+    let boots = |started: SystemTime| started.elapsed().is_ok_and(|elapsed| elapsed >= ran);
+    while asked.elapsed() < STARTS && !ended() {
+        let started = control::state(&guest.socket()).and_then(|state| state.started);
+        if started > before && started.is_some_and(boots) {
+            return Ok(());
         }
         thread::sleep(Duration::from_millis(50));
     }
     let log = fs::read_to_string(guest.log()).unwrap_or_default();
+    let last = log.lines().rev().take_while(|line| *line != BEGINS);
+    let said = last.filter_map(|line| line.strip_prefix(ERROR)).next();
     Err(Error::Unstarted {
         name: guest.name.clone(),
-        said: log.lines().last().unwrap_or_default().to_owned(),
+        said: said.unwrap_or("it does not answer").to_owned(),
     })
 }
 
@@ -107,12 +124,15 @@ pub fn stop(guest: &Guest) -> Result<(), Error> {
 pub fn restart(guest: &Guest) -> Result<(), Error> {
     let running = control::state(&guest.socket()).ok_or_else(|| Error::Off(guest.name.clone()))?;
     ask::<()>(guest, Request::Restart)?;
-    started(guest, running.started)
+    let socket = guest.socket();
+    started(guest, running.started, BOOTS, || {
+        control::state(&socket).is_none()
+    })
 }
 
 /// Opens a display of `guest` in a new window, and starts the guest first if it is off.
 pub fn display(guest: &Guest) -> Result<(), Error> {
-    start(guest)?;
+    run(guest, Duration::ZERO)?;
     ask::<usize>(guest, Request::Display).map(drop)
 }
 

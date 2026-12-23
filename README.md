@@ -53,7 +53,7 @@ while they are logged in:
 
 | Command | |
 |---|---|
-| `start <guest>` | Returns once the guest's machine runs. It opens no window and leaves the focus where it is. |
+| `start <guest>` | Returns once the guest's machine has run for 2 s. It opens no window and leaves the focus where it is. |
 | `stop <guest>` | Powers the guest off and returns once it is. After 45 s its power is cut. |
 | `restart <guest>` | Boots a running guest again, as its file now says. |
 | `display <guest>` | Opens a display in a new window, and starts the guest if it is off. |
@@ -62,7 +62,7 @@ while they are logged in:
 
 `start` of a guest that runs and `stop` of one that is off succeed and do nothing. `start` and `restart`
 refuse a file that does not read, a missing disk, and more memory than the Mac can give, and leave the
-guest as it was. A command that fails exits with 1 and says why in one line on standard error.
+guest as it was. `start` also fails if another machine runs the disk, and if nothing on the disk boots. A command that fails exits with 1 and says why in one line on standard error, `error: …`.
 
 ```json
 {"directory": "/Users/a/.hypervisor",

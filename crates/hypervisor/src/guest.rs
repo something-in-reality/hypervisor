@@ -4,7 +4,7 @@
 //! the machine, and boots the next or ends. The displays, the console and the control socket stay
 //! through every boot.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -25,7 +25,7 @@ use crate::control::{self, Request, State};
 use crate::home::{Home, Keeper};
 use crate::session::Session;
 use crate::store::{Guest, Store};
-use crate::{Error, command, file};
+use crate::{Error, command, file, report};
 
 /// How often the links to the guest are looked after.
 const TICK: Duration = Duration::from_secs(2);
@@ -56,15 +56,20 @@ pub fn run(store: &Store, name: Option<&str>) -> Result<(), Error> {
             .last()
             .ok_or_else(|| Error::NoGuest(store.directory.clone())),
     };
-    let guest = guest.inspect_err(|error| tell(shown, error))?;
-    // Held until the process ends.
-    let Some(_lock) = guest.lock()? else {
+    let alert = |error: &Error| {
+        if shown {
+            vz::alert(&chain(error));
+        }
+    };
+    let guest = guest.inspect_err(alert)?;
+    log(&guest)?;
+    if control::state(&guest.socket()).is_some() {
         return match shown {
             true => command::display(&guest),
             false => Ok(()),
         };
-    };
-    log(&guest)?;
+    }
+    eprintln!("{}", command::BEGINS);
     raise_descriptors();
     let (events, received) = mpsc::channel();
     let app = App {
@@ -108,9 +113,15 @@ pub fn run(store: &Store, name: Option<&str>) -> Result<(), Error> {
     })
 }
 
+/// Whether another process has locked the guest's disk, as Virtualization does while a machine runs.
+fn in_use(guest: &Guest) -> bool {
+    let locked = File::open(guest.disk()).map(|disk| disk.try_lock());
+    matches!(locked, Ok(Err(TryLockError::WouldBlock)))
+}
+
 /// Logs `error`, and shows it to a user who looks at the app.
 fn tell(looking: bool, error: &Error) {
-    eprintln!("{}", chain(error));
+    report(error);
     if looking {
         vz::alert(&chain(error));
     }
@@ -270,7 +281,11 @@ impl Running {
             Serial { input, output },
             &self.gpu,
             move |stopped| drop(events.send(Event::Stopped(boot, stopped))),
-        )?;
+        )
+        .map_err(|error| match in_use(&self.guest) {
+            true => Error::InUse(self.guest.disk()),
+            false => error.into(),
+        })?;
         *self.started.lock().unwrap() = Some(SystemTime::now());
         let Hardware { cpus, memory, .. } = hardware;
         let name = &self.guest.name;
@@ -306,6 +321,7 @@ impl Running {
 
     /// Waits until the machine of `boot` has stopped. Returns whether the guest boots again.
     fn ended(&self, machine: &Machine, boot: u32, home: Option<Keeper>) -> Result<bool, Error> {
+        let started = Instant::now();
         loop {
             match self.received.recv() {
                 Ok(Event::Quit) | Err(_) => {
@@ -324,10 +340,15 @@ impl Running {
                 }
                 Ok(Event::Stopped(of, stopped)) if of == boot => {
                     return match stopped {
-                        Stopped::Guest => {
-                            eprintln!("the guest powered off");
-                            Ok(false)
-                        }
+                        Stopped::Guest => match started.elapsed() {
+                            after if after < command::BOOTS => Err(Error::Unbooted {
+                                after: after.as_secs_f32(),
+                            }),
+                            _ => {
+                                eprintln!("the guest powered off");
+                                Ok(false)
+                            }
+                        },
                         Stopped::Error(error) => Err(Error::Failed(error)),
                     };
                 }

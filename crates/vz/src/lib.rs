@@ -546,13 +546,24 @@ fn configuration(
     Ok(configuration)
 }
 
-/// Whether this is a test build, bundle identifier `local.hypervisor.scratch`. It takes nothing of
-/// the user's session: its windows open without the focus, it takes no keys from macOS, and its
-/// guests have no clipboard.
+/// The test build that this is, `<name>` of its bundle identifier `local.hypervisor.<name>`.
+fn test_build() -> Option<String> {
+    let identifier = NSBundle::mainBundle().bundleIdentifier()?.to_string();
+    let name = identifier.strip_prefix("local.hypervisor.")?;
+    Some(name.to_owned())
+}
+
+/// Whether this is the test build `scratch`. It takes nothing of the user's session: its windows open
+/// without the focus, it takes no keys from macOS, and its guests have no clipboard.
 pub fn scratch() -> bool {
-    NSBundle::mainBundle()
-        .bundleIdentifier()
-        .is_some_and(|identifier| identifier.to_string() == "local.hypervisor.scratch")
+    test_build().is_some_and(|name| name == "scratch")
+}
+
+/// The directory of a test build's guests: `home`, beside the app. `None` for the app itself.
+pub fn test_guests() -> Option<PathBuf> {
+    test_build()?;
+    let app = PathBuf::from(NSBundle::mainBundle().bundlePath().to_string());
+    Some(app.with_file_name("home"))
 }
 
 /// A disk image, in the Mac's page cache; a flush of the guest's reaches the Mac's storage.

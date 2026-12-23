@@ -40,10 +40,11 @@ in
 {
   inherit package;
 
-  # Places the bundle at `<destination>/Hypervisor.app`, signed with the key and the self-signed
-  # certificate of the PEM file `<identity>`, which is made if it is missing. A test build has the
-  # bundle identifier `local.hypervisor.scratch`. Without the hardened runtime, the designated
-  # requirement is the same for every build that one certificate signs.
+  # Places the bundle in `<destination>`, signed with the key and the self-signed certificate of the
+  # PEM file `<identity>`, which is made if it is missing. `--test <name>` makes the test build
+  # `Hypervisor <Name>.app`, bundle identifier `local.hypervisor.<name>`, whose guests are in `home`
+  # beside it. Without the hardened runtime, the designated requirement is the same for every build
+  # that one certificate signs.
   install = pkgs.writeShellApplication {
     name = "hypervisor-install";
     runtimeInputs = [ pkgs.rcodesign ];
@@ -51,14 +52,15 @@ in
       bundle=${package}/Applications/Hypervisor.app
       identity="$HOME/.hypervisor/identity.pem"
       destination="$HOME/Applications"
+      name=Hypervisor
       identifier=local.hypervisor
       while [ $# -gt 0 ]; do
         case $1 in
           --app) bundle=''${2:?}; shift 2 ;;
           --identity) identity=''${2:?}; shift 2 ;;
           --destination) destination=''${2:?}; shift 2 ;;
-          --identifier) identifier=''${2:?}; shift 2 ;;
-          *) echo "usage: hypervisor-install [--app <bundle>] [--identity <file>] [--destination <dir>] [--identifier <id>]" >&2; exit 2 ;;
+          --test) name="Hypervisor ''${2^}"; identifier=local.hypervisor.$2; shift 2 ;;
+          *) echo "usage: hypervisor-install [--app <bundle>] [--identity <file>] [--destination <dir>] [--test <name>]" >&2; exit 2 ;;
         esac
       done
 
@@ -77,7 +79,7 @@ in
         echo "created the signing identity $identity"
       fi
 
-      app=$destination/Hypervisor.app
+      app=$destination/$name.app
       source=$app/Contents/Resources/source
       if [ "$(cat "$source" 2>/dev/null)" = "$bundle $identifier" ] && /usr/bin/codesign --verify "$app" 2>/dev/null; then
         echo "$app"
@@ -91,6 +93,7 @@ in
       mkdir -p "$app.new/Contents/Resources"
       echo "$bundle $identifier" >"$app.new/Contents/Resources/source"
       /usr/bin/plutil -replace CFBundleIdentifier -string "$identifier" "$app.new/Contents/Info.plist"
+      /usr/bin/plutil -replace CFBundleName -string "$name" "$app.new/Contents/Info.plist"
       rcodesign sign \
         --pem-file "$identity" \
         --entitlements-xml-file ${entitlements} \

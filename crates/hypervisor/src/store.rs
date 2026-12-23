@@ -1,6 +1,6 @@
 //! The guests of `~/.hypervisor`. A guest is a directory there that holds a `config.toml`.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -9,10 +9,18 @@ use hypervisor_core::config::{self, Config};
 
 use crate::{Error, file};
 
+#[cfg(target_os = "macos")]
+use vz::test_guests;
+
+#[cfg(not(target_os = "macos"))]
+fn test_guests() -> Option<PathBuf> {
+    None
+}
+
 /// The guests of this user.
 #[derive(Clone)]
 pub struct Store {
-    /// `$HYPERVISOR_HOME`, or `~/.hypervisor`.
+    /// `$HYPERVISOR_HOME`, or `~/.hypervisor`, or a test build's own.
     pub directory: PathBuf,
     /// The user's home directory.
     pub home: PathBuf,
@@ -24,7 +32,9 @@ impl Store {
         let home = std::env::home_dir().ok_or(Error::Home)?;
         let directory = std::env::var_os("HYPERVISOR_HOME")
             .filter(|directory| !directory.is_empty())
-            .map_or_else(|| home.join(".hypervisor"), PathBuf::from);
+            .map(PathBuf::from)
+            .or_else(test_guests)
+            .unwrap_or_else(|| home.join(".hypervisor"));
         fs::create_dir_all(&directory).map_err(file(&directory))?;
         Ok(Store { directory, home })
     }
@@ -108,17 +118,6 @@ impl Guest {
         self.directory.join("machine-identifier")
     }
 
-    /// The lock on the guest's directory, which the process that runs the guest holds; `None` while
-    /// another process has it.
-    pub fn lock(&self) -> Result<Option<File>, Error> {
-        let directory = File::open(&self.directory).map_err(file(&self.directory))?;
-        match directory.try_lock() {
-            Ok(()) => Ok(Some(directory)),
-            Err(fs::TryLockError::WouldBlock) => Ok(None),
-            Err(fs::TryLockError::Error(error)) => Err(file(&self.directory)(error)),
-        }
-    }
-
     /// Reads the guest's file.
     pub fn read(&self) -> Result<Config, Error> {
         let path = self.config();
@@ -164,11 +163,6 @@ mod tests {
         let vm = store.guest("vm").unwrap();
         fs::write(vm.log(), "").unwrap();
         assert_eq!(store.last().unwrap().name, "vm");
-
-        let lock = vm.lock().unwrap();
-        assert!(lock.is_some() && vm.lock().unwrap().is_none());
-        drop(lock);
-        assert!(vm.lock().unwrap().is_some());
 
         let written = fs::metadata(vm.config()).unwrap().modified().unwrap();
         assert!(!vm.changed_since(written).unwrap());
