@@ -114,19 +114,14 @@ pub fn stop(guest: &Guest) -> Result<(), Error> {
     Ok(())
 }
 
-/// Opens a display of `guest` in a new window, and starts the guest first if it is off.
-pub fn display(guest: &Guest) -> Result<(), Error> {
+/// Shows `guest` in front of the other apps, and starts it first if it is off.
+pub fn show(guest: &Guest) -> Result<(), Error> {
     run(guest, Duration::ZERO)?;
-    ask::<usize>(guest, Request::Display).map(drop)
-}
-
-/// Asks the running `guest`, which may refuse.
-fn ask<T: serde::de::DeserializeOwned>(guest: &Guest, request: Request) -> Result<T, Error> {
     // A window takes a moment to open.
-    let answer: Option<Result<T, String>> =
-        control::ask(&guest.socket(), request, Duration::from_secs(10));
+    let shown: Option<Result<(), String>> =
+        control::ask(&guest.socket(), Request::Show, Duration::from_secs(10));
     let name = guest.name.clone();
-    answer
+    shown
         .ok_or_else(|| Error::Off(name.clone()))?
         .map_err(|reason| Error::Refused { name, reason })
 }

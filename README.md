@@ -20,8 +20,9 @@ as Command-Tab, the app asks for Accessibility once. The one exception is macOS'
 **Control-Command-F**: it enters full screen and leaves it. The trackpad's gestures and the hot corners stay
 the Mac's.
 
-A guest runs in a process of its own, so a second one has a second icon in the Dock. The menu **Guest**
-lists them all.
+A guest runs in a process of its own, so a second one has a second icon in the Dock, and each icon then
+bears its guest's name. The icon's menu and the menu **Guest** list every guest, with a check mark if it runs.
+Choosing one shows it, and starts it first if it is off.
 
 ## A guest
 

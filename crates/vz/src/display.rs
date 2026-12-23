@@ -212,6 +212,19 @@ impl Screens {
         run_on_main(|mtm| self.open_on_main(mtm))
     }
 
+    /// Brings the first open display's window to the front, or opens a display if none is open.
+    pub fn show(&self) -> Result<(), Unopened> {
+        run_on_main(
+            |mtm| match (0..MAX_SCANOUTS).find(|&index| self.screen(index).is_some()) {
+                Some(index) => {
+                    window::show(mtm, index, !self.0.scratch);
+                    Ok(())
+                }
+                None => self.open_on_main(mtm).map(drop),
+            },
+        )
+    }
+
     /// Closes display `index`, as its window's close button does; `false` when it is not open.
     pub fn close(&self, index: usize) -> bool {
         run_on_main(|mtm| {

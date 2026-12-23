@@ -63,7 +63,7 @@ pub fn run(store: &Store, name: Option<&str>) -> Result<(), Error> {
     log(&guest)?;
     if control::state(&guest.socket()).is_some() {
         return match shown {
-            true => command::display(&guest),
+            true => command::show(&guest),
             false => Ok(()),
         };
     }
@@ -74,7 +74,9 @@ pub fn run(store: &Store, name: Option<&str>) -> Result<(), Error> {
         guest: guest.name.clone(),
         guests: {
             let store = store.clone();
-            Box::new(move || store.guests().into_iter().map(|guest| guest.name).collect())
+            let runs = |guest: &Guest| control::state(&guest.socket()).is_some();
+            let listed = move |guest: Guest| (guest.name.clone(), runs(&guest));
+            Box::new(move || store.guests().into_iter().map(listed).collect())
         },
         show: {
             let store = store.clone();
@@ -121,11 +123,11 @@ fn tell(looking: bool, error: &Error) {
     }
 }
 
-/// Shows the guest `name`, which another process runs, from the app's menu.
+/// Shows the guest `name`, which another process runs or which is off, from the app's menu.
 fn show(store: &Store, name: &str) {
     let guest = store.guest(name);
     thread::spawn(move || {
-        if let Err(error) = guest.and_then(|guest| command::display(&guest)) {
+        if let Err(error) = guest.and_then(|guest| command::show(&guest)) {
             tell(true, &error);
         }
     });
@@ -375,6 +377,10 @@ fn serve(
         Request::State => {
             let started = *started.lock().unwrap();
             control::answer(&stream, &State { started });
+        }
+        Request::Show => {
+            let shown = screens.show().map_err(|error| error.to_string());
+            control::answer(&stream, &shown);
         }
         Request::Display => {
             let opened = screens.open().map_err(|error| error.to_string());

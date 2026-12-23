@@ -18,15 +18,15 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSObject, NSObjectNSDelayedPerforming, NSObjectProtocol, NSString};
 
-use crate::display::Screens;
+use crate::display::{Screens, Unopened};
 
 /// What the app asks of its owner.
 pub struct App {
     /// The guest that this process runs.
     pub guest: String,
-    /// Every guest, for the menu.
-    pub guests: Box<dyn Fn() -> Vec<String>>,
-    /// Shows a guest that another process runs.
+    /// Every guest, and whether it runs.
+    pub guests: Box<dyn Fn() -> Vec<(String, bool)>>,
+    /// Shows a guest that another process runs, or that is off.
     pub show: Box<dyn Fn(&str)>,
     /// The user or macOS asks the app to quit. macOS waits until the body of [`run`] has returned.
     pub quit: Box<dyn Fn()>,
@@ -43,6 +43,10 @@ pub fn run(app: App, body: impl FnOnce(Screens) + Send + 'static) -> ! {
         false => NSApplicationActivationPolicy::Regular,
     });
     application.disableRelaunchOnLogin();
+    if (app.guests)().len() > 1 {
+        let guest = NSString::from_str(&app.guest);
+        application.dockTile().setBadgeLabel(Some(&guest));
+    }
     let delegate = AppDelegate::new(mtm, app, screens.clone());
     application.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     menus(mtm, &application, &delegate);
@@ -146,6 +150,13 @@ define_class!(
             shown
         }
 
+        #[unsafe(method_id(applicationDockMenu:))]
+        fn dock_menu(&self, _: &NSApplication) -> Option<Retained<NSMenu>> {
+            let menu = NSMenu::new(self.mtm());
+            self.fill(&menu);
+            Some(menu)
+        }
+
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
             let ivars = self.ivars();
@@ -162,16 +173,8 @@ define_class!(
         /// The guests' menu is about to open.
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
-            let app = &self.ivars().app;
             menu.removeAllItems();
-            self.item(menu, "New Display", sel!(newDisplay:), "n", COMMAND);
-            menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
-            for guest in (app.guests)() {
-                let item = self.item(menu, &guest, sel!(showGuest:), "", COMMAND);
-                if guest == app.guest {
-                    item.setState(NSControlStateValueOn);
-                }
-            }
+            self.fill(menu);
         }
     }
 
@@ -185,10 +188,9 @@ define_class!(
         fn show_guest(&self, item: &NSMenuItem) {
             let Ivars { app, screens, .. } = self.ivars();
             let guest = item.title().to_string();
-            if guest != app.guest {
-                (app.show)(&guest);
-            } else if !screens.any_open() {
-                self.open();
+            match guest == app.guest {
+                true => opened(screens.show()),
+                false => (app.show)(&guest),
             }
         }
     }
@@ -208,8 +210,19 @@ impl AppDelegate {
     }
 
     fn open(&self) {
-        if let Err(error) = self.ivars().screens.open() {
-            alert(&error.to_string());
+        opened(self.ivars().screens.open().map(drop));
+    }
+
+    /// Adds the items of the guests' menu: a new display of this guest, and every guest, with a
+    /// check mark if it runs.
+    fn fill(&self, menu: &NSMenu) {
+        self.item(menu, "New Display", sel!(newDisplay:), "n", COMMAND);
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
+        for (guest, runs) in (self.ivars().app.guests)() {
+            let item = self.item(menu, &guest, sel!(showGuest:), "", COMMAND);
+            if runs {
+                item.setState(NSControlStateValueOn);
+            }
         }
     }
 
@@ -225,6 +238,13 @@ impl AppDelegate {
         let item = add(menu, title, action, key, modifiers);
         unsafe { item.setTarget(Some(self)) };
         item
+    }
+}
+
+/// Tells the user why a display did not open.
+fn opened(opened: Result<(), Unopened>) {
+    if let Err(error) = opened {
+        alert(&error.to_string());
     }
 }
 

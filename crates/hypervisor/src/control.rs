@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 pub enum Request {
     /// Answered with a [`State`].
     State,
+    /// Brings the guest's displays to the front, or opens one if none is open. Answered with a
+    /// `Result<(), String>`.
+    Show,
     /// Opens a display in a new window. Answered with a `Result<usize, String>`, its number.
     Display,
     /// Closes a display. Answered with a `Result<(), String>`.
