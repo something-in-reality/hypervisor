@@ -96,8 +96,7 @@ module does.
   checks, each a row of one table with its verdict and seconds:
   - `gpu-check` and `replay`, on the Mac with no guest and before it starts (the guest holds the
     Mac's lock): `nix run .#gpu-check` and `.#gpu-replay` (see "Build and test") of the commit
-    `--rev` (default this tree's HEAD, a commit on a branch of dev's repository), built on the Mac
-    at background priority. `gpu-check` passes when it exits 0; `replay` when it replays frames
+    `--rev` (default this tree's HEAD), built on the Mac. `gpu-check` passes when it exits 0; `replay` when it replays frames
     with their passes timed, and its speed is its line: passes, GPU ms and wall ms a frame;
   - `upload`: `guest/upload.c`, 900 GL texture uploads (row length, skipped pixels and rows,
     alignment, from memory and a pixel buffer, whole and sub-rectangles; widths 61 and 3600, whose
@@ -122,8 +121,8 @@ module does.
   - `rate-<work>`: a workload full screen, Firefox in kiosk mode on a page of `guest/pages/`
     (`text-script`, a long article that its own script scrolls with `scrollTo` each frame, on
     Firefox's main thread; `text-wheel`, the same article scrolled by the wheel, a quarter of a
-    detent each 120 Hz refresh written by the Mac to the guest's input port as the window's view
-    writes a trackpad's scrolling, which Firefox scrolls on its compositor's thread (APZ): a
+    detent each 120 Hz refresh given to an input agent inside the guest as the window's view
+    gives it a trackpad's scrolling, which Firefox scrolls on its compositor's thread (APZ): a
     user's scrolling; `webgl`, 20,000 instanced triangles; `heavy`, cards of backdrop filters,
     shadows, gradients and canvases under a blurred header, scrolled by its script) or foot
     printing numbers (`terminal`). Its speed is the frames the presenter showed (`shown` events
@@ -169,30 +168,20 @@ module does.
   stock Venus driver, without the WSI patch
   (`VK_DRIVER_FILES=/etc/mesa-stock/share/vulkan/icd.d/virtio_icd.aarch64.json`), where
   `firefox-fullscreen` must fail, then with the image's, where all must pass.
-- What runs the checks is a guest image and a scratch app. `--image` is a flake output (default
-  this tree's `#gputest-image`) or an image's store path on `build`: it is built there with a root
-  in `build:~/gputest-images` (the newest four kept) and copied once per store path to the Mac's
-  `/tmp/gt/image/<hash>.raw` at background priority (the two used last kept). `--app` is a
-  Hypervisor.app on the Mac (default `/tmp/gt/Hypervisor.app`, the scratch app built from this
-  branch). A branch is judged by its own tree's image and app: the image follows the guest's code
-  alone, as the agent builds from `agent` and `core` over crane's dummy workspace.
-- Each run starts the guest from a clone of the image, offscreen (`HYPERVISOR_TEST_SCREEN`; another
-  mode with `--host-env HYPERVISOR_TEST_SCREEN=offscreen:<width>x<height>@<hz>`, or a window of
-  the scratch app with `--window`), under the Mac's lock, opens display 0 through the control
-  socket, and stops the guest by its own pid; the Mac stops a guest 300 s after its start
-  whatever became of the run (`session::LIMIT`). Frames and scenes are kept on dev in
-  `$TMPDIR/gputest-frames/`.
-- The hypervisor and the native rows' programs run as launchd jobs of the owner's login session
-  (`session::job`: `launchctl bootstrap gui/<uid>` of a file in `/tmp/gt`, `ProcessType =
-  Interactive` as the installed agent has, removed with `launchctl bootout` when the guest stops
-  or the program exits), so their threads are scheduled as the installed hypervisor's: 31 to 46.
-  What `locket ssh laptop` starts inherits its daemon's priority, 20 on every thread, below the
-  guest's own vCPUs at 31, and `taskpolicy` and `nice` cannot raise it; a rate measured that way
-  is not the product's.
-- A run's scripts on the Mac go over one `locket ssh` connection (`session::Shell`), as a
-  connection takes 1.7 s to open. The native row's `devices` tests build from that crate's
-  source over crane's dummy workspace, so a commit that leaves `crates/devices` alone finds
-  them built.
+- What runs the checks is a guest image and a scratch app, in `~/Library/Caches/hypervisor-scratch`
+  on the Mac (`session::MAC`). `--image` is a flake output (default this tree's `#gputest-image`) or
+  an image's store path; it is built on Linux and copied once per store path to `image/<hash>.raw`
+  (the two used last kept). `--app` is a Hypervisor.app on the Mac (default `Hypervisor Scratch.app`,
+  built from the commit `--rev`, which is sent as `source`).
+- Each run starts the guest `gputest` from a clone of the image, offscreen (`HYPERVISOR_TEST_SCREEN`;
+  another mode with `--host-env HYPERVISOR_TEST_SCREEN=offscreen:<width>x<height>@<hz>`, or a window
+  of the scratch app with `--window`), under the Mac's lock, and opens display 0 with the app's
+  `display` command. The Mac stops a guest 300 s after its start whatever became of the run
+  (`session::LIMIT`). Frames and scenes are kept on Linux in `$TMPDIR/gputest-frames/`.
+- `mac/mac.sh` is what a run does on the Mac, an action a connection of `locket run`; the guest's
+  shell is ssh to `scratch.local` through the Mac. The app is started with `open` and a native
+  program by launchd (`ProcessType = Interactive`), both in the login session, as a program that
+  `locket run` starts inherits a lower priority than an app's.
 - The Mac's GPU also draws the owner's screens: the pattern page draws for 5 s after each layout
   and then rests, deqp-runner runs two tests at a time, and runs on the Mac go through the
   coordinator, each under 30 s with two minutes between; long suites only while the owner is away.
