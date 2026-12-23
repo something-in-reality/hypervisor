@@ -29,6 +29,10 @@ use crate::{Error, command, file, report, room};
 
 /// How often the links to the guest and the room for its disk are looked after.
 const TICK: Duration = Duration::from_secs(2);
+/// How often the links are looked after while the guest starts, until it has taken them.
+const STARTING: Duration = Duration::from_millis(250);
+/// How long a guest is taken to start, at most.
+const STARTS: Duration = Duration::from_secs(60);
 /// How long the guest has to power off before its power is cut.
 const POWERS_OFF: Duration = Duration::from_secs(45);
 /// How often the power button is pressed meanwhile: a guest that boots does not see it at first.
@@ -234,7 +238,7 @@ impl Running {
                 scope.spawn(move || {
                     loop {
                         links.tick();
-                        if over.recv_timeout(TICK) != Err(RecvTimeoutError::Timeout) {
+                        if over.recv_timeout(links.wait()) != Err(RecvTimeoutError::Timeout) {
                             break;
                         }
                     }
@@ -450,6 +454,15 @@ struct Links<'a> {
 }
 
 impl Links<'_> {
+    /// How long to wait until the next tick.
+    fn wait(&self) -> Duration {
+        let taken = self.agent.is_some() && self.input.lock().unwrap().is_some();
+        match taken || self.started.elapsed() > STARTS {
+            true => TICK,
+            false => STARTING,
+        }
+    }
+
     fn tick(&mut self) {
         let now = SystemTime::now();
         let slept = agent::slept(self.ticked, now, TICK);

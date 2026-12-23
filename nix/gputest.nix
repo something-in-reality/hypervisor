@@ -98,16 +98,11 @@ in
     autoResize = true;
   };
 
-  # The initrd's drivers for the virtio disk and the virtio console; the kernel's console on the
-  # virtio console, and a reboot 10 s after a panic.
+  # The initrd's drivers for the virtio disk and the virtio console.
   boot.initrd.availableKernelModules = [
     "virtio_pci"
     "virtio_blk"
     "virtio_console"
-  ];
-  boot.kernelParams = [
-    "console=hvc0"
-    "panic=10"
   ];
 
   users.mutableUsers = false;

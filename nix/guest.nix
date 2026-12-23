@@ -29,10 +29,17 @@ in
     systemd.user.settings.Manager.DefaultTimeoutStopSec = lib.mkDefault "15s";
     systemd.services."user@".serviceConfig.TimeoutStopSec = lib.mkDefault "20s";
 
-    # After a kernel panic the guest starts again: it has no button for that but the app's end.
-    boot.kernel.sysctl."kernel.panic" = lib.mkDefault 10;
-
     boot.kernelParams = [
+      # The kernel's console is the Mac's `console.log`. systemd asks a terminal of unstated kind and size
+      # for them, and waits a second in vain, once in the initrd and once after it.
+      "console=hvc0"
+      "systemd.tty.term.console=vt220"
+      "systemd.tty.rows.console=24"
+      "systemd.tty.columns.console=80"
+      # After five mounts systemd takes no more for the rest of a second.
+      "SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST=100"
+      # After a kernel panic the guest starts again: it has no button for that but the app's end.
+      "panic=10"
       # A damaged root file system is repaired, as nobody is at the console to answer.
       "fsck.repair=yes"
       # The Mac's output device takes up to 4.3 s to start, and the driver gives up after 1 s.
