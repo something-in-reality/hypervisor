@@ -1,0 +1,23 @@
+kk: Fail a timeline's creation when Metal makes no event
+
+Metal returns nil for a shared event once the system has none left: macOS
+has 65535 for all its processes. A submission then signalled nil, which
+does nothing, and the wait for it never ended. Return
+VK_ERROR_OUT_OF_HOST_MEMORY from the creation.
+---
+ src/kosmickrisp/vulkan/kk_sync.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/kosmickrisp/vulkan/kk_sync.c b/src/kosmickrisp/vulkan/kk_sync.c
+--- a/src/kosmickrisp/vulkan/kk_sync.c
++++ b/src/kosmickrisp/vulkan/kk_sync.c
+@@ -19,6 +19,9 @@
+ 
+    struct kk_device *dev = container_of(device, struct kk_device, vk);
+    timeline->mtl_handle = mtl_new_shared_event(dev->mtl_handle);
++   if (timeline->mtl_handle == NULL)
++      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++
+    mtl_shared_event_set_signaled_value(timeline->mtl_handle, initial_value);
+ 
+    return VK_SUCCESS;
