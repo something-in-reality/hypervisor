@@ -1,8 +1,5 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Something in Reality <dylanphillips0000@gmail.com>
-Date: Thu, 3 Dec 2026 19:37:06 +1100
-Subject: [PATCH] venus: emulate dma_buf, DRM format modifiers and the foreign
- queue family
+venus: emulate dma_buf, DRM format modifiers and the foreign
+queue family
 
 A host that has neither VK_EXT_external_memory_dma_buf nor
 VK_KHR_external_memory_fd but has VK_EXT_external_memory_host (macOS)

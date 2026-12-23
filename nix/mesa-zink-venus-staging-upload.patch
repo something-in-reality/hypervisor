@@ -1,7 +1,4 @@
-From 7743d70f54ade700f3282dd773413cfe7d3cff6d Mon Sep 17 00:00:00 2001
-From: Something in Reality <dylanphillips0000@gmail.com>
-Date: Wed, 2 Dec 2026 23:23:38 +1100
-Subject: [PATCH 2/3] zink: no host image copies on Venus
+zink: no host image copies on Venus
 
 A texture upload through VK_EXT_host_image_copy is encoded into Venus's command stream and decoded into vkCopyMemoryToImage on the host, where the driver converts the pixels on the CPU (10 ms for a 3600x2338 upload on an Apple GPU, on the ring's thread). Uploading through a staging buffer writes the pixels once, into memory the host shares, and leaves the copy to the GPU.
 ---

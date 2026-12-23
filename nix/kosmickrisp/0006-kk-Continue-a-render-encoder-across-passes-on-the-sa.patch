@@ -1,8 +1,5 @@
-From 2ed76a19a7d7c0c4970f67adec9df1b426503993 Mon Sep 17 00:00:00 2001
-From: Something in Reality <dylanphillips0000@gmail.com>
-Date: Thu, 3 Dec 2026 14:56:05 +1100
-Subject: [PATCH 6/8] kk: Continue a render encoder across passes on the same
- attachments
+kk: Continue a render encoder across passes on the same
+attachments
 
 A render pass has a fixed cost on the GPU of tens of microseconds. Zink ends
 and begins a render pass around a layout barrier for a texture it is about

@@ -1,8 +1,5 @@
-From 4cf0771f872c042064275681e86b04728c851668 Mon Sep 17 00:00:00 2001
-From: Something in Reality <dylanphillips0000@gmail.com>
-Date: Thu, 3 Dec 2026 20:25:24 +1100
-Subject: [PATCH 3/8] kk: Give tiled images a memory type host pointers can't
- have
+kk: Give tiled images a memory type host pointers can't
+have
 
 A tiled image is placed in the MTLHeap of the memory it is bound to.
 Memory imported with VK_EXT_external_memory_host is a buffer over the

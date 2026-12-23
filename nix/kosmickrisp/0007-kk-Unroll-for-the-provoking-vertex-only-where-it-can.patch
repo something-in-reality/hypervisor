@@ -1,8 +1,5 @@
-From c0846fbc2c7267a346c6722247e6fcc4cfd03109 Mon Sep 17 00:00:00 2001
-From: Something in Reality <dylanphillips0000@gmail.com>
-Date: Thu, 3 Dec 2026 19:50:18 +1100
-Subject: [PATCH 7/8] kk: Unroll for the provoking vertex only where it can
- change a flat input
+kk: Unroll for the provoking vertex only where it can
+change a flat input
 
 Metal's provoking vertex is the first. With the last one provoking, a draw
 whose fragment shader has a flat input is unrolled: its indices are

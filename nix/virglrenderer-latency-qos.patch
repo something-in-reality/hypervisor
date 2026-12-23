@@ -1,8 +1,5 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Something in Reality <dylanphillips0000@gmail.com>
-Date: Thu, 3 Dec 2026 14:32:22 +1100
-Subject: [PATCH] Run the threads guests wait on at user-interactive QoS on
- macOS
+Run the threads guests wait on at user-interactive QoS on
+macOS
 
 A guest's fence or ring wait crosses several host threads: the Venus ring
 and queue sync threads and the render worker's dispatch thread, then the
