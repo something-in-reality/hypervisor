@@ -1,0 +1,442 @@
+//! The app's process: one guest, from its first boot until it is off.
+//!
+//! AppKit has the main thread. The guest's thread boots a machine, waits for one [`Event`], stops
+//! the machine, and boots the next or ends. The displays, the console and the control socket stay
+//! through every boot.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use hypervisor_core::chain;
+use hypervisor_core::config::{Bytes, Config, Hardware};
+use hypervisor_core::protocol::{self, ToGuest};
+use rustix::net::sockopt::{Timeout, set_socket_timeout};
+use rustix::process::{Resource, getrlimit, setrlimit};
+use vz::{App, Connection, Gpu, Machine, Screens, Serial, Stopped};
+
+use crate::agent::{self, Agent};
+use crate::console::Console;
+use crate::control::{self, Request, State};
+use crate::session::Session;
+use crate::store::{Guest, Store};
+use crate::{Error, command, file};
+
+/// How often the links to the guest are looked after.
+const TICK: Duration = Duration::from_secs(2);
+/// How long the guest has to power off before its power is cut.
+const POWERS_OFF: Duration = Duration::from_secs(45);
+/// How often the power button is pressed meanwhile: a guest that boots does not see it at first.
+const PRESS: Duration = Duration::from_secs(5);
+/// The most open descriptors that macOS grants a process: `OPEN_MAX` in setrlimit(2).
+const DESCRIPTORS: u64 = 10240;
+
+enum Event {
+    /// The app is asked to quit.
+    Quit,
+    Restart,
+    /// The machine of boot `.0` stopped by itself.
+    Stopped(u32, Stopped),
+    /// The guest restarts itself: its firmware runs again.
+    Restarted,
+}
+
+/// Runs the app for the guest `name`, or for the guest that ran last with its display open, until
+/// the guest is off. The process ends in here once the app has started.
+pub fn run(store: &Store, name: Option<&str>) -> Result<(), Error> {
+    let shown = name.is_none();
+    let guest = match name {
+        Some(name) => store.guest(name),
+        None => store
+            .last()
+            .ok_or_else(|| Error::NoGuest(store.directory.clone())),
+    };
+    let guest = guest.inspect_err(|error| tell(shown, error))?;
+    // Held until the process ends.
+    let Some(_lock) = guest.lock()? else {
+        return match shown {
+            true => command::display(&guest),
+            false => Ok(()),
+        };
+    };
+    log(&guest)?;
+    raise_descriptors();
+    let (events, received) = mpsc::channel();
+    let app = App {
+        guest: guest.name.clone(),
+        guests: {
+            let store = store.clone();
+            Box::new(move || store.guests().into_iter().map(|guest| guest.name).collect())
+        },
+        show: {
+            let store = store.clone();
+            Box::new(move |name| show(&store, name))
+        },
+        quit: {
+            let events = events.clone();
+            Box::new(move || drop(events.send(Event::Quit)))
+        },
+    };
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGINT,
+    ])
+    .expect("handlers of SIGTERM and SIGINT");
+    thread::spawn(move || signals.forever().for_each(|_| vz::quit()));
+    let home = store.home.clone();
+    vz::run(app, move |screens| {
+        if shown {
+            open(&screens);
+        }
+        let session = Session::new(&home, !vz::scratch(), {
+            let screens = screens.clone();
+            move |outputs| screens.lay_out(outputs)
+        });
+        let running = Running::new(guest, screens.clone(), events, received);
+        if let Err(error) = running.and_then(|running| running.run(session)) {
+            tell(screens.any_open(), &error);
+        }
+    })
+}
+
+/// Logs `error`, and shows it to a user who looks at the app.
+fn tell(looking: bool, error: &Error) {
+    eprintln!("{}", chain(error));
+    if looking {
+        vz::alert(&chain(error));
+    }
+}
+
+/// Shows the guest `name`, which another process runs, from the app's menu.
+fn show(store: &Store, name: &str) {
+    let guest = store.guest(name);
+    thread::spawn(move || {
+        if let Err(error) = guest.and_then(|guest| command::display(&guest)) {
+            tell(true, &error);
+        }
+    });
+}
+
+fn open(screens: &Screens) {
+    if let Err(error) = screens.open() {
+        eprintln!("{error}");
+    }
+}
+
+/// Appends what the process writes to the guest's log.
+fn log(guest: &Guest) -> Result<(), Error> {
+    let path = guest.log();
+    let log = OpenOptions::new().create(true).append(true).open(&path);
+    let log = log.map_err(file(&path))?;
+    rustix::stdio::dup2_stdout(&log)
+        .and_then(|()| rustix::stdio::dup2_stderr(&log))
+        .map_err(|error| file(&path)(error.into()))
+}
+
+/// Raises the limit on open descriptors, which is 256 at first. The GPU device holds one for each
+/// blob of memory that a guest's Vulkan driver maps or shares, as does the renderer's process.
+fn raise_descriptors() {
+    let mut limit = getrlimit(Resource::Nofile);
+    let most = limit
+        .maximum
+        .map_or(DESCRIPTORS, |maximum| maximum.min(DESCRIPTORS));
+    if limit.current.is_some_and(|current| current < most) {
+        limit.current = Some(most);
+        if let Err(error) = setrlimit(Resource::Nofile, limit) {
+            eprintln!("no more than the default open descriptors: {error}");
+        }
+    }
+}
+
+/// What stays through every boot.
+struct Running {
+    guest: Guest,
+    console: Arc<Console>,
+    gpu: Gpu,
+    /// When the last machine was started.
+    started: Arc<Mutex<Option<SystemTime>>>,
+    /// Where the displays' keyboard and pointer events go.
+    input: Arc<Mutex<Option<Connection>>>,
+    events: Sender<Event>,
+    received: Receiver<Event>,
+}
+
+impl Running {
+    fn new(
+        guest: Guest,
+        screens: Screens,
+        events: Sender<Event>,
+        received: Receiver<Event>,
+    ) -> Result<Running, Error> {
+        let started = Arc::new(Mutex::new(None));
+        let log = guest.console_log();
+        let console = Arc::new(Console::open(&log).map_err(file(&log))?);
+        serve(&guest, &screens, &console, &started, &events)?;
+        let input: Arc<Mutex<Option<Connection>>> = Arc::default();
+        let to = Arc::clone(&input);
+        screens.on_input(move |events| {
+            let bytes: Vec<u8> = events.iter().flat_map(|event| event.encode()).collect();
+            let mut connection = to.lock().unwrap();
+            if let Some(open) = connection.as_mut()
+                && open.write_all(&bytes).is_err()
+            {
+                *connection = None;
+            }
+        });
+        let gpu = {
+            let events = events.clone();
+            Gpu::new(&screens, move || drop(events.send(Event::Restarted)))?
+        };
+        Ok(Running {
+            guest,
+            console,
+            gpu,
+            started,
+            input,
+            events,
+            received,
+        })
+    }
+
+    /// Boots the guest until it is off or the app is to quit.
+    fn run(self, mut session: Session) -> Result<(), Error> {
+        for boot in 0.. {
+            let machine = self.start(boot)?;
+            let again = thread::scope(|scope| {
+                let (running, over) = mpsc::channel::<()>();
+                let mut links = Links {
+                    machine: &machine,
+                    agent: None,
+                    input: &self.input,
+                    session: &mut session,
+                    started: Instant::now(),
+                    ticked: SystemTime::now(),
+                };
+                scope.spawn(move || {
+                    loop {
+                        links.tick();
+                        if over.recv_timeout(TICK) != Err(RecvTimeoutError::Timeout) {
+                            break;
+                        }
+                    }
+                });
+                let again = self.ended(&machine, boot);
+                drop(running);
+                again
+            })?;
+            *self.input.lock().unwrap() = None;
+            drop(machine);
+            self.gpu.clear();
+            // What is left of the last boot means nothing to the next, but for a quit.
+            let quit = self.received.try_iter().any(|e| matches!(e, Event::Quit));
+            if quit || !again {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the guest's file and boots a machine.
+    fn start(&self, boot: u32) -> Result<Machine, Error> {
+        let (config, hardware) = command::read(&self.guest, &vz::host())?;
+        for key in &config.unknown {
+            eprintln!("`config.toml`: no such key as `{key}`");
+        }
+        self.grow(&config)?;
+        let log = self.guest.console_log();
+        let (input, output) = self.console.guest().map_err(file(&log))?;
+        let events = self.events.clone();
+        let files = vz::Files {
+            disk: self.guest.disk(),
+            efi_variables: self.guest.efi_variables(),
+            machine_identifier: self.guest.machine_identifier(),
+        };
+        let machine = Machine::start(
+            &hardware,
+            &files,
+            Serial { input, output },
+            &self.gpu,
+            move |stopped| drop(events.send(Event::Stopped(boot, stopped))),
+        )?;
+        *self.started.lock().unwrap() = Some(SystemTime::now());
+        let Hardware { cpus, memory, .. } = hardware;
+        let name = &self.guest.name;
+        eprintln!("guest `{name}` runs: {cpus} cpus, {}", Bytes(memory));
+        Ok(machine)
+    }
+
+    /// Grows the disk to the size that the file states.
+    fn grow(&self, config: &Config) -> Result<(), Error> {
+        let path = self.guest.disk();
+        let Some(Bytes(size)) = config.disk_size else {
+            return Ok(());
+        };
+        let disk = File::options().write(true).open(&path);
+        disk.and_then(|disk| match disk.metadata()?.len() < size {
+            true => disk.set_len(size),
+            false => Ok(()),
+        })
+        .map_err(file(&path))
+    }
+
+    /// Waits until the machine of `boot` has stopped. Returns whether the guest boots again.
+    fn ended(&self, machine: &Machine, boot: u32) -> Result<bool, Error> {
+        loop {
+            match self.received.recv() {
+                Ok(Event::Quit) | Err(_) => {
+                    self.power_off(machine, boot);
+                    return Ok(false);
+                }
+                Ok(Event::Restart) => return Ok(!self.power_off(machine, boot)),
+                Ok(Event::Restarted) => {
+                    eprintln!("the guest restarts");
+                    cut(machine);
+                    return Ok(true);
+                }
+                Ok(Event::Stopped(of, stopped)) if of == boot => {
+                    return match stopped {
+                        Stopped::Guest => {
+                            eprintln!("the guest powered off");
+                            Ok(false)
+                        }
+                        Stopped::Error(error) => Err(Error::Failed(error)),
+                    };
+                }
+                Ok(Event::Stopped(..)) => {}
+            }
+        }
+    }
+
+    /// Powers the guest off, by force after [`POWERS_OFF`]. Returns whether the app was asked to
+    /// quit meanwhile.
+    fn power_off(&self, machine: &Machine, boot: u32) -> bool {
+        let began = Instant::now();
+        let mut quit = false;
+        while began.elapsed() < POWERS_OFF {
+            eprintln!("asking the guest to power off");
+            if let Err(error) = machine.request_stop() {
+                eprintln!("{}", chain(&error));
+            }
+            let pressed = Instant::now();
+            while let Some(wait) = PRESS.checked_sub(pressed.elapsed()) {
+                match self.received.recv_timeout(wait) {
+                    Ok(Event::Stopped(of, _)) if of == boot => {
+                        let took = began.elapsed().as_secs_f32();
+                        eprintln!("the guest powered off in {took:.1} s");
+                        return quit;
+                    }
+                    Ok(Event::Restarted) => {
+                        cut(machine);
+                        return quit;
+                    }
+                    Ok(Event::Quit) => quit = true,
+                    Ok(_) | Err(_) => {}
+                }
+            }
+        }
+        let synced = connect(machine).and_then(|mut agent| agent.ask(&ToGuest::Sync));
+        eprintln!("the guest does not power off: its power is cut; its last sync: {synced:?}");
+        cut(machine);
+        quit
+    }
+}
+
+fn cut(machine: &Machine) {
+    if let Err(error) = machine.stop() {
+        eprintln!("{}", chain(&error));
+    }
+}
+
+/// Answers the command (`control`).
+fn serve(
+    guest: &Guest,
+    screens: &Screens,
+    console: &Arc<Console>,
+    started: &Arc<Mutex<Option<SystemTime>>>,
+    events: &Sender<Event>,
+) -> Result<(), Error> {
+    let (screens, console, started) = (screens.clone(), console.clone(), started.clone());
+    let (events, of) = (Mutex::new(events.clone()), guest.clone());
+    let restart = move || {
+        command::read(&of, &vz::host()).map_err(|error| chain(&error))?;
+        drop(events.lock().unwrap().send(Event::Restart));
+        Ok::<_, String>(())
+    };
+    let handle = move |request, mut stream: UnixStream| match request {
+        Request::State => {
+            let started = *started.lock().unwrap();
+            control::answer(&stream, &State { started });
+        }
+        Request::Display => {
+            let opened = screens.open().map_err(|error| error.to_string());
+            control::answer(&stream, &opened);
+        }
+        Request::Close(index) => {
+            let closed = screens.close(index).then_some(());
+            let closed = closed.ok_or_else(|| format!("display {index} is not open"));
+            control::answer(&stream, &closed);
+        }
+        Request::Restart => control::answer(&stream, &restart()),
+        Request::Stop => {
+            vz::quit();
+            // The stream is held until the process ends or the client goes.
+            let _ = io::copy(&mut stream, &mut io::sink());
+        }
+        Request::Console => console.attach(stream),
+    };
+    let socket = guest.socket();
+    control::serve(&socket, handle).map_err(file(&socket))
+}
+
+/// The connections to the guest's agents during one boot. A tick makes again those that ended.
+struct Links<'a> {
+    machine: &'a Machine,
+    agent: Option<Agent<Connection>>,
+    input: &'a Mutex<Option<Connection>>,
+    session: &'a mut Session,
+    started: Instant,
+    ticked: SystemTime,
+}
+
+impl Links<'_> {
+    fn tick(&mut self) {
+        let now = SystemTime::now();
+        let slept = agent::slept(self.ticked, now, TICK);
+        self.ticked = now;
+        let new = self.agent.is_none();
+        if new {
+            self.agent = connect(self.machine).ok();
+        }
+        if let Some(agent) = &mut self.agent {
+            let clock = (new || slept).then(SystemTime::now);
+            match agent.update(clock, vz::power()) {
+                Ok(()) if new => {
+                    let after = self.started.elapsed().as_secs_f32();
+                    eprintln!("the agent answered {after:.1} s after the start");
+                }
+                Ok(()) => {}
+                Err(_) => self.agent = None,
+            }
+        }
+        if self.input.lock().unwrap().is_none()
+            && let Ok(connection) = self.machine.connect(protocol::INPUT_PORT)
+        {
+            eprintln!("connected the guest's input devices");
+            *self.input.lock().unwrap() = Some(connection);
+        }
+        self.session.connect(self.machine);
+    }
+}
+
+/// Connects to the guest's agent, which then has [`TICK`] for each answer.
+fn connect(machine: &Machine) -> io::Result<Agent<Connection>> {
+    let connection = machine.connect(protocol::PORT)?;
+    for timeout in [Timeout::Recv, Timeout::Send] {
+        set_socket_timeout(&connection, timeout, Some(TICK))?;
+    }
+    Ok(Agent::new(connection))
+}

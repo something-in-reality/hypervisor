@@ -6,17 +6,20 @@ use std::sync::Arc;
 
 use dispatch2::{DispatchQueue, MainThreadBound};
 use hypervisor_core::display::mode;
+use hypervisor_core::input;
 use hypervisor_devices::gpu::Display;
 use hypervisor_devices::virtio_gpu::MAX_SCANOUTS;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSScreen, NSWindow,
+    NSApplication, NSApplicationPresentationOptions, NSBackingStoreType, NSScreen, NSWindow,
     NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask, NSWindowTabbingMode,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGDisplayCopyAllDisplayModes, CGDisplayMode, CGDisplayScreenSize};
+use objc2_core_graphics::{
+    CGDisplayBounds, CGDisplayCopyAllDisplayModes, CGDisplayMode, CGDisplayScreenSize,
+};
 use objc2_foundation::{NSNotification, NSNumber, NSObject, NSObjectProtocol, NSString};
 
 use super::Screens;
@@ -94,6 +97,7 @@ pub(super) fn open(
         )
     };
     unsafe { window.setReleasedWhenClosed(false) };
+    window.setRestorable(false);
     window.setTitle(&NSString::from_str(&format!("{} {index}", screens.guest())));
     window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
     // Each display a window of its own, whatever the owner's preference for tabs.
@@ -141,28 +145,15 @@ pub(super) fn open(
     (presenter, mode)
 }
 
-/// Shows display `index`'s window in front, even while another app is active. With `activate`
-/// the app becomes a regular one, in the Dock and the app switcher, the window key and the app
-/// active; otherwise the app stays as it is and nothing of the owner's focus is taken.
+/// Shows display `index`'s window in front of every app's, with the focus if `activate`.
 pub(super) fn show(mtm: MainThreadMarker, index: usize, activate: bool) {
     let Some(window) = window(index) else {
         return;
     };
     window.orderFrontRegardless();
     if activate {
-        // The window is ordered in under the accessory policy, which shows an app's windows
-        // whether or not it becomes active: macOS shows a regular app's windows only once it
-        // has been active, and refuses activation while the user types. Cooperative activation
-        // (`activate`) waits for the active app to yield, which no app does for a process
-        // launchd starts.
-        let app = NSApplication::sharedApplication(mtm);
-        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
         window.makeKeyAndOrderFront(None);
-        #[expect(
-            deprecated,
-            reason = "the one activation that needs no other app to yield, for a process launchd starts"
-        )]
-        app.activateIgnoringOtherApps(true);
+        crate::app::activate(&NSApplication::sharedApplication(mtm));
     }
 }
 
@@ -176,9 +167,8 @@ pub(super) fn close(_: MainThreadMarker, index: usize) -> bool {
     true
 }
 
-/// Forgets display `index`'s window, which is closing. With `regular`, the app becomes an
-/// accessory again once no window is open.
-pub(super) fn closed(mtm: MainThreadMarker, index: usize, regular: bool) {
+/// Forgets display `index`'s window, which is closing.
+pub(super) fn closed(mtm: MainThreadMarker, index: usize) {
     let (closing, open) = WINDOWS.with_borrow_mut(|windows| {
         let closing = windows[index].take();
         (closing, windows.iter().any(Option::is_some))
@@ -192,16 +182,61 @@ pub(super) fn closed(mtm: MainThreadMarker, index: usize, regular: bool) {
     DispatchQueue::main().exec_async(move || drop(closing));
     if !open {
         CASCADE.set(None);
-        if regular {
-            NSApplication::sharedApplication(mtm)
-                .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        }
     }
 }
 
-/// The name of the Mac screen display `index`'s window is on.
-pub(super) fn screen_name(_: MainThreadMarker, index: usize) -> Option<String> {
-    Some(window(index)?.screen()?.localizedName().to_string())
+fn is_full_screen(window: &NSWindow) -> bool {
+    window.styleMask().contains(NSWindowStyleMask::FullScreen)
+}
+
+/// How the Mac's menu bar and Dock behave in full screen: away while the guest has the pointer, and
+/// otherwise shown at the screen's edges.
+fn full_screen_options(held: bool) -> NSApplicationPresentationOptions {
+    type Options = NSApplicationPresentationOptions;
+    Options::FullScreen
+        | match held {
+            true => Options::HideDock | Options::HideMenuBar | Options::DisableProcessSwitching,
+            false => Options::AutoHideDock | Options::AutoHideMenuBar,
+        }
+}
+
+/// The guest has the keyboard, if `taken`, or the Mac has: in full screen the pointer goes with it.
+pub(super) fn present(mtm: MainThreadMarker, taken: bool) {
+    let app = NSApplication::sharedApplication(mtm);
+    let full_screen = app
+        .keyWindow()
+        .is_some_and(|window| is_full_screen(&window));
+    let options = match full_screen {
+        true => full_screen_options(taken),
+        false => NSApplicationPresentationOptions::Default,
+    };
+    if app.presentationOptions() != options {
+        app.setPresentationOptions(options);
+    }
+}
+
+/// The screens that the pointer stays on while the guest has the keyboard: those that show the guest
+/// in full screen, if the key window is one of them.
+pub(super) fn held(mtm: MainThreadMarker) -> Vec<input::Screen> {
+    let key = NSApplication::sharedApplication(mtm).keyWindow();
+    if !key.is_some_and(|window| is_full_screen(&window)) {
+        return Vec::new();
+    }
+    WINDOWS.with_borrow(|windows| {
+        let windows = windows.iter().flatten().map(|window| &window.window);
+        let screens = windows.filter(|window| is_full_screen(window));
+        screens
+            .filter_map(|window| {
+                let bounds = CGDisplayBounds(screen_number(&*window.screen()?));
+                Some(input::Screen {
+                    x: bounds.origin.x,
+                    y: bounds.origin.y,
+                    width: bounds.size.width,
+                    height: bounds.size.height,
+                })
+            })
+            .collect()
+    })
 }
 
 /// The screen's CoreGraphics display.
@@ -299,6 +334,16 @@ define_class!(
             self.settled(notification);
         }
 
+        /// Nothing of the Mac shows in full screen.
+        #[unsafe(method(window:willUseFullScreenPresentationOptions:))]
+        fn full_screen_options(
+            &self,
+            _window: &NSWindow,
+            _proposed: NSApplicationPresentationOptions,
+        ) -> NSApplicationPresentationOptions {
+            full_screen_options(self.ivars().screens.has_keys())
+        }
+
         #[unsafe(method(windowWillEnterFullScreen:))]
         fn window_will_enter_full_screen(&self, _notification: &NSNotification) {
             self.ivars().transition.set(true);
@@ -307,6 +352,7 @@ define_class!(
         #[unsafe(method(windowDidEnterFullScreen:))]
         fn window_did_enter_full_screen(&self, notification: &NSNotification) {
             self.settled(notification);
+            present(self.mtm(), self.ivars().screens.has_keys());
         }
 
         #[unsafe(method(windowDidFailToEnterFullScreen:))]
@@ -323,6 +369,7 @@ define_class!(
         #[unsafe(method(windowDidExitFullScreen:))]
         fn window_did_exit_full_screen(&self, notification: &NSNotification) {
             self.settled(notification);
+            present(self.mtm(), self.ivars().screens.has_keys());
         }
 
         #[unsafe(method(windowDidFailToExitFullScreen:))]

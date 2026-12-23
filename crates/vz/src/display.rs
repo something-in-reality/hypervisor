@@ -20,7 +20,6 @@ mod snapshot;
 mod window;
 
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
 
 use dispatch2::{DispatchQueue, run_on_main};
 use hypervisor_core::display::offscreen::{Mode as OffscreenMode, mode as offscreen_mode};
@@ -30,12 +29,9 @@ use hypervisor_core::protocol::InputEvent;
 use hypervisor_devices::gpu::{Cursor, Display, Frame};
 use hypervisor_devices::virtio_gpu::MAX_SCANOUTS;
 use objc2::MainThreadMarker;
-use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
-};
-use objc2_core_foundation::CGPoint;
 use objc2_quartz_core::CACurrentMediaTime;
 
+pub(crate) use input::monitor_keys;
 pub use presenter::FrameBuffer;
 use presenter::{Presenter, Target};
 
@@ -94,14 +90,6 @@ struct Screen {
     refresh: Mutex<Refresh>,
 }
 
-/// An open display as [`Screens::list`] gives it.
-pub struct Open {
-    pub index: usize,
-    pub mode: Display,
-    /// The Mac screen its window is on; `offscreen` for one without a window.
-    pub screen: String,
-}
-
 /// Seconds since the Unix epoch at `time` on the media clock that `presentedTime` uses.
 fn wall(time: f64) -> f64 {
     let now = std::time::SystemTime::now()
@@ -112,6 +100,31 @@ fn wall(time: f64) -> f64 {
 }
 
 impl Screens {
+    /// The displays of `guest`, all closed.
+    pub(crate) fn new(guest: &str) -> Screens {
+        let test_screen = std::env::var("HYPERVISOR_TEST_SCREEN").unwrap_or_default();
+        Screens(Arc::new(Shared {
+            guest: guest.to_owned(),
+            slots: std::array::from_fn(|_| Mutex::default()),
+            offscreen: offscreen_mode(&test_screen),
+            scratch: crate::scratch(),
+            changed: Mutex::new(None),
+            input: Mutex::new(None),
+            keyboard: Mutex::default(),
+            layout: Mutex::default(),
+        }))
+    }
+
+    /// Whether the displays open without windows.
+    pub(crate) fn offscreen(&self) -> bool {
+        self.0.offscreen.is_some()
+    }
+
+    /// Whether a display is open.
+    pub fn any_open(&self) -> bool {
+        self.screens().next().is_some()
+    }
+
     /// The guest's name.
     pub fn guest(&self) -> &str {
         &self.0.guest
@@ -157,10 +170,14 @@ impl Screens {
         }
     }
 
-    /// Calls `changed` with a display's index and its new mode whenever it changes: opened or a
-    /// new mode (`Some`), or closed (`None`).
+    /// Calls `changed` with the index and the mode of each open display, now and whenever the mode
+    /// changes, and with `None` when a display closes.
     pub fn on_change(&self, changed: impl Fn(usize, Option<Display>) + Send + 'static) {
-        *self.0.changed.lock().unwrap() = Some(Box::new(changed));
+        run_on_main(|_| {
+            let open = (0..MAX_SCANOUTS).filter_map(|index| Some((index, self.size(index)?)));
+            open.for_each(|(index, mode)| changed(index, Some(mode)));
+            *self.0.changed.lock().unwrap() = Some(Box::new(changed));
+        });
     }
 
     fn notify(&self, index: usize, mode: Option<Display>) {
@@ -205,23 +222,6 @@ impl Screens {
                 self.closed(mtm, index);
                 true
             }
-        })
-    }
-
-    /// The open displays, in order.
-    pub fn list(&self) -> Vec<Open> {
-        run_on_main(|mtm| {
-            (0..MAX_SCANOUTS)
-                .filter_map(|index| {
-                    let mode = self.size(index)?;
-                    let screen = window::screen_name(mtm, index).unwrap_or("offscreen".into());
-                    Some(Open {
-                        index,
-                        mode,
-                        screen,
-                    })
-                })
-                .collect()
         })
     }
 
@@ -274,7 +274,7 @@ impl Screens {
             // No frame is staged on the display after this: `present` stages under the lock.
             slot.staged = screen.presenter.end();
         }
-        window::closed(mtm, index, !self.0.scratch);
+        window::closed(mtm, index);
         eprintln!("display {index} closed");
         self.notify(index, None);
     }
@@ -389,64 +389,4 @@ fn offscreen_display(mode: OffscreenMode) -> Display {
         millimetres: mode.millimetres(),
         refresh: mode.refresh,
     }
-}
-
-/// Runs `body` on a new thread while the main thread runs the app that shows the displays of the
-/// guest named `guest`, each off until [`Screens::open`], and returns what `body` returns once it
-/// has, with every display closed.
-pub fn run<T: Send + 'static>(guest: &str, body: impl FnOnce(Screens) -> T + Send + 'static) -> T {
-    let mtm = MainThreadMarker::new().expect("`display::run` runs on the main thread");
-    let app = NSApplication::sharedApplication(mtm);
-    // Out of the Dock while no display is open.
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let test_screen = std::env::var("HYPERVISOR_TEST_SCREEN").unwrap_or_default();
-    let scratch = crate::scratch();
-    let screens = Screens(Arc::new(Shared {
-        guest: guest.to_owned(),
-        slots: std::array::from_fn(|_| Mutex::default()),
-        offscreen: offscreen_mode(&test_screen),
-        scratch,
-        changed: Mutex::new(None),
-        input: Mutex::new(None),
-        keyboard: Mutex::default(),
-        layout: Mutex::default(),
-    }));
-    // Each pointer move reaches the guest as it happens.
-    NSEvent::setMouseCoalescingEnabled(false);
-    input::monitor_keys();
-
-    let worker = {
-        let screens = screens.clone();
-        thread::spawn(move || {
-            let result = body(screens);
-            DispatchQueue::main().exec_async(|| {
-                let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
-                let app = NSApplication::sharedApplication(mtm);
-                app.stop(None);
-                // `stop` takes effect after the next event.
-                let event = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
-                    NSEventType::ApplicationDefined,
-                    CGPoint::new(0.0, 0.0),
-                    NSEventModifierFlags::empty(),
-                    0.0,
-                    0,
-                    None,
-                    0,
-                    0,
-                    0,
-                );
-                if let Some(event) = event {
-                    app.postEvent_atStart(&event, true);
-                }
-            });
-            result
-        })
-    };
-    app.run();
-    for index in 0..MAX_SCANOUTS {
-        if !window::close(mtm, index) {
-            screens.closed(mtm, index);
-        }
-    }
-    worker.join().expect("the guest's thread")
 }

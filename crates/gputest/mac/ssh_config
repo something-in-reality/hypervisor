@@ -1,0 +1,13 @@
+Host gputest
+  User root
+  ProxyCommand locket run laptop 'exec /usr/bin/nc scratch.local 22'
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  LogLevel ERROR
+  PreferredAuthentications none,password
+  ConnectTimeout 20
+  ServerAliveInterval 5
+  ServerAliveCountMax 3
+  ControlMaster auto
+  ControlPath /tmp/gputest-ssh-%C
+  ControlPersist 600

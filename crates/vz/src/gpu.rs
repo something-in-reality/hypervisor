@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use hypervisor_devices::gpu::{self, Display, Fences, Frame, Gpu, Reply, Venus, Wait};
+use hypervisor_devices::gpu::{self, Display, Fences, Frame, Reply, Venus, Wait};
 use hypervisor_devices::virtio_gpu;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -28,6 +28,35 @@ use objc2_foundation::{NSArray, NSData, NSError, NSObject, NSObjectProtocol};
 use crate::custom::*;
 use crate::display::FrameBuffer;
 use crate::{Error, OnQueue, Screens};
+
+/// The GPU, which every machine of the process has in turn. The renderer starts once in a process.
+pub struct Gpu(Retained<GpuDevice>);
+
+impl Gpu {
+    /// The GPU that shows on `screens`. `restarted` is called when the guest restarts itself.
+    pub fn new(screens: &Screens, restarted: impl Fn() + Send + 'static) -> Result<Gpu, Error> {
+        GpuDevice::new(screens.clone(), restarted).map(Gpu)
+    }
+
+    /// The device's configuration for a new machine.
+    pub(crate) fn configuration(&self) -> Retained<VZCustomVirtioDeviceConfiguration> {
+        self.0.configuration()
+    }
+
+    /// Drops what is left of a machine that is gone. `restarted` is not called for it afterwards.
+    pub fn clear(&self) {
+        let (cleared, done) = mpsc::channel();
+        let device = OnQueue(self.0.clone());
+        self.0.ivars().queue.exec_sync(move || {
+            let OnQueue(device) = { device };
+            device.forget();
+            device.ivars().device.take();
+            device.job(Job::Unplugged(cleared));
+        });
+        // An error is the end of the renderer's thread, which said why.
+        let _ = done.recv();
+    }
+}
 
 /// The host-visible region's size: the guest's mapped Vulkan memory at once.
 const REGION: u64 = 8 << 30;
@@ -71,6 +100,8 @@ enum Job {
     Features(u64),
     /// The driver reset the device.
     Reset,
+    /// The machine is gone. The sender is dropped once nothing of it is left.
+    Unplugged(mpsc::Sender<()>),
 }
 
 pub(crate) struct Ivars {
@@ -128,12 +159,6 @@ define_class!(
             }
         }
 
-        /// The driver resets the device: a guest's firmware hands it to the kernel so, and a
-        /// guest that restarts takes it so. The requests not yet answered are dropped, and the
-        /// renderer's thread destroys what the last driver made, after the requests it already
-        /// holds and before any of the next driver's.
-        /// The driver has accepted its features: the renderer's thread learns them before the
-        /// driver's first request.
         #[unsafe(method(customVirtioDeviceDidAcceptDriverOk:))]
         fn did_accept_driver_ok(&self, device: &VZCustomVirtioDevice) {
             let features = device.negotiatedFeatures().map_or(0, |features| {
@@ -144,9 +169,7 @@ define_class!(
 
         #[unsafe(method(customVirtioDeviceWillReset:))]
         fn will_reset(&self, _device: &VZCustomVirtioDevice) {
-            let ivars = self.ivars();
-            ivars.resets.fetch_add(1, Ordering::Relaxed);
-            drop(ivars.pending.0.borrow_mut().reset());
+            self.forget();
             self.job(Job::Reset);
         }
     }
@@ -218,7 +241,7 @@ impl GpuDevice {
         let (replies, answered) = mpsc::channel::<OnQueue<Answer>>();
         crate::qos::interactive("hypervisor-gpu", move || {
             let gpu = match Venus::new(on_fence) {
-                Ok(venus) => Gpu::new(venus, &guest, present, cursor),
+                Ok(venus) => gpu::Gpu::new(venus, &guest, present, cursor),
                 Err(error) => {
                     let _ = made.send(Err(error.to_string()));
                     return;
@@ -280,6 +303,13 @@ impl GpuDevice {
             queue.exec_async(move || device.0.job(Job::Display(index, mode)));
         });
         Ok(this)
+    }
+
+    /// Drops the requests that are not answered yet.
+    fn forget(&self) {
+        let ivars = self.ivars();
+        ivars.resets.fetch_add(1, Ordering::Relaxed);
+        drop(ivars.pending.0.borrow_mut().reset());
     }
 
     /// Hands `job` to the renderer's thread.
@@ -424,7 +454,7 @@ impl GpuDevice {
 
     /// The device's configuration: virtio-gpu with Venus and blobs, its two queues (control and
     /// cursor), and the host-visible region.
-    pub(crate) fn configuration(&self) -> Retained<VZCustomVirtioDeviceConfiguration> {
+    fn configuration(&self) -> Retained<VZCustomVirtioDeviceConfiguration> {
         let ivars = self.ivars();
         let configuration = VZCustomVirtioDeviceConfiguration::new();
         configuration.setDeviceID(virtio_gpu::DEVICE_ID);
@@ -464,7 +494,7 @@ impl GpuDevice {
 /// The renderer's thread: runs each job on the device, guest memory read through the device's
 /// mappings, and hands the answers back.
 fn render(
-    mut gpu: Gpu<Venus, FrameBuffer>,
+    mut gpu: gpu::Gpu<Venus, FrameBuffer>,
     jobs: mpsc::Receiver<OnQueue<Job>>,
     answers: mpsc::Sender<OnQueue<Answer>>,
     restarted: impl Fn(),
@@ -496,7 +526,9 @@ fn render(
                         "answered at the copy"
                     }
                 );
-                gpu.negotiated(features);
+                if gpu.negotiated(features) {
+                    restarted();
+                }
                 continue;
             }
             Job::Reset => {
@@ -513,12 +545,14 @@ fn render(
                 {
                     eprintln!("gpu: reset: the host-visible region kept blobs mapped for 5 s");
                 }
-                if gpu.reset() {
-                    eprintln!("gpu: reset by the guest's kernel: the guest restarts or powers off");
-                    restarted();
-                } else {
-                    eprintln!("gpu: reset by the driver");
-                }
+                eprintln!("gpu: reset by the driver");
+                gpu.reset();
+                Answer::Reset
+            }
+            Job::Unplugged(_cleared) => {
+                gpu.unplugged();
+                mappings.borrow_mut().clear();
+                device = None;
                 Answer::Reset
             }
             Job::Display(index, display) => {

@@ -1,14 +1,13 @@
-//! The hypervisor's connection to the guest's agent (`protocol`).
+//! The connection to the guest's agent (`hypervisor_core::protocol`).
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hypervisor_core::protocol::{Notification, Power, ToGuest, ToHost};
+use hypervisor_core::protocol::{Power, ToGuest, ToHost};
 
-/// A connection to the guest's agent, with what was sent over it.
 pub struct Agent<S> {
     stream: BufReader<S>,
-    /// The power last sent over this connection.
+    /// The power last sent.
     power: Option<Power>,
 }
 
@@ -18,11 +17,6 @@ impl<S: Read + Write> Agent<S> {
             stream: BufReader::new(stream),
             power: None,
         }
-    }
-
-    /// The connection.
-    pub fn stream(&self) -> &S {
-        self.stream.get_ref()
     }
 
     /// Sends one message and reads its answer.
@@ -35,28 +29,12 @@ impl<S: Read + Write> Agent<S> {
         Ok(serde_json::from_str(&line)?)
     }
 
-    /// Brings the agent up to date at `now` and returns the notifications posted in the guest
-    /// since the last exchange.
-    ///
-    /// The guest's clock is stepped when the Mac `slept`. The Mac's
-    /// `power` is sent on a new connection and when it changes. The notifications are asked for
-    /// every time, so an exchange that returns shows the agent alive; an agent that answers
-    /// with anything else, as one without the request does, has none.
-    ///
-    /// # Errors
-    ///
-    /// A request that is not sent or not answered; the connection is then of no further use.
-    pub fn exchange(
-        &mut self,
-        now: SystemTime,
-        slept: bool,
-        power: Power,
-    ) -> io::Result<Vec<Notification>> {
-        if slept {
-            let realtime_ns = now
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as u64;
+    /// Sets the guest's clock to `clock`, if given, and tells the guest the Mac's `power` when it
+    /// changed. After an error the connection is of no further use.
+    pub fn update(&mut self, clock: Option<SystemTime>, power: Power) -> io::Result<()> {
+        if let Some(clock) = clock {
+            let since = clock.duration_since(UNIX_EPOCH).unwrap_or_default();
+            let realtime_ns = since.as_nanos() as u64;
             self.ask(&ToGuest::Clock { realtime_ns })?;
         }
         if self.power != Some(power) {
@@ -65,15 +43,11 @@ impl<S: Read + Write> Agent<S> {
             }
             self.power = Some(power);
         }
-        match self.ask(&ToGuest::Notifications)? {
-            ToHost::Notifications(notifications) => Ok(notifications),
-            _ => Ok(Vec::new()),
-        }
+        Ok(())
     }
 }
 
-/// Whether the wall clock ran ahead of the ticks between the exchange at `last` and `now`, as it
-/// does while the Mac sleeps: more than five of `tick` passed.
+/// Whether the Mac slept between `last` and `now`, which are otherwise one `tick` apart.
 pub fn slept(last: SystemTime, now: SystemTime, tick: Duration) -> bool {
     now.duration_since(last)
         .is_ok_and(|elapsed| elapsed > 5 * tick)
@@ -85,32 +59,19 @@ mod tests {
     use std::sync::mpsc::{self, Receiver};
     use std::thread;
 
-    use hypervisor_core::protocol::{Battery, BatteryStatus};
-
     use super::*;
 
-    const TICK: Duration = Duration::from_secs(2);
-
-    fn power(capacity: u8) -> Power {
-        Power {
-            ac: false,
-            battery: Some(Battery {
-                capacity,
-                status: BatteryStatus::Discharging,
-            }),
-        }
-    }
-
-    fn notification(summary: &str) -> Notification {
-        Notification {
-            app: "mail".into(),
-            summary: summary.into(),
-            body: String::new(),
-        }
-    }
+    const ON: Power = Power {
+        ac: true,
+        battery: None,
+    };
+    const OFF: Power = Power {
+        ac: false,
+        battery: None,
+    };
 
     /// An agent whose guest answers each request with `answer`'s reply, or hangs up at `None`.
-    /// The receiver has every request the guest read.
+    /// The receiver has every request that the guest read.
     fn guest(
         answer: impl Fn(&ToGuest) -> Option<ToHost> + Send + 'static,
     ) -> (Agent<UnixStream>, Receiver<ToGuest>) {
@@ -131,92 +92,38 @@ mod tests {
         (Agent::new(ours), requests)
     }
 
-    /// A guest whose agent answers as the guest's does, with one notification per ask.
-    fn healthy() -> (Agent<UnixStream>, Receiver<ToGuest>) {
-        guest(|request| {
-            Some(match request {
-                ToGuest::Notifications => ToHost::Notifications(vec![notification("1 new")]),
-                _ => ToHost::Done,
-            })
-        })
-    }
-
     #[test]
-    fn a_new_connection_sends_the_power_and_a_sleep_steps_the_clock() {
-        let (mut agent, requests) = healthy();
+    fn an_update_sends_the_clock_and_a_changed_power() {
+        let (mut agent, requests) = guest(|_| Some(ToHost::Done));
         let now = UNIX_EPOCH + Duration::from_nanos(1_764_720_000_123_456_789);
-        let notifications = agent.exchange(now, false, power(80)).unwrap();
-        assert_eq!(notifications, [notification("1 new")]);
-        assert_eq!(
-            requests.try_iter().collect::<Vec<_>>(),
-            [ToGuest::Power(power(80)), ToGuest::Notifications]
-        );
-        agent.exchange(now, true, power(80)).unwrap();
-        assert_eq!(
-            requests.try_iter().collect::<Vec<_>>(),
-            [
-                ToGuest::Clock {
-                    realtime_ns: 1_764_720_000_123_456_789
-                },
-                ToGuest::Notifications,
-            ]
-        );
+        let mut sent = |clock, power| {
+            agent.update(clock, power).unwrap();
+            requests.try_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(sent(None, ON), [ToGuest::Power(ON)]);
+        assert_eq!(sent(None, ON), []);
+        let clock = ToGuest::Clock {
+            realtime_ns: 1_764_720_000_123_456_789,
+        };
+        assert_eq!(sent(Some(now), OFF), [clock, ToGuest::Power(OFF)]);
     }
 
     #[test]
-    fn later_exchanges_send_what_changed() {
-        let (mut agent, requests) = healthy();
-        let now = SystemTime::now();
-        agent.exchange(now, false, power(80)).unwrap();
-        requests.try_iter().count();
-
-        agent.exchange(now, false, power(80)).unwrap();
-        assert_eq!(
-            requests.try_iter().collect::<Vec<_>>(),
-            [ToGuest::Notifications]
-        );
-
-        agent.exchange(now, false, power(79)).unwrap();
-        assert_eq!(
-            requests.try_iter().collect::<Vec<_>>(),
-            [ToGuest::Power(power(79)), ToGuest::Notifications]
-        );
-
-        agent.exchange(now, true, power(79)).unwrap();
-        assert!(matches!(
-            requests.try_iter().collect::<Vec<_>>()[..],
-            [ToGuest::Clock { .. }, ToGuest::Notifications]
-        ));
-    }
-
-    #[test]
-    fn a_guest_that_refuses_the_power_or_has_no_notifications_still_answers() {
-        let (mut agent, requests) = guest(|request| {
-            Some(match request {
-                ToGuest::Clock { .. } => ToHost::Done,
-                _ => ToHost::Error {
-                    message: "no `test_power`".into(),
-                },
+    fn a_refused_power_is_not_sent_again() {
+        let (mut agent, requests) = guest(|_| {
+            Some(ToHost::Error {
+                message: "no `test_power`".into(),
             })
         });
-        let now = SystemTime::now();
-        assert_eq!(agent.exchange(now, false, power(80)).unwrap(), []);
-        // The power is not sent again until it changes.
-        assert_eq!(agent.exchange(now, false, power(80)).unwrap(), []);
-        assert_eq!(requests.try_iter().count(), 2 + 1);
+        agent.update(None, ON).unwrap();
+        agent.update(None, ON).unwrap();
+        assert_eq!(requests.try_iter().count(), 1);
     }
 
     #[test]
-    fn an_agent_that_hangs_up_fails_the_exchange() {
-        let (mut agent, _requests) = guest(|request| match request {
-            ToGuest::Clock { .. } => Some(ToHost::Done),
-            _ => None,
-        });
-        assert!(agent.exchange(SystemTime::now(), false, power(80)).is_err());
-    }
-
-    #[test]
-    fn an_answer_that_is_no_message_is_an_error() {
+    fn a_guest_that_hangs_up_or_talks_otherwise_is_an_error() {
+        let (mut agent, _requests) = guest(|_| None);
+        assert!(agent.update(None, ON).is_err());
         let (ours, mut theirs) = UnixStream::pair().unwrap();
         theirs.write_all(b"login: \n").unwrap();
         let error = Agent::new(ours).ask(&ToGuest::Sync).unwrap_err();
@@ -224,17 +131,15 @@ mod tests {
     }
 
     #[test]
-    fn the_mac_slept_when_the_wall_clock_outran_the_ticks() {
+    fn the_mac_slept_when_the_clock_outran_the_ticks() {
+        const TICK: Duration = Duration::from_secs(2);
         let last = UNIX_EPOCH + Duration::from_secs(1_764_720_000);
-        assert!(!slept(last, last + TICK, TICK));
         assert!(!slept(last, last + 5 * TICK, TICK));
         assert!(slept(
             last,
             last + 5 * TICK + Duration::from_millis(1),
             TICK
         ));
-        assert!(slept(last, last + Duration::from_secs(8 * 3600), TICK));
-        // A clock set back is no sleep.
         assert!(!slept(last, last - Duration::from_secs(3600), TICK));
     }
 }

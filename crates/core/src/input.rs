@@ -162,10 +162,10 @@ const MODIFIERS: [(u64, [(u64, u16); 2]); 4] = [
     (0x10_0000, [(0x0008, 125), (0x0010, 126)]), // Command
 ];
 
-/// The chord that gives the Mac the keyboard: Escape with Control, Option and Command.
-const CHORD: (u16, u64) = (1, 0x1c_0000);
+const CONTROL_AND_OPTION: [[u16; 2]; 2] = [[29, 97], [56, 100]];
 
-/// The keyboard, which either the guest or the Mac has.
+/// The keyboard, which either the guest or the Mac has. The guest gives it back when Control and
+/// Option are pressed and released with no other key or button between.
 ///
 /// ```
 /// # use hypervisor_core::input::Keyboard;
@@ -178,8 +178,12 @@ const CHORD: (u16, u64) = (1, 0x1c_0000);
 /// ```
 #[derive(Default)]
 pub struct Keyboard {
-    /// The Linux codes of the keys the guest holds down; `None` while the Mac has the keyboard.
+    /// The Linux codes of the keys that the guest holds down; `None` while the Mac has the keyboard.
     held: Option<BTreeSet<u16>>,
+    /// Whether Control and Option were both down since the guest last held no key.
+    both: bool,
+    /// Whether anything else was pressed since then.
+    other: bool,
 }
 
 impl Keyboard {
@@ -188,12 +192,22 @@ impl Keyboard {
         self.held.get_or_insert_default();
     }
 
-    /// Gives the Mac the keyboard. Returns the release of every key the guest holds.
+    /// Whether the guest has the keyboard.
+    pub fn taken(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Gives the Mac the keyboard. Returns the release of every key that the guest holds.
     pub fn release(&mut self) -> Vec<InputEvent> {
         let held = self.held.take().unwrap_or_default();
         held.into_iter()
             .flat_map(|code| press(code, false))
             .collect()
+    }
+
+    /// A mouse button went down.
+    pub fn button(&mut self) {
+        self.other = true;
     }
 
     /// Returns what the guest is sent for a key event of the Mac's, or `None` where the event is
@@ -205,8 +219,8 @@ impl Keyboard {
     pub fn key(&mut self, mac: u16, down: bool, flags: u64) -> Option<Vec<InputEvent>> {
         let held = self.held.as_mut()?;
         let code = linux(mac)?;
-        if down && code == CHORD.0 && flags & CHORD.1 == CHORD.1 {
-            return Some(self.release());
+        if held.is_empty() {
+            (self.both, self.other) = (false, false);
         }
         let mut hold = |code, down| {
             let changed = if down {
@@ -227,11 +241,46 @@ impl Keyboard {
         if code == CAPS_LOCK {
             // macOS reports a toggle once, down or up.
             events.extend([press(code, true), press(code, false)].concat());
+            self.other = true;
         } else if !modifiers.any(|&(_, modifier)| modifier == code) {
             events.extend(hold(code, down));
         }
+        let [control, option] = CONTROL_AND_OPTION.map(|sides| sides.map(|c| held.contains(&c)));
+        self.both |= control.contains(&true) && option.contains(&true);
+        let either = CONTROL_AND_OPTION.as_flattened();
+        self.other |= held.iter().any(|code| !either.contains(code));
+        if held.is_empty() && self.both && !self.other {
+            self.held = None;
+        }
         Some(events)
     }
+}
+
+/// A screen's rectangle, from its top left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Screen {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Returns the point of `screens` that is nearest to `point`, or `None` where `point` is on one of
+/// them or there are none.
+pub fn confine(point: (f64, f64), screens: &[Screen]) -> Option<(f64, f64)> {
+    let distance = |(x, y): (f64, f64)| (x - point.0).hypot(y - point.1);
+    let nearest = screens
+        .iter()
+        .map(|screen| {
+            // The last point of a screen is one before its edge.
+            let clamp = |at: f64, start, length| f64::clamp(at, start, start + length - 1.0);
+            (
+                clamp(point.0, screen.x, screen.width),
+                clamp(point.1, screen.y, screen.height),
+            )
+        })
+        .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))?;
+    (distance(nearest) >= 1.0).then_some(nearest)
 }
 
 /// A key's press (`true`) or release on the keyboard, with its `SYN_REPORT`.
@@ -403,7 +452,8 @@ mod tests {
     const J: u16 = 0x26;
     const COMMAND: u16 = 0x37;
     const RIGHT_COMMAND: u16 = 0x36;
-    const ESCAPE: u16 = 0x35;
+    const CONTROL: u16 = 0x3b;
+    const OPTION: u16 = 0x3a;
     const WITH_COMMAND: u64 = 0x10_0008;
     const WITH_RIGHT_COMMAND: u64 = 0x10_0010;
 
@@ -487,24 +537,62 @@ mod tests {
         assert_eq!(sent(&events), [toggle.clone(), toggle, vec![]]);
     }
 
-    #[test]
-    fn the_chord_gives_the_mac_the_keyboard() {
-        let chord = 0x1c_0029;
+    /// Whether the guest still has the keyboard after `events`, with a button pressed after the
+    /// event `button`.
+    fn taken(events: &[(u16, bool, u64)], button: Option<usize>) -> bool {
         let mut keyboard = Keyboard::default();
         keyboard.take();
-        keyboard.key(J, true, chord);
-        let released = keyboard.key(ESCAPE, true, chord).expect("the guest's");
-        assert_eq!(
-            keys(&released),
-            [(29, false), (36, false), (56, false), (125, false)]
-        );
-        assert_eq!(keyboard.key(ESCAPE, false, chord), None);
-        assert_eq!(keyboard.key(J, true, 0), None);
-        keyboard.take();
-        assert_eq!(
-            keyboard.key(ESCAPE, true, 0).map(|e| keys(&e)),
-            Some(vec![(1, true)])
-        );
+        for (index, &(mac, down, flags)) in events.iter().enumerate() {
+            keyboard.key(mac, down, flags);
+            if button == Some(index) {
+                keyboard.button();
+            }
+        }
+        keyboard.taken()
+    }
+
+    #[test]
+    fn control_and_option_alone_give_the_mac_the_keyboard() {
+        let (control, option) = ((CONTROL, true, 0x4_0001), (OPTION, true, 0xc_0021));
+        let ups = [(CONTROL, false, 0x8_0020), (OPTION, false, 0)];
+        let alone = [control, option, ups[0], ups[1]];
+        assert!(!taken(&alone, None));
+        // The guest saw both keys go up.
+        assert_eq!(sent(&alone[..3]).concat().len(), 4);
+        // After a key that is over, too.
+        let after = [&[(J, true, 0), (J, false, 0)], &alone[..]].concat();
+        assert!(!taken(&after, None));
+
+        assert!(taken(&alone[..3], None));
+        assert!(taken(&alone, Some(1)));
+        let key = [(J, true, 0xc_0021), (J, false, 0xc_0021)];
+        let between = [&alone[..2], &key, &alone[2..]].concat();
+        assert!(taken(&between, None));
+        let command = (COMMAND, true, 0x1c_0029);
+        let with_command = [control, option, command, ups[0], ups[1]];
+        assert!(taken(&with_command, None));
+        assert!(taken(&[control, (CONTROL, false, 0)], None));
+    }
+
+    #[test]
+    fn the_pointer_stays_on_the_screens() {
+        let screen = |x, y, width, height| Screen {
+            x,
+            y,
+            width,
+            height,
+        };
+        let screens = [
+            screen(0.0, 0.0, 100.0, 50.0),
+            screen(100.0, 10.0, 200.0, 100.0),
+        ];
+        for on in [(0.0, 0.0), (99.9, 20.0), (299.5, 109.5)] {
+            assert_eq!(confine(on, &screens), None, "{on:?}");
+        }
+        assert_eq!(confine((50.0, -8.0), &screens), Some((50.0, 0.0)));
+        assert_eq!(confine((350.0, 200.0), &screens), Some((299.0, 109.0)));
+        assert_eq!(confine((40.0, 60.0), &screens), Some((40.0, 49.0)));
+        assert_eq!(confine((40.0, 60.0), &[]), None);
     }
 
     /// Two Mac keys that were one of the guest's would release each other, and the agent's keyboard

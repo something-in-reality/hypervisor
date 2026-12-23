@@ -1,27 +1,30 @@
-//! A guest as Virtualization.framework runs it, and the Mac's pasteboard. The crate is empty off
-//! macOS.
+//! What the hypervisor needs of macOS: a guest's machine, its displays, the app that shows them, and
+//! the pasteboard. The crate is empty off macOS.
 #![cfg(target_os = "macos")]
 
+mod app;
 pub mod custom;
 mod display;
 mod gpu;
 pub mod pasteboard;
 mod qos;
 
-pub use display::{Open, Screens, Unopened};
+pub use app::{App, alert, quit, run};
+pub use display::{Screens, Unopened};
+pub use gpu::Gpu;
 
 use std::fs;
 use std::io;
 use std::mem::ManuallyDrop;
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use block2::{DynBlock, RcBlock};
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use hypervisor_core::config::{Hardware, Host, ROSETTA_TAG};
+use hypervisor_core::config::{Hardware, Host};
 use hypervisor_core::protocol::{Battery, Power};
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, ProtocolObject};
@@ -38,9 +41,6 @@ use objc2_io_kit::{
 };
 use objc2_virtualization::*;
 
-mod notify;
-pub use notify::notify;
-
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// A Virtualization.framework error, with the operation that raised it.
@@ -52,33 +52,25 @@ pub enum Error {
     /// An operation on the file at `path` failed.
     #[error("`{path}`")]
     File {
-        path: std::path::PathBuf,
+        path: PathBuf,
         #[source]
         source: io::Error,
     },
 }
 
-/// The Mac's limits: `NSProcessInfo`'s processor count and physical memory,
-/// `VZVirtualMachineConfiguration.maximumAllowedMemorySize`, and whether nested virtualization is
-/// supported and Rosetta installed.
-#[expect(unsafe_code, reason = "class properties without preconditions")]
+/// What this Mac can give a guest.
+#[expect(unsafe_code, reason = "a class property without preconditions")]
 pub fn host() -> Host {
     let process = NSProcessInfo::processInfo();
     Host {
         cpus: process.processorCount(),
         memory: process.physicalMemory(),
         maximum_guest_memory: unsafe { VZVirtualMachineConfiguration::maximumAllowedMemorySize() },
-        nested_virtualization: unsafe {
-            VZGenericPlatformConfiguration::isNestedVirtualizationSupported()
-        },
-        rosetta: unsafe { VZLinuxRosettaDirectoryShare::availability() }
-            == VZLinuxRosettaAvailability::Installed,
     }
 }
 
-/// Asks macOS for the microphone when it has not decided yet, and returns at once. The prompt then
-/// comes now: at the guest's first capture, Virtualization.framework holds the stream's start
-/// until the prompt is answered, and the guest's sound device stops answering.
+/// Asks the user for the microphone, unless they have answered. A guest's first capture would wait
+/// for the answer, and its sound device with it.
 #[expect(
     unsafe_code,
     reason = "AVFoundation's media type constant and class methods; the block is copied by the call"
@@ -99,7 +91,7 @@ fn request_microphone() {
     }
 }
 
-/// The Mac's power source and internal battery, from IOKit's power sources.
+/// The Mac's power source and battery.
 #[expect(
     unsafe_code,
     reason = "IOKit power source calls given the snapshot and the sources it lists; the \
@@ -154,11 +146,16 @@ pub enum Stopped {
     Guest,
     /// The machine failed.
     Error(String),
-    /// The guest's kernel reset the GPU device (`devices::virtio_gpu::kernel`): it restarts, or
-    /// powers off. The framework restarts a guest in place, and after a kernel panic's restart a
-    /// guest was seen to hang in its firmware (2026-12-12): the machine is to be stopped, so the
-    /// next boot is a new machine's. The machine still runs.
-    Restarted,
+}
+
+/// The files of a guest that its machine uses.
+pub struct Files {
+    /// A raw disk image.
+    pub disk: PathBuf,
+    /// Made anew at each start.
+    pub efi_variables: PathBuf,
+    /// Made if it is missing.
+    pub machine_identifier: PathBuf,
 }
 
 /// A started machine. Every method blocks until Virtualization.framework has answered.
@@ -172,11 +169,8 @@ pub struct Machine {
 struct Objects {
     machine: Retained<VZVirtualMachine>,
     _delegate: Retained<Delegate>,
-    /// Keeps the Mac from idle sleep while the machine exists (`pmset -g assertions` lists
-    /// `PreventUserIdleSystemSleep`).
+    /// Keeps the Mac from idle sleep, and macOS from slowing the app down in the background.
     _awake: Retained<ProtocolObject<dyn NSObjectProtocol>>,
-    /// The GPU device, which its configuration's provider holds weakly.
-    _gpu: Retained<NSObject>,
 }
 
 /// A value that is only touched on the machine's serial queue.
@@ -241,48 +235,26 @@ mod delegate {
 use delegate::Delegate;
 
 impl Machine {
-    /// Builds the machine `hardware` describes (`configuration`) and boots it.
-    ///
-    /// The machine identifier is read from `machine_identifier`, created when missing.
-    /// `stopped` is called once, on the machine's queue, if the machine stops by itself, and with
-    /// `Stopped::Restarted`, from the GPU device's thread, each time the guest's kernel resets
-    /// that device. With an
-    /// input stream, macOS is asked for the microphone now (`request_microphone`).
-    ///
-    /// # Errors
-    ///
-    /// A configuration the framework refuses, a file it cannot use, or a start that fails;
-    /// nothing keeps running then.
+    /// Boots a machine. `stopped` is called once, if the machine stops by itself. The machine before
+    /// it is gone, and [`Gpu::clear`] was called since.
     #[expect(unsafe_code, reason = "VZVirtualMachine calls on its own queue")]
     pub fn start(
         hardware: &Hardware,
-        efi_variables: &Path,
-        machine_identifier: &Path,
+        files: &Files,
         serial: Serial,
-        screens: Screens,
+        gpu: &Gpu,
         stopped: impl Fn(Stopped) + Send + Sync + 'static,
     ) -> Result<Machine, Error> {
         if hardware.sound.input {
             request_microphone();
         }
-        let stopped: Arc<dyn Fn(Stopped) + Send + Sync> = Arc::new(stopped);
-        let (gpu, custom) = gpu(screens, {
-            let stopped = Arc::clone(&stopped);
-            move || stopped(Stopped::Restarted)
-        })?;
-        let configuration = configuration(
-            hardware,
-            efi_variables,
-            machine_identifier,
-            serial,
-            std::slice::from_ref(&custom),
-        )?;
-        let delegate = Delegate::new(stopped);
+        let configuration = configuration(hardware, files, serial, gpu)?;
+        let delegate = Delegate::new(Arc::new(stopped));
         let queue = DispatchQueue::new("hypervisor.machine", DispatchQueueAttr::SERIAL);
         let (sender, receiver) = mpsc::channel();
-        let parts = OnQueue((configuration, delegate, gpu, queue.clone()));
+        let parts = OnQueue((configuration, delegate, queue.clone()));
         queue.exec_async(move || {
-            let (configuration, delegate, gpu, queue) = parts.into_inner();
+            let (configuration, delegate, queue) = parts.into_inner();
             let machine = unsafe {
                 VZVirtualMachine::initWithConfiguration_queue(
                     VZVirtualMachine::alloc(),
@@ -292,14 +264,13 @@ impl Machine {
             };
             unsafe { machine.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
             let awake = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
-                NSActivityOptions::IdleSystemSleepDisabled,
+                NSActivityOptions::UserInitiated,
                 &NSString::from_str("a guest runs"),
             );
             let _ = sender.send(OnQueue(Objects {
                 machine,
                 _delegate: delegate,
                 _awake: awake,
-                _gpu: gpu,
             }));
         });
         let objects = receiver.recv().map_err(|_| unanswered("create"))?;
@@ -329,70 +300,6 @@ impl Machine {
     pub fn stop(&self) -> Result<(), Error> {
         self.complete("stop", |vm, handler| unsafe {
             vm.stopWithCompletionHandler(handler)
-        })
-    }
-
-    /// Sets the balloon's target: the memory the guest has, in bytes.
-    #[expect(unsafe_code, reason = "VZVirtualMachine device calls on its own queue")]
-    pub fn set_memory(&self, bytes: u64) {
-        self.dispatch(move |vm| {
-            let devices = unsafe { vm.memoryBalloonDevices() };
-            let balloon = devices.firstObject().and_then(|device| {
-                device
-                    .downcast::<VZVirtioTraditionalMemoryBalloonDevice>()
-                    .ok()
-            });
-            if let Some(balloon) = balloon {
-                unsafe { balloon.setTargetVirtualMachineMemorySize(bytes) };
-            }
-        });
-    }
-
-    /// Attaches the disk image at `image` to the USB controller as a mass storage device.
-    #[expect(
-        unsafe_code,
-        reason = "configuration objects built before use; VZUSBController calls on the machine's queue"
-    )]
-    pub fn attach(&self, image: &Path, read_only: bool) -> Result<UsbDisk, Error> {
-        let attachment = disk(image, read_only)?;
-        let device = unsafe {
-            let configuration = VZUSBMassStorageDeviceConfiguration::initWithAttachment(
-                VZUSBMassStorageDeviceConfiguration::alloc(),
-                &attachment,
-            );
-            VZUSBMassStorageDevice::initWithConfiguration(
-                VZUSBMassStorageDevice::alloc(),
-                &configuration,
-            )
-        };
-        let attached = OnQueue(device.clone());
-        self.complete("attach usb disk", move |vm, handler| {
-            let device = attached.into_inner();
-            if let Some(controller) = unsafe { vm.usbControllers() }.firstObject() {
-                unsafe {
-                    controller
-                        .attachDevice_completionHandler(ProtocolObject::from_ref(&*device), handler)
-                }
-            }
-        })?;
-        Ok(UsbDisk {
-            device: ManuallyDrop::new(OnQueue(device)),
-            queue: self.queue.clone(),
-        })
-    }
-
-    /// Detaches a disk `attach` attached.
-    #[expect(unsafe_code, reason = "VZUSBController calls on the machine's queue")]
-    pub fn detach(&self, disk: UsbDisk) -> Result<(), Error> {
-        let device = OnQueue(disk.device.0.clone());
-        self.complete("detach usb disk", move |vm, handler| {
-            let device = device.into_inner();
-            if let Some(controller) = unsafe { vm.usbControllers() }.firstObject() {
-                unsafe {
-                    controller
-                        .detachDevice_completionHandler(ProtocolObject::from_ref(&*device), handler)
-                }
-            }
         })
     }
 
@@ -532,21 +439,6 @@ impl Drop for Connection {
     }
 }
 
-/// A disk image attached as a USB mass storage device. Dropping it leaves it attached.
-pub struct UsbDisk {
-    queue: DispatchRetained<DispatchQueue>,
-    /// Released on `queue` when dropped.
-    device: ManuallyDrop<OnQueue<Retained<VZUSBMassStorageDevice>>>,
-}
-
-impl Drop for UsbDisk {
-    #[expect(unsafe_code, reason = "`device` is not used after this")]
-    fn drop(&mut self) {
-        let device = unsafe { ManuallyDrop::take(&mut self.device) };
-        self.queue.exec_async(move || drop(device));
-    }
-}
-
 impl Drop for Machine {
     #[expect(unsafe_code, reason = "`objects` is not used after this")]
     fn drop(&mut self) {
@@ -555,21 +447,15 @@ impl Drop for Machine {
     }
 }
 
-/// The machine's configuration, validated: the EFI boot loader, virtio-blk on the disk, a USB
-/// controller for `Machine::attach`, NAT under the derived MAC, the serial console, entropy, the
-/// memory balloon, the custom devices, vsock, one virtio-fs device per share and one for
-/// Rosetta, and the sound streams. The EFI variable store is created anew.
 #[expect(
     unsafe_code,
-    reason = "configuration objects built on one thread before any machine uses them; the \
-              framework's setters have no preconditions beyond their types"
+    reason = "setters without preconditions beyond their types"
 )]
 fn configuration(
     hardware: &Hardware,
-    efi_variables: &Path,
-    machine_identifier: &Path,
+    files: &Files,
     serial: Serial,
-    custom: &[Retained<custom::VZCustomVirtioDeviceConfiguration>],
+    gpu: &Gpu,
 ) -> Result<Retained<VZVirtualMachineConfiguration>, Error> {
     let configuration = unsafe { VZVirtualMachineConfiguration::new() };
     unsafe {
@@ -577,12 +463,14 @@ fn configuration(
         configuration.setMemorySize(hardware.memory);
 
         let platform = VZGenericPlatformConfiguration::new();
-        let identifier = identifier(machine_identifier)?;
+        let identifier = identifier(&files.machine_identifier)?;
         platform.setMachineIdentifier(&identifier);
-        platform.setNestedVirtualizationEnabled(hardware.nested_virtualization);
+        platform.setNestedVirtualizationEnabled(
+            VZGenericPlatformConfiguration::isNestedVirtualizationSupported(),
+        );
         configuration.setPlatform(&platform);
 
-        let store_url = url(efi_variables)?;
+        let store_url = url(&files.efi_variables)?;
         let store = VZEFIVariableStore::initCreatingVariableStoreAtURL_options_error(
             VZEFIVariableStore::alloc(),
             &store_url,
@@ -595,12 +483,9 @@ fn configuration(
 
         let block = VZVirtioBlockDeviceConfiguration::initWithAttachment(
             VZVirtioBlockDeviceConfiguration::alloc(),
-            &disk(&hardware.disk, false)?.into_super(),
+            &disk(&files.disk)?.into_super(),
         );
         configuration.setStorageDevices(&NSArray::from_retained_slice(&[block.into_super()]));
-        configuration.setUsbControllers(&NSArray::from_retained_slice(&[
-            VZXHCIControllerConfiguration::new().into_super(),
-        ]));
 
         let address = hardware.mac;
         let mac = VZMACAddress::initWithString(
@@ -629,53 +514,13 @@ fn configuration(
         configuration.setEntropyDevices(&NSArray::from_retained_slice(&[
             VZVirtioEntropyDeviceConfiguration::new().into_super(),
         ]));
-        configuration.setMemoryBalloonDevices(&NSArray::from_retained_slice(&[
-            VZVirtioTraditionalMemoryBalloonDeviceConfiguration::new().into_super(),
-        ]));
-        if !custom.is_empty() {
-            custom::VZVirtualMachineConfigurationMacOS27::setCustomVirtioDevices(
-                &*configuration,
-                &NSArray::from_retained_slice(custom),
-            );
-        }
+        custom::VZVirtualMachineConfigurationMacOS27::setCustomVirtioDevices(
+            &*configuration,
+            &NSArray::from_retained_slice(&[gpu.configuration()]),
+        );
         configuration.setSocketDevices(&NSArray::from_retained_slice(&[
             VZVirtioSocketDeviceConfiguration::new().into_super(),
         ]));
-
-        let mut shares = hardware
-            .shares
-            .iter()
-            .map(|share| {
-                let path = directory_url(&share.path)?;
-                let directory = VZSharedDirectory::initWithURL_readOnly(
-                    VZSharedDirectory::alloc(),
-                    &path,
-                    share.read_only,
-                );
-                let single = VZSingleDirectoryShare::initWithDirectory(
-                    VZSingleDirectoryShare::alloc(),
-                    &directory,
-                );
-                let device = VZVirtioFileSystemDeviceConfiguration::initWithTag(
-                    VZVirtioFileSystemDeviceConfiguration::alloc(),
-                    &NSString::from_str(&share.tag()),
-                );
-                device.setShare(Some(&single));
-                Ok(device.into_super())
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        if hardware.rosetta {
-            let rosetta =
-                VZLinuxRosettaDirectoryShare::initWithError(VZLinuxRosettaDirectoryShare::alloc())
-                    .map_err(|error| framework("rosetta", &error))?;
-            let device = VZVirtioFileSystemDeviceConfiguration::initWithTag(
-                VZVirtioFileSystemDeviceConfiguration::alloc(),
-                &NSString::from_str(ROSETTA_TAG),
-            );
-            device.setShare(Some(&rosetta));
-            shares.push(device.into_super());
-        }
-        configuration.setDirectorySharingDevices(&NSArray::from_retained_slice(&shares));
 
         let mut streams = Vec::new();
         if hardware.sound.output {
@@ -701,52 +546,24 @@ fn configuration(
     Ok(configuration)
 }
 
-/// A custom device's implementation, and its configuration.
-type CustomDevice = (
-    Retained<NSObject>,
-    Retained<custom::VZCustomVirtioDeviceConfiguration>,
-);
-
-/// The GPU device presenting into `screens`, and its configuration; `restarted` is called when
-/// the guest's kernel resets it.
-fn gpu(screens: Screens, restarted: impl Fn() + Send + 'static) -> Result<CustomDevice, Error> {
-    let device = gpu::GpuDevice::new(screens, restarted)?;
-    let configuration = device.configuration();
-    Ok((device.into_super(), configuration))
-}
-
-/// Runs `body` on a new thread while the main thread runs the app that shows the guest's
-/// displays, and returns what `body` returns.
-pub fn display<T: Send + 'static>(
-    guest: &str,
-    body: impl FnOnce(Screens) -> T + Send + 'static,
-) -> T {
-    display::run(guest, body)
-}
-
-/// Whether this is a scratch app, bundle identifier `local.hypervisor.scratch`: a test build,
-/// whose guests take nothing of the owner's session. Their windows open on the built-in panel
-/// without activating the app, the keys macOS keeps stay with it, they have no clipboard, and
-/// their notifications are logged, not shown.
+/// Whether this is a test build, bundle identifier `local.hypervisor.scratch`. It takes nothing of
+/// the user's session: its windows open without the focus, it takes no keys from macOS, and its
+/// guests have no clipboard.
 pub fn scratch() -> bool {
     NSBundle::mainBundle()
         .bundleIdentifier()
         .is_some_and(|identifier| identifier.to_string() == "local.hypervisor.scratch")
 }
 
-/// A disk image's attachment: caching `cached` (the Mac's page cache holds the image's data) and
-/// synchronization `full` (a guest flush reaches the Mac's permanent storage).
+/// A disk image, in the Mac's page cache; a flush of the guest's reaches the Mac's storage.
 #[expect(unsafe_code, reason = "an initialiser without preconditions")]
-fn disk(
-    path: &Path,
-    read_only: bool,
-) -> Result<Retained<VZDiskImageStorageDeviceAttachment>, Error> {
+fn disk(path: &Path) -> Result<Retained<VZDiskImageStorageDeviceAttachment>, Error> {
     let url = url(path)?;
     unsafe {
         VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_cachingMode_synchronizationMode_error(
             VZDiskImageStorageDeviceAttachment::alloc(),
             &url,
-            read_only,
+            false,
             VZDiskImageCachingMode::Cached,
             VZDiskImageSynchronizationMode::Full,
         )
@@ -754,7 +571,7 @@ fn disk(
     .map_err(|error| framework("disk", &error))
 }
 
-/// The machine identifier stored at `path`, created and stored when the file is missing.
+/// The machine identifier at `path`, which is made if it is missing.
 #[expect(
     unsafe_code,
     reason = "VZGenericMachineIdentifier initialisers without preconditions"
@@ -797,10 +614,6 @@ fn handle(fd: OwnedFd) -> Retained<NSFileHandle> {
 
 fn url(path: &Path) -> Result<Retained<NSURL>, Error> {
     NSURL::from_file_path(path).ok_or_else(|| not_a_path(path))
-}
-
-fn directory_url(path: &Path) -> Result<Retained<NSURL>, Error> {
-    NSURL::from_directory_path(path).ok_or_else(|| not_a_path(path))
 }
 
 fn not_a_path(path: &Path) -> Error {

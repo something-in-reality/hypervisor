@@ -1,5 +1,5 @@
-//! What the hypervisor decides without touching macOS: a guest's configuration and what derives
-//! from it, the plan of a change, the balloon's target, and the messages the agents exchange.
+//! What the hypervisor decides without touching macOS: a guest's configuration, its keyboard and
+//! pointer, its displays, and the messages that the hypervisor and the guest's agents exchange.
 
 use std::error::Error;
 
@@ -7,11 +7,7 @@ pub mod clipboard;
 pub mod config;
 pub mod display;
 pub mod input;
-pub mod memory;
-pub mod plan;
 pub mod protocol;
-#[cfg(test)]
-mod strategy;
 
 /// An error's message and its sources', joined with `: `, as the binaries print an error.
 pub fn chain(error: &dyn Error) -> String {

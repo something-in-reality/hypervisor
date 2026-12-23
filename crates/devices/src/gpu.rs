@@ -382,6 +382,8 @@ pub struct Gpu<R, P: Pixels = Vec<u8>> {
     paced: bool,
     /// The features the driver accepted, 0 before it has and after a reset.
     features: u64,
+    /// Whether the guest's kernel has let go of the device.
+    left: bool,
 }
 
 /// The host's page size: the alignment of blob sizes and offsets in the host-visible region.
@@ -410,13 +412,16 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
             cursor: Box::new(cursor),
             paced: false,
             features: 0,
+            left: false,
         }
     }
 
-    /// The driver accepted `features`, the feature bits it negotiated.
-    pub fn negotiated(&mut self, features: u64) {
+    /// The driver accepted `features`. Returns whether the guest restarts: its firmware takes the
+    /// device that its kernel had.
+    pub fn negotiated(&mut self, features: u64) -> bool {
         self.paced = features & 1 << F_FLUSH_REFRESH != 0;
         self.features = features;
+        std::mem::take(&mut self.left) && !crate::virtio_gpu::kernel(features)
     }
 
     /// The blobs mapped in the host-visible region: each one's offset and size.
@@ -430,12 +435,9 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
     /// The driver reset the device: every context and resource is destroyed and no scanout shows
     /// one, as before the driver's first request, and no feature is negotiated. What `mapped`
     /// lists is unmapped first.
-    ///
-    /// Returns whether the driver that reset it was the guest's kernel (`virtio_gpu::kernel`):
-    /// the guest restarts or powers off.
-    pub fn reset(&mut self) -> bool {
+    pub fn reset(&mut self) {
         self.paced = false;
-        let kernel = crate::virtio_gpu::kernel(std::mem::take(&mut self.features));
+        self.left |= crate::virtio_gpu::kernel(std::mem::take(&mut self.features));
         for ctx_id in std::mem::take(&mut self.contexts) {
             let _ = self.renderer.destroy_context(ctx_id);
         }
@@ -444,7 +446,12 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
         }
         self.images.clear();
         self.scanouts.fill(Scanout::None);
-        kernel
+    }
+
+    /// The machine is gone: the next driver is another machine's.
+    pub fn unplugged(&mut self) {
+        self.reset();
+        self.left = false;
     }
 
     /// Plugs a display of mode `display` into scanout `index`, sets the mode of the one there,
@@ -1346,19 +1353,23 @@ mod tests {
         assert!(!gpu.paced);
     }
 
-    /// The firmware's driver accepts no device feature, so its reset (the hand-over to the
-    /// kernel) is not the guest's; the kernel's is, once, until a driver accepts features again.
     #[test]
-    fn a_reset_by_the_kernel_is_the_guest_restarting() {
+    fn the_guest_restarts_when_its_firmware_follows_its_kernel() {
+        const FIRMWARE: u64 = 0x1_0000_0000;
+        const KERNEL: u64 = 0x5_3000_001b;
         let (mut gpu, _) = device(Recorded::default());
-        assert!(!gpu.reset(), "no driver has accepted features");
-        gpu.negotiated(0x1_0000_0000);
-        assert!(!gpu.reset(), "the firmware's");
-        gpu.negotiated(0x5_3000_001b);
-        assert!(gpu.reset(), "the kernel's");
-        assert!(!gpu.reset(), "a reset after a reset");
-        gpu.negotiated(1 << F_FLUSH_REFRESH);
-        assert!(gpu.reset(), "a patched kernel's");
+        let mut boots = |drivers: &[u64]| {
+            drivers.iter().fold(false, |_, &driver| {
+                gpu.reset();
+                gpu.negotiated(driver)
+            })
+        };
+        assert!(!boots(&[FIRMWARE, KERNEL]), "a boot");
+        assert!(!boots(&[KERNEL]), "a kernel after a kernel: kexec");
+        assert!(boots(&[FIRMWARE]), "a restart");
+        assert!(!boots(&[KERNEL]));
+        gpu.unplugged();
+        assert!(!gpu.negotiated(FIRMWARE), "another machine");
     }
 
     #[test]

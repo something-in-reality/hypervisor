@@ -18,22 +18,7 @@ pub enum ToGuest {
     Power(Power),
     /// Writes the guest's dirty data to its disks (`sync(2)`), before its power is cut.
     Sync,
-    /// Asks for the notifications posted in the guest since the last ask.
-    Notifications,
 }
-
-/// A notification posted in the guest through `org.freedesktop.Notifications`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Notification {
-    /// The posting application's name.
-    pub app: String,
-    pub summary: String,
-    pub body: String,
-}
-
-/// The directory in the guest where the notification server leaves each notification, one JSON
-/// file each, for the agent to collect.
-pub const NOTIFICATIONS: &str = "/run/hypervisor/notifications";
 
 /// The Mac's power source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +66,6 @@ impl Battery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToHost {
-    Notifications(Vec<Notification>),
     /// The request was carried out.
     Done,
     Error {
@@ -178,7 +162,6 @@ mod tests {
         };
         for (message, line) in [
             (ToGuest::Sync, r#""sync""#),
-            (ToGuest::Notifications, r#""notifications""#),
             (
                 ToGuest::Clock {
                     realtime_ns: 1_764_720_000_000_000_000,
@@ -193,11 +176,6 @@ mod tests {
             assert_eq!(serde_json::to_string(&message).unwrap(), line);
             assert_eq!(serde_json::from_str::<ToGuest>(line).unwrap(), message);
         }
-        let notification = Notification {
-            app: "mail".into(),
-            summary: "1 new".into(),
-            body: String::new(),
-        };
         for (message, line) in [
             (ToHost::Done, r#""done""#.to_owned()),
             (
@@ -205,10 +183,6 @@ mod tests {
                     message: "no".into(),
                 },
                 r#"{"error":{"message":"no"}}"#.to_owned(),
-            ),
-            (
-                ToHost::Notifications(vec![notification]),
-                r#"{"notifications":[{"app":"mail","summary":"1 new","body":""}]}"#.to_owned(),
             ),
         ] {
             assert_eq!(serde_json::to_string(&message).unwrap(), line);

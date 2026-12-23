@@ -1,6 +1,6 @@
 //! `gputest`: checks of the GPU path (guest app, Mesa, Venus, virglrenderer, KosmicKrisp, Metal,
 //! the device and the presenter) in a test guest on the Mac with an offscreen display, printed as
-//! one table. It runs on dev and reaches the Mac and `build` with `locket ssh`.
+//! one table. It runs on Linux and reaches the Mac with `locket run`.
 //!
 //! The guest runs a clone of a `gputest-image` ([`image`]) under a scratch app on the Mac
 //! ([`session`]); see CLAUDE.md, "GPU tests".
@@ -63,13 +63,12 @@ enum Command {
 /// What runs the checks.
 #[derive(clap::Args)]
 struct Target {
-    /// The guest image: a flake output (default: this tree's `#gputest-image`) or an image's
-    /// store path on `build`.
+    /// The guest image: a flake output (default: this tree's `#gputest-image`) or an image's store path.
     #[arg(long)]
     image: Option<String>,
-    /// The scratch app on the Mac that runs the guest.
-    #[arg(long, default_value = "/tmp/gt/Hypervisor.app")]
-    app: String,
+    /// The scratch app on the Mac that runs the guest (default: built from `--rev`).
+    #[arg(long)]
+    app: Option<String>,
     /// `VAR=value` for the hypervisor on the Mac and the render server it starts: a variant of
     /// the Mac's driver, such as `VK_DRIVER_FILES=<another KosmicKrisp's ICD file>`.
     #[arg(long, value_parser = host_env)]
@@ -83,8 +82,7 @@ struct Target {
     /// mode.
     #[arg(long)]
     window: bool,
-    /// The commit whose native programs run on the Mac, on a branch of dev's repository
-    /// (default: this tree's HEAD).
+    /// The commit whose app and native programs run on the Mac (default: this tree's HEAD).
     #[arg(long)]
     rev: Option<String>,
 }
@@ -267,23 +265,15 @@ fn session(
         .image
         .clone()
         .unwrap_or_else(|| format!("{}#gputest-image", tree.display()));
-    let image = image::place(&installable)
-        .map_err(|error| eprintln!("gputest: image: {}", chain(&error)))
-        .ok()?;
+    let failed = |error: session::Error| eprintln!("gputest: {}", chain(&error));
+    let rev = target.rev.clone().map_or_else(|| head(&tree), Ok);
+    let rev = rev.map_err(failed).ok()?;
+    session::send(&tree, &rev).map_err(failed).ok()?;
+    let app = target.app.clone().map_or_else(session::build_app, Ok);
+    let app = app.map_err(failed).ok()?;
+    let image = image::place(&installable).map_err(failed).ok()?;
     let placed = began.elapsed().as_secs_f64();
-    let mut rows = match native {
-        [] => Vec::new(),
-        _ => match target.rev.clone().map_or_else(|| head(&tree), Ok) {
-            Ok(rev) => native.iter().map(|check| natively(check, &rev)).collect(),
-            Err(error) => vec![Row {
-                check: "native".into(),
-                verdict: Verdict::Error,
-                seconds: None,
-                detail: chain(&error),
-                speed: None,
-            }],
-        },
-    };
+    let mut rows: Vec<Row> = native.iter().map(|check| natively(check, &rev)).collect();
     let up = Instant::now();
     // Offscreen in the default mode, unless the run asks for a window or a mode of its own.
     let screen = (!target.window
@@ -293,9 +283,7 @@ fn session(
             .any(|var| var.starts_with("HYPERVISOR_TEST_SCREEN=")))
     .then(|| "HYPERVISOR_TEST_SCREEN=offscreen".to_owned());
     let host_env: Vec<String> = screen.into_iter().chain(target.host_env.clone()).collect();
-    let guest = Guest::up(&image, &target.app, &host_env)
-        .map_err(|error| eprintln!("gputest: {}", chain(&error)))
-        .ok()?;
+    let guest = Guest::up(&image, &app, &host_env).map_err(failed).ok()?;
     rows.extend(match prepare(&guest) {
         Ok(()) => checks(&guest),
         Err(error) => vec![Row {
@@ -321,7 +309,7 @@ fn session(
     let boot = boot.map_or("guest was up".into(), |boot| format!("boot {boot:.1} s"));
     let checks: f64 = rows.iter().filter_map(|row| row.seconds).sum();
     println!(
-        "image {placed:.1} s, {boot}, checks {checks:.1} s (target 90 s), guest up to stopped {:.1} s, all {:.1} s",
+        "image and app {placed:.1} s, {boot}, checks {checks:.1} s (target 90 s), guest up to stopped {:.1} s, all {:.1} s",
         up.elapsed().as_secs_f64(),
         began.elapsed().as_secs_f64()
     );
@@ -346,7 +334,7 @@ fn natively(check: &str, rev: &str) -> Row {
         check
     };
     let at = &rev[..rev.len().min(9)];
-    let (verdict, detail, speed) = match session::native(rev, package, 120) {
+    let (verdict, detail, speed) = match session::native(package, 120) {
         Err(error) => (Verdict::Error, chain(&error), None),
         Ok((output, exited)) => {
             let lines: Vec<&str> = output.lines().map(str::trim).collect();

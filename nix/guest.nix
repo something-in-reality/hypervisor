@@ -79,9 +79,7 @@ in
 
   config = lib.mkMerge [
     {
-      # The vsock transport's driver, loaded before the system's sockets start. virtiofs and
-      # virtio-snd load from the root by their modalias; the balloon's driver is built into the
-      # kernel.
+      # The vsock transport's driver, loaded before the system's sockets start.
       boot.initrd.availableKernelModules = [ "vmw_vsock_virtio_transport" ];
 
       # systemd-boot starts the default entry at once; a key held at start shows the menu.
@@ -93,8 +91,8 @@ in
 
       # A stop from the Mac is the ACPI power button (PNP0C0C, signalled through the PL061 GPIO
       # ARMH0061): logind powers off on it even when a session holds an inhibitor. The hypervisor
-      # waits up to 45 s for the power-off, within launchd's 60 s before SIGKILL, so no unit may
-      # hold the shutdown longer than 15 s, nor a user's manager longer than 20 s.
+      # waits up to 45 s for the power-off, so no unit may hold the shutdown longer than 15 s, nor a
+      # user's manager longer than 20 s.
       services.logind.settings.Login = {
         HandlePowerKey = lib.mkDefault "poweroff";
         PowerKeyIgnoreInhibited = lib.mkDefault true;
@@ -164,28 +162,7 @@ in
         };
       };
 
-      # The notification server on each user's session bus: `hypervisor-agent notifications`
-      # owns `org.freedesktop.Notifications` (D-Bus activated) and leaves each notification in
-      # /run/hypervisor/notifications, where the agent collects it for the Mac.
-      systemd.tmpfiles.rules = [ "d /run/hypervisor/notifications 1733 root root -" ];
-      services.dbus.packages = [
-        (pkgs.writeTextDir "share/dbus-1/services/org.freedesktop.Notifications.service" ''
-          [D-BUS Service]
-          Name=org.freedesktop.Notifications
-          Exec=${lib.getExe agent} notifications
-          SystemdService=hypervisor-notifications.service
-        '')
-      ];
-      systemd.user.services.hypervisor-notifications = {
-        description = "Notifications shown on the Mac";
-        serviceConfig = {
-          Type = "dbus";
-          BusName = "org.freedesktop.Notifications";
-          ExecStart = "${lib.getExe agent} notifications";
-        };
-      };
-
-      # Rosetta, when the hypervisor shares it (`--rosetta`): the runtime mounted at
+      # Rosetta, when the hypervisor shares it (`rosetta`): the runtime mounted at
       # /run/rosetta and registered with binfmt_misc, which is mounted first when no other entry
       # has mounted it. Without the share the unit is skipped.
       systemd.services.hypervisor-rosetta = {

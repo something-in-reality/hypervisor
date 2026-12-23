@@ -1,156 +1,177 @@
-//! The hypervisor's directory, `~/.hypervisor` (`config::root`): a directory per guest, `<name>/`,
-//! with its definition, disk and the rest of its files. A guest is defined when its directory holds
-//! `config.toml`, and runs when its control socket answers.
+//! The guests of `~/.hypervisor`. A guest is a directory there that holds a `config.toml`.
 
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io;
+use std::path::PathBuf;
+use std::time::SystemTime;
 
 use hypervisor_core::config::{self, Config};
-use hypervisor_core::memory::Peer;
-use hypervisor_core::plan::Running;
 
-use crate::{Error, control, file};
+use crate::{Error, file};
 
-/// The user's hypervisor: its directory and the user's home.
+/// The guests of this user.
 #[derive(Clone)]
 pub struct Store {
-    /// `$HYPERVISOR_HOME`, else `<home>/.hypervisor`.
-    pub root: PathBuf,
-    /// The user's home, where a guest's home is mounted.
+    /// `$HYPERVISOR_HOME`, or `~/.hypervisor`.
+    pub directory: PathBuf,
+    /// The user's home directory.
     pub home: PathBuf,
 }
 
 impl Store {
-    /// The store of the user this process runs as.
+    /// Opens the store, and makes its directory if there is none.
     pub fn open() -> Result<Store, Error> {
         let home = std::env::home_dir().ok_or(Error::Home)?;
-        let root = std::env::var_os(config::ROOT_VARIABLE)
-            .filter(|root| !root.is_empty())
-            .map(PathBuf::from);
-        Ok(Store {
-            root: config::root(&home, root),
-            home,
-        })
+        let directory = std::env::var_os("HYPERVISOR_HOME")
+            .filter(|directory| !directory.is_empty())
+            .map_or_else(|| home.join(".hypervisor"), PathBuf::from);
+        fs::create_dir_all(&directory).map_err(file(&directory))?;
+        Ok(Store { directory, home })
     }
 
-    /// The directory of the guest `name`.
-    pub fn directory(&self, name: &str) -> PathBuf {
-        self.root.join(name)
+    #[cfg(test)]
+    pub fn at(directory: &std::path::Path) -> Store {
+        Store {
+            directory: directory.to_owned(),
+            home: "/Users/a".into(),
+        }
     }
 
-    /// The control socket of the guest `name`.
-    pub fn socket(&self, name: &str) -> PathBuf {
-        config::socket(&self.directory(name))
+    /// Every guest, by name.
+    pub fn guests(&self) -> Vec<Guest> {
+        let entries = fs::read_dir(&self.directory).into_iter().flatten();
+        let names = entries.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
+        let mut guests: Vec<Guest> = names.filter_map(|name| self.guest(&name).ok()).collect();
+        guests.sort_by(|a, b| a.name.cmp(&b.name));
+        guests
     }
 
-    /// Whether the guest `name` is defined.
-    pub fn defines(&self, name: &str) -> bool {
-        self.directory(name).join(config::DEFINITION).exists()
-    }
-
-    /// The definition of the guest `name`.
-    pub fn read(&self, name: &str) -> Result<Config, Error> {
+    /// The guest `name`.
+    pub fn guest(&self, name: &str) -> Result<Guest, Error> {
         config::name(name)?;
-        let directory = self.directory(name);
-        let path = directory.join(config::DEFINITION);
-        let text = std::fs::read_to_string(&path).map_err(file(&path))?;
-        Ok(Config::parse(name, &directory, &text)?)
-    }
-
-    /// The defined guests, by name, sorted: each directory with a valid guest name that holds a
-    /// definition.
-    pub fn guests(&self) -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir(&self.root) else {
-            return Vec::new();
+        let guest = Guest {
+            name: name.to_owned(),
+            directory: self.directory.join(name),
         };
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| config::name(name).is_ok() && self.defines(name))
-            .collect();
-        names.sort();
-        names
+        match guest.config().exists() {
+            true => Ok(guest),
+            false => Err(Error::Undefined(name.to_owned())),
+        }
     }
 
-    /// The running guest `name`, as its hypervisor answers; `None` when it does not run.
-    pub fn running(&self, name: &str) -> Option<Running> {
-        control::state(&self.socket(name))
-    }
-
-    /// Every running guest but `name`, with the memory it holds.
-    pub fn peers(&self, name: &str) -> Vec<Peer> {
-        self.guests()
-            .into_iter()
-            .filter(|peer| peer != name)
-            .filter_map(|peer| {
-                let running = self.running(&peer)?;
-                Some(Peer {
-                    name: peer,
-                    memory: running.memory,
-                })
-            })
-            .collect()
+    /// The guest that ran last, or the first by name if none has.
+    pub fn last(&self) -> Option<Guest> {
+        let ran = |guest: &Guest| {
+            fs::metadata(guest.log())
+                .and_then(|log| log.modified())
+                .ok()
+        };
+        let guests = self.guests().into_iter().rev();
+        guests.max_by_key(|guest| ran(guest).unwrap_or(SystemTime::UNIX_EPOCH))
     }
 }
 
-/// Writes `text` to `path` through a file beside it renamed over it, so a reader sees the old
-/// text or the new.
-pub fn replace(path: &Path, text: &str) -> Result<(), Error> {
-    let part = path.with_extension("part");
-    std::fs::write(&part, text)
-        .and_then(|()| std::fs::rename(&part, path))
-        .map_err(file(path))
+/// A guest's files.
+#[derive(Clone, Debug)]
+pub struct Guest {
+    pub name: String,
+    directory: PathBuf,
+}
+
+impl Guest {
+    pub fn config(&self) -> PathBuf {
+        self.directory.join("config.toml")
+    }
+
+    pub fn disk(&self) -> PathBuf {
+        self.directory.join("disk.raw")
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.directory.join("control.sock")
+    }
+
+    /// What the guest's process says.
+    pub fn log(&self) -> PathBuf {
+        self.directory.join("hypervisor.log")
+    }
+
+    pub fn console_log(&self) -> PathBuf {
+        self.directory.join("console.log")
+    }
+
+    pub fn efi_variables(&self) -> PathBuf {
+        self.directory.join("efi-variables")
+    }
+
+    pub fn machine_identifier(&self) -> PathBuf {
+        self.directory.join("machine-identifier")
+    }
+
+    /// The lock on the guest's directory, which the process that runs the guest holds; `None` while
+    /// another process has it.
+    pub fn lock(&self) -> Result<Option<File>, Error> {
+        let directory = File::open(&self.directory).map_err(file(&self.directory))?;
+        match directory.try_lock() {
+            Ok(()) => Ok(Some(directory)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(file(&self.directory)(error)),
+        }
+    }
+
+    /// Reads the guest's file.
+    pub fn read(&self) -> Result<Config, Error> {
+        let path = self.config();
+        let text = fs::read_to_string(&path).map_err(file(&path))?;
+        Ok(Config::parse(&text)?)
+    }
+
+    /// Whether the guest's file was written after `time`.
+    pub fn changed_since(&self, time: SystemTime) -> io::Result<bool> {
+        Ok(fs::metadata(self.config())?.modified()? > time)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
-    fn at(root: &Path) -> Store {
-        Store {
-            root: root.to_owned(),
-            home: "/Users/dyl".into(),
-        }
-    }
-
     #[test]
-    fn a_guest_is_a_directory_with_its_definition() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = at(dir.path());
-        for (entry, definition) in [
+    fn a_guest_is_a_directory_with_a_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::at(directory.path());
+        assert!(store.last().is_none());
+        for (entry, defined) in [
             ("vm", true),
             ("dev", true),
             ("empty", false),
             ("Bad", true),
             ("identity.pem", false),
         ] {
-            std::fs::create_dir(dir.path().join(entry)).unwrap();
-            if definition {
-                std::fs::write(dir.path().join(entry).join("config.toml"), "").unwrap();
+            fs::create_dir(directory.path().join(entry)).unwrap();
+            if defined {
+                fs::write(directory.path().join(entry).join("config.toml"), "").unwrap();
             }
         }
-        std::fs::write(dir.path().join("loose.toml"), "").unwrap();
-        assert_eq!(store.guests(), ["dev", "vm"]);
-        assert!(store.defines("vm") && !store.defines("empty"));
-        let vm = store.read("vm").unwrap();
-        assert_eq!(vm.directory, dir.path().join("vm"));
-        assert_eq!(vm.control_socket(), store.socket("vm"));
-        assert!(matches!(store.read("empty"), Err(Error::File { .. })));
-        assert!(matches!(store.read("../vm"), Err(Error::Config(_))));
-        assert_eq!(store.peers("vm"), []);
-        assert!(store.running("vm").is_none());
-        assert_eq!(at(&dir.path().join("none")).guests(), Vec::<String>::new());
-    }
+        let names: Vec<_> = store.guests().into_iter().map(|guest| guest.name).collect();
+        assert_eq!(names, ["dev", "vm"]);
+        assert!(matches!(store.guest("empty"), Err(Error::Undefined(_))));
+        assert!(matches!(store.guest("../vm"), Err(Error::Config(_))));
 
-    #[test]
-    fn a_replaced_file_has_the_new_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        replace(&path, "memory = \"8GiB\"\n").unwrap();
-        replace(&path, "memory = \"4GiB\"\n").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "memory = \"4GiB\"\n"
-        );
-        assert!(!dir.path().join("config.part").exists());
+        assert_eq!(store.last().unwrap().name, "dev");
+        let vm = store.guest("vm").unwrap();
+        fs::write(vm.log(), "").unwrap();
+        assert_eq!(store.last().unwrap().name, "vm");
+
+        let lock = vm.lock().unwrap();
+        assert!(lock.is_some() && vm.lock().unwrap().is_none());
+        drop(lock);
+        assert!(vm.lock().unwrap().is_some());
+
+        let written = fs::metadata(vm.config()).unwrap().modified().unwrap();
+        assert!(!vm.changed_since(written).unwrap());
+        assert!(vm.changed_since(written - Duration::from_secs(1)).unwrap());
     }
 }

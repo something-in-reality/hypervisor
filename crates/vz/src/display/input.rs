@@ -1,8 +1,10 @@
 //! A display's view: the keyboard and the pointer for the guest's input devices, and the guest's
 //! pointer image as the Mac's cursor over it.
 //!
-//! The guest has the keyboard (`core::input::Keyboard`) while one of its windows is key, until its
-//! chord gives it back; a click in the window takes it again.
+//! The guest has the keyboard ([`Keyboard`]) while one of its windows is key, until Control and Option
+//! give it back; a click in the window takes it again. In full screen it has the pointer with it.
+//!
+//! [`Keyboard`]: hypervisor_core::input::Keyboard
 
 use std::cell::{OnceCell, RefCell};
 use std::ffi::c_void;
@@ -10,7 +12,7 @@ use std::ptr::NonNull;
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
-use hypervisor_core::input::Pointer;
+use hypervisor_core::input::{Pointer, confine};
 use hypervisor_core::protocol::InputEvent;
 use hypervisor_devices::gpu::{CURSOR, Cursor};
 use objc2::rc::Retained;
@@ -25,10 +27,11 @@ use objc2_core_foundation::{
     CFData, CFMachPort, CFRetained, CFRunLoop, CGPoint, CGRect, CGSize, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
-    CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGEvent, CGEventField,
-    CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy,
-    CGEventType, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGPreflightPostEventAccess,
-    CGRequestPostEventAccess, kCGColorSpaceSRGB,
+    CGAssociateMouseAndMouseCursorPosition, CGBitmapInfo, CGColorRenderingIntent, CGColorSpace,
+    CGDataProvider, CGEvent, CGEventField, CGEventMask, CGEventTapLocation, CGEventTapOptions,
+    CGEventTapPlacement, CGEventTapProxy, CGEventType, CGImage, CGImageAlphaInfo,
+    CGImageByteOrderInfo, CGPreflightPostEventAccess, CGRequestPostEventAccess,
+    CGWarpMouseCursorPosition, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{NSObject, NSRunLoop, NSRunLoopCommonModes};
 use objc2_quartz_core::{CACurrentMediaTime, CADisplayLink, CAFrameRateRange};
@@ -151,7 +154,7 @@ unsafe extern "C-unwind" fn tapped(
 
 /// Hands the guest the app's key events before AppKit dispatches them. These are the ones that the
 /// tap did not see: without Accessibility, or while another app has secure input.
-pub(super) fn monitor_keys() {
+pub(crate) fn monitor_keys() {
     let handler = RcBlock::new(|event: NonNull<NSEvent>| {
         // The event the monitor was handed, valid during the call.
         let key = unsafe { event.as_ref() };
@@ -181,19 +184,34 @@ fn typed(code: u16, down: bool, flags: u64) -> bool {
         return false;
     };
     let screens = &view.ivars().screens;
-    let events = screens.0.keyboard.lock().unwrap().key(code, down, flags);
-    if let Some(events) = &events {
-        screens.send_keys(events);
+    let (events, taken) = {
+        let mut keyboard = screens.0.keyboard.lock().unwrap();
+        (keyboard.key(code, down, flags), keyboard.taken())
+    };
+    let Some(events) = events else {
+        return false;
+    };
+    screens.send_keys(&events);
+    if !taken {
+        window::present(view.mtm(), false);
     }
-    events.is_some()
+    true
 }
 
 impl Screens {
+    /// Whether the guest has the keyboard.
+    pub(super) fn has_keys(&self) -> bool {
+        self.0.keyboard.lock().unwrap().taken()
+    }
+
     /// Gives the guest the keyboard.
     pub(super) fn take_keys(&self) {
         self.0.keyboard.lock().unwrap().take();
         if !self.0.scratch {
             tap(true);
+        }
+        if let Some(mtm) = MainThreadMarker::new() {
+            window::present(mtm, true);
         }
     }
 
@@ -364,6 +382,11 @@ define_class!(
             self.moved(event, true);
         }
 
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.keep_pointer();
+        }
+
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
             self.scrolled(event);
@@ -390,6 +413,8 @@ impl InputView {
                 NSTrackingArea::alloc(),
                 CGRect::ZERO,
                 NSTrackingAreaOptions::MouseMoved
+                    | NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::EnabledDuringMouseDrag
                     | NSTrackingAreaOptions::ActiveAlways
                     | NSTrackingAreaOptions::InVisibleRect,
                 Some(&view),
@@ -486,8 +511,24 @@ impl InputView {
             Pointer::button_code(event.buttonNumber()),
             self.position(event, true),
         ) {
+            if down {
+                self.ivars().screens.0.keyboard.lock().unwrap().button();
+            }
             self.send(&position);
             self.send(&Pointer::button(code, down));
+        }
+    }
+
+    /// Puts the pointer back on the screens that hold it.
+    fn keep_pointer(&self) {
+        if !self.ivars().screens.has_keys() {
+            return;
+        }
+        let at = CGEvent::location(CGEvent::new(None).as_deref());
+        if let Some((x, y)) = confine((at.x, at.y), &window::held(self.mtm())) {
+            CGWarpMouseCursorPosition(CGPoint::new(x, y));
+            // Without this the pointer stands still for a moment after a warp.
+            CGAssociateMouseAndMouseCursorPosition(true);
         }
     }
 

@@ -1,5 +1,4 @@
-//! The guest's serial console: written to `console.log`, and attached to by `hypervisor console`,
-//! whose command this is.
+//! The guest's serial console: `console.log`, and the terminals that `hypervisor console` attaches.
 
 use std::fs::OpenOptions;
 use std::io::{self, PipeWriter, Read, Write};
@@ -7,19 +6,20 @@ use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::ExitCode;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use rustix::termios::{self, OptionalActions, Termios};
 
+use crate::store::Guest;
 use crate::{Error, control, file};
 
 /// The Mac's side of the guest's serial console.
 pub struct Console {
-    /// The guest's input.
     input: Arc<PipeWriter>,
+    /// The ends that the guest reads and writes.
+    guest: (OwnedFd, OwnedFd),
     /// The attached clients, which receive the guest's output.
     clients: Arc<Mutex<Vec<UnixStream>>>,
 }
@@ -30,10 +30,8 @@ const ESCAPE: u8 = 0x1d;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl Console {
-    /// Creates the console's two pipes and starts a thread that appends everything the guest
-    /// writes to `log` and to each attached client. Returns the console and the guest's ends:
-    /// the descriptor the guest reads, and the one it writes.
-    pub fn open(log: &Path) -> io::Result<(Console, OwnedFd, OwnedFd)> {
+    /// Appends everything that the guest writes to `log`, and sends it to each attached client.
+    pub fn open(log: &Path) -> io::Result<Console> {
         let (guest_reads, input) = io::pipe()?;
         let (mut output, guest_writes) = io::pipe()?;
         let mut log = OpenOptions::new().create(true).append(true).open(log)?;
@@ -54,15 +52,17 @@ impl Console {
                     .unwrap()
                     .retain_mut(|client| client.write_all(bytes).is_ok());
             }
-            for client in receivers.lock().unwrap().drain(..) {
-                let _ = client.shutdown(Shutdown::Both);
-            }
         });
-        let console = Console {
+        Ok(Console {
             input: Arc::new(input),
+            guest: (guest_reads.into(), guest_writes.into()),
             clients,
-        };
-        Ok((console, guest_reads.into(), guest_writes.into()))
+        })
+    }
+
+    /// The descriptors that a machine's console reads and writes.
+    pub fn guest(&self) -> io::Result<(OwnedFd, OwnedFd)> {
+        Ok((self.guest.0.try_clone()?, self.guest.1.try_clone()?))
     }
 
     /// Attaches a client: it receives the guest's output from now on, and its bytes are the
@@ -78,18 +78,12 @@ impl Console {
     }
 }
 
-/// `hypervisor console`: joins the terminal to the serial console of the guest `name`, whose
-/// hypervisor listens at `socket`.
-///
-/// # Errors
-///
-/// `Error::Stopped` when no hypervisor answers for the guest.
-pub fn console(socket: &Path, name: String) -> Result<ExitCode, Error> {
-    // No hypervisor answering at the socket is what "does not run" means, whatever the error.
-    let stream =
-        control::request(socket, control::Request::Console).map_err(|_| Error::Stopped(name))?;
-    join(stream).map_err(file(socket))?;
-    Ok(ExitCode::SUCCESS)
+/// Joins the terminal to the serial console of `guest`.
+pub fn console(guest: &Guest) -> Result<(), Error> {
+    let socket = guest.socket();
+    let stream = control::request(&socket, control::Request::Console)
+        .map_err(|_| Error::Off(guest.name.clone()))?;
+    join(stream).map_err(file(&socket))
 }
 
 /// Joins the terminal to a console stream: the terminal in raw mode, every byte both ways,
@@ -187,7 +181,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("console.log");
         fs::write(&log, "old\n").unwrap();
-        let (console, guest_reads, guest_writes) = Console::open(&log).unwrap();
+        let console = Console::open(&log).unwrap();
+        let (guest_reads, guest_writes) = console.guest().unwrap();
         let guest_reads = PipeReader::from(guest_reads);
         let mut guest_writes = PipeWriter::from(guest_writes);
 
@@ -208,10 +203,6 @@ mod tests {
         (&second).write_all(b"ls\n").unwrap();
         assert_eq!(read(&guest_reads, 3), b"ls\n");
 
-        drop(guest_writes);
-        let mut rest = Vec::new();
-        (&first).read_to_end(&mut rest).unwrap();
-        assert!(rest.is_empty());
         assert_eq!(fs::read_to_string(&log).unwrap(), "old\nlogin: # ");
     }
 
