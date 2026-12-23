@@ -36,13 +36,16 @@ in
 
   programs.niri.enable = true;
   # niri's default configuration, with the power key left to logind, which powers off at the
-  # hypervisor's stop request (niri would suspend), and no shortcut overlay over the first frames.
+  # hypervisor's stop request (niri would suspend), no shortcut overlay over the first frames, and no
+  # animation that a picture could catch halfway.
   environment.etc."niri/config.kdl".source = pkgs.runCommand "niri-config.kdl" { } ''
     sed -e 's/^input {$/input {\n    disable-power-key-handling/' \
       -e 's|^    // skip-at-startup$|    skip-at-startup|' \
+      -e '/^animations {$/,/^}$/s|^    // off$|    off|' \
       ${pkgs.niri.src}/resources/default-config.kdl > $out
     grep -q disable-power-key-handling $out
     grep -q '^    skip-at-startup' $out
+    grep -q '^    off$' $out
     ${lib.getExe pkgs.niri} validate -c $out
   '';
   # The session starts without waiting for an address.
