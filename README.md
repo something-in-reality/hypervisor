@@ -42,6 +42,9 @@ letters, digits and `-`.
 The app reads the file at each boot. It ignores a key that it does not know, and names it in
 `hypervisor.log`, which is beside the file with the serial console's `console.log`.
 
+`disk.raw` takes space on the Mac as the guest writes to it, and does not give it back. With less than 4 GiB
+free on the Mac the guest is paused, with a message, and it goes on once 5 GiB are free.
+
 A guest's window takes keys once the guest has booted. If it does not get that far, its serial console takes
 them, from a terminal of the Mac. What you type shows there, a password too:
 
