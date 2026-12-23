@@ -20,14 +20,16 @@ use objc2_app_kit::{
     NSCursor, NSEvent, NSEventMask, NSEventType, NSImage, NSResponder, NSTrackingArea,
     NSTrackingAreaOptions, NSView,
 };
+use objc2_application_services::{AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt};
 use objc2_core_foundation::{
-    CFData, CFMachPort, CFRetained, CFRunLoop, CGPoint, CGRect, CGSize, kCFRunLoopCommonModes,
+    CFBoolean, CFData, CFDictionary, CFMachPort, CFRetained, CFRunLoop, CGPoint, CGRect, CGSize,
+    kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGEvent, CGEventField,
     CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy,
     CGEventType, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGPreflightPostEventAccess,
-    CGRequestPostEventAccess, kCGColorSpaceSRGB,
+    kCGColorSpaceSRGB,
 };
 use objc2_foundation::{NSObject, NSRunLoop, NSRunLoopCommonModes};
 use objc2_quartz_core::{CACurrentMediaTime, CADisplayLink, CAFrameRateRange};
@@ -72,18 +74,21 @@ thread_local! {
     static TAP: RefCell<Option<CFRetained<CFMachPort>>> = const { RefCell::new(None) };
 }
 
-/// Asks the user for the Accessibility access that the event tap needs, unless the app has it.
-pub(super) fn ask_for_keys() {
-    if !CGPreflightPostEventAccess() && !CGRequestPostEventAccess() {
-        eprintln!(
-            "display: Command-Tab and its like stay with macOS until Accessibility is granted"
-        );
-    }
+/// Whether the app has the Accessibility access that the event tap needs; if not, macOS tells the
+/// user so and leads them to its place in System Settings.
+pub(super) fn ask_for_keys() -> bool {
+    // A constant ApplicationServices defines.
+    let prompt = unsafe { kAXTrustedCheckOptionPrompt };
+    let options = CFDictionary::from_slices(&[prompt], &[CFBoolean::new(true)]);
+    // The options are a string and a boolean, as the function takes them.
+    unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) }
 }
 
 /// Makes the tap that is handed the login session's key events before macOS acts on them.
-/// `None` without Accessibility.
+/// `None` without Accessibility, which the user may give at any time.
 fn make_tap() -> Option<CFRetained<CFMachPort>> {
+    // It asks macOS anew each time, unless `CGRequestPostEventAccess` was called, which keeps its answer
+    // for the process.
     if !CGPreflightPostEventAccess() {
         return None;
     }

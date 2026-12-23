@@ -267,8 +267,8 @@ impl Screens {
         );
         self.notify(index, Some(mode));
         if self.0.offscreen.is_none() {
-            if !self.0.scratch {
-                input::ask_for_keys();
+            if !self.0.scratch && !input::ask_for_keys() {
+                eprintln!("display: without Accessibility, macOS keeps Command-Tab and its like");
             }
             window::show(mtm, index, !self.0.scratch);
         }
