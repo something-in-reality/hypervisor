@@ -141,7 +141,7 @@ case $1 in
       mkdir -p $D/scenes/$driver
       software=; [ $driver = llvmpipe ] && software=LIBGL_ALWAYS_SOFTWARE=1
       env ${GPUTEST_ENV:-} $software gputest-scenes $D/scenes/$driver >$D/scenes/$driver.log 2>&1 || { cat $D/scenes/$driver.log; exit 1; }
-      head -1 $D/scenes/$driver.log
+      grep '^renderer: ' $D/scenes/$driver.log
     done ;;
   deqp)
     rm -rf $D/deqp
