@@ -38,6 +38,9 @@ letters, digits and `-`.
   sound = { output = true, input = true }
   ```
 
+With `home = true` in the file, a guest that has the NixOS module's `hypervisor.home` shows its user's home on
+the Mac at `~/<guest>` while it runs.
+
 The app reads the file when the guest starts. It ignores a key that it does not know, and names it in
 `hypervisor.log`, which is beside the file with the serial console's `console.log`.
 

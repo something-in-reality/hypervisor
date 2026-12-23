@@ -112,6 +112,9 @@ pub struct Config {
     /// The disk grows to at least this size at a start.
     pub disk_size: Option<Bytes>,
     pub sound: Sound,
+    /// Whether the guest's home is mounted at `~/<name>` on the Mac.
+    #[serde(skip_serializing)]
+    pub home: bool,
     /// The keys of the file that mean nothing.
     #[serde(skip)]
     pub unknown: Vec<String>,
@@ -231,7 +234,8 @@ a = "b"
                 output: true,
                 input: false,
             },
-            unknown: vec!["home".into(), "labels".into(), "sound.video".into()],
+            home: true,
+            unknown: vec!["labels".into(), "sound.video".into()],
         };
         let mut unknown = config.unknown.clone();
         unknown.sort();
