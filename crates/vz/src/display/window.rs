@@ -210,9 +210,7 @@ pub(super) fn present(mtm: MainThreadMarker, taken: bool) {
         true => full_screen_options(taken),
         false => NSApplicationPresentationOptions::Default,
     };
-    if app.presentationOptions() != options {
-        app.setPresentationOptions(options);
-    }
+    app.setPresentationOptions(options);
 }
 
 /// The screens that the pointer stays on while the guest has the keyboard: those that show the guest
@@ -390,7 +388,7 @@ define_class!(
 
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _notification: &NSNotification) {
-            self.ivars().screens.take_keys();
+            self.ivars().screens.take_keys(self.mtm());
         }
 
         #[unsafe(method(windowDidResignKey:))]

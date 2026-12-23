@@ -1,80 +1,74 @@
 # hypervisor
 
-A program that runs Linux guests on a Mac, for one person who lives in them. The Mac is the host
-underneath; a guest is where the work, the windows, the sound and the files are. It is built on
-Apple's Virtualization.framework (macOS 27), written in Rust, packaged with Nix, and signed with a
-certificate the owner holds, so macOS permissions are granted once and survive releases.
+A Mac app that runs a Linux guest and shows it in ordinary windows, for people who live in the guest.
+It is built on Apple's Virtualization.framework, written in Rust and packaged with Nix. It needs an
+Apple silicon Mac with macOS 27.
 
-Each guest is one directory, one launchd agent and one process, and guests are peers: two can run side by
-side. The owner logs in to macOS and is in the guest seconds later.
+The guest is an ordinary Linux machine: it boots any disk that boots by UEFI, and has the Mac's cores
+less two, a network behind the Mac's, sound, OpenGL and Vulkan on the Mac's GPU, and `/dev/kvm` where the
+Mac can give it. With the NixOS module it also has the Mac's clipboard, battery and clock.
 
-## What living in the guest means
+## Using it
 
-- **Reach**: ssh in milliseconds over a direct host↔guest socket (virtio-vsock), independent of
-  anything else running in the guest and of the network; a serial console when the session is down.
-- **Home**: the guest's home appears on the Mac at `~/<name>`, labelled with the guest's name, while
-  the guest runs. Working files live there, on the guest's disk.
-- **Memory**: a guest has its configured memory as its limit, changed live; memory it has touched
-  stays the guest's until it stops. Running guests share the Mac's memory by rule, and macOS keeps
-  two cores and 2 GiB.
-- **Display**: up to sixteen displays per guest, each an ordinary Mac window opened and closed
-  while the guest runs, its mode the window's size at its screen's scale and refresh rate, with
-  GPU acceleration; macOS's full screen makes one a full-screen session.
-- **Keyboard and pointer**: every key, including Command; the Mac's own cursor is the guest's
-  pointer, with the guest's cursor shapes, and scrolls as it does on the Mac.
-- **Sound**: the Mac's speakers and microphone, with latency low enough for voice input.
-- **Clipboard**: text, images and files in both directions.
-- **Continuity**: configuration changes apply live where the platform allows it; replacing the app
-  leaves running guests alone.
-- **The rest**: a disk close to the Mac's SSD speed; shared Mac folders; USB disk images; correct
-  time after sleep; battery state; notifications; ports reachable from the Mac and the LAN;
-  Rosetta; KVM inside the guest.
+Open Hypervisor, or click its icon in the Dock: the guest that ran last boots if it is off, and its
+display opens. A display is a Mac window. The green button makes it full screen, and then nothing of the
+Mac shows. **New Display** opens another, which the guest sees as another monitor. Closing a window
+unplugs that display, and the guest runs on. Quitting the app powers the guest off, as logging out and
+shutting the Mac down do.
 
-## How it is used
+While a display's window has the keyboard, every key is the guest's; for the keys that macOS keeps for
+itself, such as Command-Tab, the app asks for Accessibility once. In full screen the pointer stays on the
+screens that show the guest. **Press Control and Option together and let go** to give the keyboard and
+the pointer back to the Mac. A click in the display takes them again.
 
-A guest is defined with `apply`, whose arguments are its whole definition (the home and sound
-are offered by default, as the display is; `--no-home`, `--no-sound` withhold them); the rest
-name it:
+A guest runs in a process of its own, so a second one has a second icon in the Dock. The menu **Guest**
+lists them all.
 
-```sh
-hypervisor apply work --memory 12GiB --disk 100GiB --image disk.raw   # define and start
-hypervisor apply dev --image base.raw.zst --credential host=host.cred   # zstd; a credential on the ESP
-hypervisor apply work --memory 16GiB --disk 100GiB   # change: prints what applies live, what at restart
-hypervisor plan work --memory 8GiB --disk 100GiB --no-sound   # the same, without applying it
-hypervisor list                # every guest: running or stopped, memory, disk, displays, labels
-hypervisor display work        # open a display in a new window; also `close <n>`
-hypervisor console work        # the guest's serial console; Control-] detaches
-hypervisor connect work        # join standard input and output to the guest's sshd
-hypervisor delete work         # stop it and remove it, disk included
+## A guest
+
+A guest is a directory of `~/.hypervisor` with two files, and its name is the directory's: lowercase
+letters, digits and `-`.
+
+- `disk.raw`: a raw image of a disk that boots by UEFI.
+- `config.toml`: every key may be left out.
+
+  ```toml
+  memory = "12GiB"      # the Mac's less 2 GiB
+  disk_size = "200GiB"  # the disk grows to this at a start
+  sound = { output = true, input = true }
+  ```
+
+The app reads the file when the guest starts. It ignores a key that it does not know, and names it in
+`hypervisor.log`, which is beside the file with the serial console's `console.log`.
+
+## From a program
+
+A program makes a guest by writing that directory, with `config.toml` last, and removes one by stopping
+it and deleting the directory. Nothing else in the directory is an interface. It drives a guest with the
+command, `~/Applications/Hypervisor.app/Contents/MacOS/hypervisor`, run as the user whose guest it is
+while they are logged in:
+
+| Command | |
+|---|---|
+| `start <guest>` | Returns once the guest's machine runs. It opens no window and leaves the focus where it is. |
+| `stop <guest>` | Powers the guest off and returns once it is. After 45 s its power is cut. |
+| `restart <guest>` | Boots a running guest again, as its file now says. |
+| `display <guest>` | Opens a display in a new window, and starts the guest if it is off. |
+| `console <guest>` | Joins the terminal to the serial console, until Control-]. |
+| `list [--json]` | Prints every guest. |
+
+`start` of a guest that runs and `stop` of one that is off succeed and do nothing. `start` and `restart`
+refuse a file that does not read, a missing disk, and more memory than the Mac can give, and leave the
+guest as it was. A command that fails exits with 1 and says why in one line on standard error.
+
+```json
+{"directory": "/Users/a/.hypervisor",
+ "guests": [{"name": "work", "running": true, "changed": false,
+             "memory": "12GiB", "disk_size": null, "sound": {"output": true, "input": true}}]}
 ```
 
-Each guest is a directory of `~/.hypervisor` and one launchd agent of yours,
-`local.hypervisor.guest.<name>`, which runs `hypervisor run <name>`: it starts the guest at
-login and again whenever it stops. `--json` on `apply`, `plan` and `list` is for programs;
-`--label key=value` records who owns a guest, and `list` shows it. `--image` is raw or compressed
-with zstd; `--credential name=file` writes that file to `/loader/credentials/<name>.cred` on the
-new disk's EFI system partition, where systemd finds it at the first boot. CLAUDE.md's
-"Interface" is the whole of it.
-
-ssh reaches the guest's own sshd over virtio-vsock:
-
-```
-Host work
-  ProxyCommand ~/Applications/Hypervisor.app/Contents/MacOS/hypervisor connect work
-  Ciphers aes128-gcm@openssh.com
-  ServerAliveInterval 15
-```
-
-The machine has the Mac's cores less two and its `--memory`, which a later `apply` sets live
-through a memory balloon; that is the guest's limit, and memory the guest has touched is not
-returned to the Mac. Stopping (`SIGTERM`) unmounts the guest's home and powers the guest off; the
-next `run` boots it.
-
-## History
-
-The guest records its CPU, memory, swap, disk and network each minute, kept seven days. `sar`
-reads it: `sar -u` CPU, `sar -r` memory, `sar -S` swap, `sar -d -p` disks, `sar -n DEV` network;
-`-s 14:00:00 -e 15:00:00` for a span, `-f /var/log/sa/saDD` for an earlier day.
+`changed` says that the file was written since the guest started, so a restart may change it.
+`HYPERVISOR_HOME` names another directory than `~/.hypervisor`.
 
 ## Install
 
@@ -82,55 +76,16 @@ reads it: `sar -u` CPU, `sar -r` memory, `sar -S` swap, `sar -d -p` disks, `sar 
 nix run .#install
 ```
 
-That creates the signing identity (a self-signed certificate and its key, in one file,
-`~/.hypervisor/identity.pem`) when it is missing, and places `~/Applications/Hypervisor.app`
-signed with it, so that every later build has the same designated requirement and macOS
-permissions are granted once.
+This makes a signing identity, `~/.hypervisor/identity.pem`, if there is none, and places the app, signed
+with it, in `~/Applications`. macOS gives its permissions to the identity, so they outlast a new version.
+A running guest is left alone and has the new version at its next start.
 
-With nix-darwin, import `darwinModules.default`:
-
-```nix
-services.hypervisor = {
-  enable = true;
-  guests.work = {
-    memory = "12GiB";
-    disk = "100GiB";
-    image = "${work.config.system.build.image}/disk.raw";
-    credentials.host = "/run/secrets/work.cred";   # read as root, only when the disk is made
-  };
-};
-```
-
-Each activation installs and signs the app, puts `hypervisor` on the PATH and applies each
-declared guest. The guest imports `nixosModules.guest` (sshd, the agent, the home export and, in
-a Wayland session, the clipboard and the displays' layout, each on virtio-vsock); its options,
-`hypervisor.home`, `hypervisor.ssh.enable` and `hypervisor.sound.enable`, default to the first
-normal user's home exported, sshd on vsock, and sound.
+With nix-darwin, `darwinModules.default` does the same at each activation, with
+`services.hypervisor.enable = true`, and puts `hypervisor` on the PATH. A NixOS guest imports
+`nixosModules.guest`.
 
 ## Development
 
-CLAUDE.md has the layout, the invariants, and how to build, test and run a scratch guest.
-
-## Boundaries
-
-**With locket.**
-- The hypervisor knows nothing of locket.
-- locket declares a Mac's guests in its nix-darwin configuration (`services.hypervisor.guests`),
-  a new guest's identity as a systemd credential (`credentials`); it writes none of the
-  hypervisor's files.
-- locket imports `darwinModules.default` into the Mac and the guest module into the guest.
-
-**With macOS.**
-- Each guest is a launchd agent in the owner's login session, where windows, sound and
-  permission prompts live.
-- It changes no system settings.
-- It uses only public Virtualization.framework and AppKit APIs.
-- Reaching a guest uses no network, so it never triggers the Local Network prompt.
-
-CLAUDE.md's "Interface" is what locket builds against.
-
-Not implemented: space the guest frees returning to the Mac (the guest sends its disk no
-discards), shares changed without a restart, mounting shares at their Mac paths in the guest, and
-the camera.
+CLAUDE.md has the layout, the rules, and how to build, test and run a scratch guest.
 
 Licensed under the [MIT license](LICENSE-MIT).

@@ -204,15 +204,16 @@ impl Screens {
         self.0.keyboard.lock().unwrap().taken()
     }
 
-    /// Gives the guest the keyboard.
-    pub(super) fn take_keys(&self) {
+    /// Gives the guest the keyboard, unless it has it.
+    pub(super) fn take_keys(&self, mtm: MainThreadMarker) {
+        if self.has_keys() {
+            return;
+        }
         self.0.keyboard.lock().unwrap().take();
         if !self.0.scratch {
             tap(true);
         }
-        if let Some(mtm) = MainThreadMarker::new() {
-            window::present(mtm, true);
-        }
+        window::present(mtm, true);
     }
 
     /// Gives the Mac the keyboard, with every key the guest holds released.
@@ -333,7 +334,7 @@ define_class!(
         /// A click takes the keyboard, and reaches the guest.
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            self.ivars().screens.take_keys();
+            self.ivars().screens.take_keys(self.mtm());
             self.button(event, true);
         }
 
