@@ -33,10 +33,10 @@ program() { echo "$(cat app 2>/dev/null || echo none)/Contents/MacOS/hypervisor"
 pid() { pgrep -f "^$(program) run gputest$"; }
 ask() { printf '%s\n' "$1" | /usr/bin/nc -U $GUEST/control.sock; }
 fail() { echo "$1" >&2; exit "${2:-1}"; }
-# Whether nobody has touched the Mac for five minutes, it is unlocked, and its displays may sleep.
+# Whether nobody has touched the Mac for 15 minutes, it is unlocked, and its displays may sleep.
 unused() {
   idle=$(ioreg -r -d 4 -c IOHIDSystem | sed -n 's/.*"HIDIdleTime" = \([0-9]*\)$/\1/p' | head -1)
-  [ "$idle" -gt 300000000000 ] &&
+  [ "$idle" -gt 900000000000 ] &&
     ! ioreg -n Root -d 1 | grep -q '"CGSSessionScreenIsLocked"=Yes' &&
     ! pmset -g assertions | grep -q '^ *PreventUserIdleDisplaySleep *[1-9]'
 }

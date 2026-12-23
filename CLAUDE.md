@@ -113,7 +113,7 @@ it for any change to the driver stack, the device, the presenter or the guest mo
   fail if a class of the kernel's objects grew with the frames. `MEASURED UNDER LOAD` says that the rest of the Mac
   kept more than two CPUs busy: such a figure is not to be compared.
 - The display is offscreen, at 3600x2338 and 120 Hz, and shows what the guest and the GPU path deliver without the
-  window server. `--window` opens a window of the scratch app instead: only on a Mac that nobody has touched for five
+  window server. `--window` opens a window of the scratch app instead: only on a Mac that nobody has touched for 15
   minutes, and until somebody does. The layer's drawables, and what they hold of the kernel's, exist only there.
 - `--only <prefix>` runs some checks, `--keep` leaves the guest up for the next run, `--env VAR=value` is for the guest's
   programs, `--host-env VAR=value` for the app and the render server it starts: `VK_DRIVER_FILES=<icd.json>` there tests

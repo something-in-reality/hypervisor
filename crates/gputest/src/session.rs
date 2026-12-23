@@ -65,7 +65,7 @@ pub enum Error {
     OtherGuest(String),
     #[error("another run held the Mac's lock for scratch guests")]
     Locked,
-    #[error("somebody uses the Mac: a window opens once it was idle for 5 min and is unlocked")]
+    #[error("somebody uses the Mac: a window opens once it was idle for 15 min and is unlocked")]
     Used,
     #[error("{0} is not a store path")]
     NotStorePath(String),
