@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use hypervisor_core::display::{Clock, DRAWABLES, Event, Frames, Mailbox};
 use hypervisor_devices::gpu::{Frame, Pixels};
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGColorSpace, kCGColorSpaceSRGB};
@@ -383,70 +383,75 @@ impl Presenter {
                 }
             };
             drop(mailbox);
-            if std::mem::take(&mut first) {
-                match self.layer() {
-                    Some(layer) => {
-                        let bounds = layer.bounds().size;
-                        eprintln!(
-                            "display {index}: first frame {width}x{height} into a layer of {}x{} points",
-                            bounds.width, bounds.height
-                        );
+            // The thread has no run loop to release what a frame autoreleases.
+            autoreleasepool(|_| {
+                if std::mem::take(&mut first) {
+                    match self.layer() {
+                        Some(layer) => {
+                            let bounds = layer.bounds().size;
+                            eprintln!(
+                                "display {index}: first frame {width}x{height} into a layer of {}x{} points",
+                                bounds.width, bounds.height
+                            );
+                        }
+                        None => {
+                            eprintln!("display {index}: first frame {width}x{height}, offscreen")
+                        }
                     }
-                    None => eprintln!("display {index}: first frame {width}x{height}, offscreen"),
                 }
-            }
-            // The layer's drawable size and filter follow the frame: a frame the window shows at
-            // a whole multiple of its pixels keeps them sharp. They change in a transaction of
-            // their own, as this thread has no run loop to commit an implicit one.
-            if let Some(layer) = self.layer() {
-                let backing = layer.bounds().size.width * layer.contentsScale();
-                let whole = backing % width as f64 == 0.0;
-                if layout != Some((width, height, whole)) {
-                    layout = Some((width, height, whole));
-                    CATransaction::begin();
-                    layer.setDrawableSize(CGSize {
-                        width: width as f64,
-                        height: height as f64,
-                    });
-                    layer.setMagnificationFilter(if whole {
-                        unsafe { kCAFilterNearest }
-                    } else {
-                        unsafe { kCAFilterLinear }
-                    });
-                    CATransaction::commit();
-                    CATransaction::flush();
+                // The layer's drawable size and filter follow the frame: a frame the window shows at
+                // a whole multiple of its pixels keeps them sharp. They change in a transaction of
+                // their own, as this thread has no run loop to commit an implicit one.
+                if let Some(layer) = self.layer() {
+                    let backing = layer.bounds().size.width * layer.contentsScale();
+                    let whole = backing % width as f64 == 0.0;
+                    if layout != Some((width, height, whole)) {
+                        layout = Some((width, height, whole));
+                        CATransaction::begin();
+                        layer.setDrawableSize(CGSize {
+                            width: width as f64,
+                            height: height as f64,
+                        });
+                        layer.setMagnificationFilter(if whole {
+                            unsafe { kCAFilterNearest }
+                        } else {
+                            unsafe { kCAFilterLinear }
+                        });
+                        CATransaction::commit();
+                        CATransaction::flush();
+                    }
                 }
-            }
-            // Waits while the display and the GPU hold every drawable, a second at most, or
-            // for an offscreen display's next refresh.
-            let asked = CACurrentMediaTime();
-            let surface = match &self.destination {
-                Destination::Layer(layer) => layer.nextDrawable().map(Surface::Drawable),
-                Destination::Offscreen(offscreen) => {
-                    offscreen.next(width, height).map(Surface::Texture)
+                // Waits while the display and the GPU hold every drawable, a second at most, or
+                // for an offscreen display's next refresh.
+                let asked = CACurrentMediaTime();
+                let surface = match &self.destination {
+                    Destination::Layer(layer) => layer.nextDrawable().map(Surface::Drawable),
+                    Destination::Offscreen(offscreen) => {
+                        offscreen.next(width, height).map(Surface::Texture)
+                    }
+                };
+                record(
+                    asked,
+                    Event::Drawable {
+                        display: index,
+                        waited: CACurrentMediaTime() - asked,
+                    },
+                );
+                // The newest frame; one of another size waits for a drawable of its own.
+                let staged = self
+                    .mailbox
+                    .lock()
+                    .unwrap()
+                    .take_if(|staged| (staged.width, staged.height) == (width, height));
+                let Some((number, staged)) = staged else {
+                    return;
+                };
+                taken += 1;
+                if !surface.is_some_and(|surface| self.show(number, staged, surface)) {
+                    undrawn += 1;
+                    self.copied(number);
                 }
-            };
-            record(
-                asked,
-                Event::Drawable {
-                    display: index,
-                    waited: CACurrentMediaTime() - asked,
-                },
-            );
-            // The newest frame; one of another size waits for a drawable of its own.
-            let staged = self
-                .mailbox
-                .lock()
-                .unwrap()
-                .take_if(|staged| (staged.width, staged.height) == (width, height));
-            let Some((number, staged)) = staged else {
-                continue;
-            };
-            taken += 1;
-            if !surface.is_some_and(|surface| self.show(number, staged, surface)) {
-                undrawn += 1;
-                self.copied(number);
-            }
+            });
         }
     }
 
@@ -580,5 +585,83 @@ impl Presenter {
             .copied(number, CACurrentMediaTime());
         self.due.notify_one();
         ready.into_iter().for_each(|then| then());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    /// The Mach ports and the memory blocks that this process holds.
+    #[expect(unsafe_code, reason = "calls that fill in the counts they are given")]
+    fn held() -> (usize, usize) {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Blocks {
+            in_use: u32,
+            bytes: [usize; 3],
+        }
+        unsafe extern "C" {
+            fn malloc_zone_statistics(zone: *mut c_void, blocks: *mut Blocks);
+            fn mach_port_names(
+                task: u32,
+                names: *mut *mut u32,
+                ports: *mut u32,
+                types: *mut *mut u32,
+                count: *mut u32,
+            ) -> i32;
+        }
+        let (mut names, mut types) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let (mut ports, mut count) = (0, 0);
+        let mut blocks = Blocks::default();
+        unsafe {
+            let task = mach2::traps::mach_task_self();
+            mach_port_names(task, &mut names, &mut ports, &mut types, &mut count);
+            for list in [names as usize, types as usize] {
+                let bytes = ports as usize * size_of::<u32>();
+                mach2::vm::mach_vm_deallocate(task, list as u64, bytes as u64);
+            }
+            malloc_zone_statistics(std::ptr::null_mut(), &mut blocks);
+        }
+        (ports as usize, blocks.in_use as usize)
+    }
+
+    /// Shows `frames` frames, each once the one before is copied.
+    fn show(presenter: &Presenter, frames: usize) {
+        let pixels = FrameBuffer::zeroed(64 * 64 * 4).unwrap();
+        for _ in 0..frames {
+            let number = presenter.stage(Frame {
+                width: 64,
+                height: 64,
+                stride: 256,
+                offset: 0,
+                pixels: &pixels,
+            });
+            let (copied, wait) = mpsc::channel();
+            presenter.after(number, false, move || copied.send(()).unwrap());
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_frame_leaves_nothing_behind() {
+        let target = Target::Layer {
+            scale: 1.0,
+            refresh: 120,
+        };
+        let presenter = Presenter::new(0, target, 0);
+        // Metal's caches are full after about a thousand frames.
+        show(&presenter, 1200);
+        let (ports, blocks) = held();
+        show(&presenter, 1000);
+        let (more_ports, more_blocks) = held();
+        presenter.end();
+        assert!(more_ports < ports + 100, "ports: {ports} to {more_ports}");
+        assert!(
+            more_blocks < blocks + 500,
+            "blocks: {blocks} to {more_blocks}"
+        );
     }
 }
