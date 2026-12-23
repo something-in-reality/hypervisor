@@ -24,6 +24,7 @@ module does.
 - Decisions are pure functions in `core`, or in a module of the binary that builds on Linux, with tests.
 - An error carries its cause as data, and its message does not repeat it; the binary prints an error and
   its sources on one line (`chain`).
+- A line for the log goes through `log!`: `eprintln!` panics where it finds no room, as on a full disk.
 - Public Virtualization.framework and AppKit interfaces only. No system settings are changed.
 - Comments say what the code does where its name and type don't: no decisions, history or measurements.
 - The hypervisor knows of no program that uses it.
@@ -59,6 +60,8 @@ module does.
 - The disk has caching `cached` and synchronization `full`. The guest sends no discards: under caching
   `automatic`, VZ gave a guest wrong data after an fstrim. Space that the guest frees stays with it, and so
   does memory that it has touched.
+- A guest whose disk image finds no more room on the Mac loses data. It is paused below 4 GiB free, or below
+  what the image can still grow by if that is less, and goes on from 5 GiB (`room`).
 - Host and guest meet on virtio-vsock, dialled by the host: 1024 the agent, 1025 the input devices, 1026 the
   session. Everything else is the network: the Mac reaches the guest at its address on VZ's NAT, and by its
   `.local` name if it runs an mDNS responder.
