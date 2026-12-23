@@ -35,6 +35,7 @@ letters, digits and `-`.
   memory = "12GiB"      # the Mac's less 2 GiB
   disk_size = "200GiB"  # the disk grows to this at a start
   sound = { output = true, input = true }
+  nested_virtualization = false  # /dev/kvm in the guest, from an M3 on; its threads wake more slowly
   ```
 
 With `home = true` in the file, a guest that has the NixOS module's `hypervisor.home` shows its user's home on
@@ -71,7 +72,8 @@ on standard error, `error: …`.
 ```json
 {"directory": "/Users/a/.hypervisor",
  "guests": [{"name": "work", "running": true, "changed": false,
-             "memory": "12GiB", "disk_size": null, "sound": {"output": true, "input": true}}]}
+             "memory": "12GiB", "disk_size": null, "sound": {"output": true, "input": true},
+             "nested_virtualization": false}]}
 ```
 
 `changed` says that the file was written since the guest started; the guest's next boot reads it.

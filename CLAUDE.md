@@ -28,7 +28,7 @@ module does.
 - Comments say what the code does where its name and type don't: no decisions, history or measurements.
 - The hypervisor knows of no program that uses it.
 - Derived, never configured: cpus (the Mac's less two), the MAC address (`02` and the name's SHA-256), the
-  default memory (the Mac's less 2 GiB), nested virtualization (on where the Mac has it).
+  default memory (the Mac's less 2 GiB).
 - Every build is signed with a certificate that the user holds, without the hardened runtime, with the one
   entitlement `com.apple.security.virtualization`. macOS then sees one app across releases and keeps its
   permissions: the microphone, asked for when a guest with `sound.input` starts, and Accessibility, for the

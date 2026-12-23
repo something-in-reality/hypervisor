@@ -465,9 +465,7 @@ fn configuration(
         let platform = VZGenericPlatformConfiguration::new();
         let identifier = identifier(&files.machine_identifier)?;
         platform.setMachineIdentifier(&identifier);
-        platform.setNestedVirtualizationEnabled(
-            VZGenericPlatformConfiguration::isNestedVirtualizationSupported(),
-        );
+        platform.setNestedVirtualizationEnabled(hardware.nested_virtualization);
         configuration.setPlatform(&platform);
 
         let store_url = url(&files.efi_variables)?;

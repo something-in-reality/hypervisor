@@ -115,6 +115,8 @@ pub struct Config {
     /// Whether the guest's home is mounted at `~/<name>` on the Mac.
     #[serde(skip_serializing)]
     pub home: bool,
+    /// Whether the guest has `/dev/kvm`, at the price of slower wakeups of its threads.
+    pub nested_virtualization: bool,
     /// The keys of the file that mean nothing.
     #[serde(skip)]
     pub unknown: Vec<String>,
@@ -137,6 +139,7 @@ pub struct Hardware {
     pub memory: u64,
     pub mac: Mac,
     pub sound: Sound,
+    pub nested_virtualization: bool,
 }
 
 /// A network address, displayed `02:ab:cd:ef:01:23`.
@@ -182,6 +185,7 @@ impl Config {
             memory: asked.0,
             mac: Mac::of(name),
             sound: self.sound,
+            nested_virtualization: self.nested_virtualization,
         })
     }
 }
@@ -215,6 +219,7 @@ mod tests {
             r#"
 memory = "12GiB"
 disk_size = "250GiB"
+nested_virtualization = true
 home = true
 
 [sound]
@@ -235,6 +240,7 @@ a = "b"
                 input: false,
             },
             home: true,
+            nested_virtualization: true,
             unknown: vec!["labels".into(), "sound.video".into()],
         };
         let mut unknown = config.unknown.clone();

@@ -205,6 +205,7 @@ mod tests {
                     "memory": "12GiB",
                     "disk_size": null,
                     "sound": { "output": true, "input": true },
+                    "nested_virtualization": false,
                 }],
             })
         );
