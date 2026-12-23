@@ -123,6 +123,10 @@ in
       description = "Hypervisor session agent on vsock";
       partOf = [ "graphical-session.target" ];
       wantedBy = [ "graphical-session.target" ];
+      # The agent needs the compositor, which is up once the target is reached. A socket's default
+      # dependencies put it before `sockets.target`, and so before the session.
+      after = [ "graphical-session.target" ];
+      unitConfig.DefaultDependencies = false;
       listenStreams = [ "vsock::1026" ];
       socketConfig.Accept = true;
     };
