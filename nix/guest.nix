@@ -29,6 +29,9 @@ in
     systemd.user.settings.Manager.DefaultTimeoutStopSec = lib.mkDefault "15s";
     systemd.services."user@".serviceConfig.TimeoutStopSec = lib.mkDefault "20s";
 
+    # After a kernel panic the guest starts again: it has no button for that but the app's end.
+    boot.kernel.sysctl."kernel.panic" = lib.mkDefault 10;
+
     boot.kernelParams = [
       # A damaged root file system is repaired, as nobody is at the console to answer.
       "fsck.repair=yes"
