@@ -397,6 +397,9 @@ fn serve(
             let _ = io::copy(&mut stream, &mut io::sink());
         }
         Request::Console => console.attach(stream),
+        Request::Input => protocol::batches(stream)
+            .map_while(Result::ok)
+            .for_each(|events| screens.input(&events)),
     };
     let socket = guest.socket();
     control::serve(&socket, handle).map_err(file(&socket))

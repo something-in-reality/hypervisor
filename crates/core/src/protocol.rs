@@ -4,7 +4,11 @@
 //! connection with the connection as its standard input and output. Each `ToGuest` is answered by
 //! one `ToHost`.
 
+use std::io::{self, Read};
+
 use serde::{Deserialize, Serialize};
+
+use crate::input::EV_SYN;
 
 /// The agent's vsock port in the guest.
 pub const PORT: u32 = 1024;
@@ -132,6 +136,24 @@ impl InputEvent {
     }
 }
 
+/// Reads `events` in batches, each up to its `SYN_REPORT`, until they end.
+pub fn batches(mut events: impl Read) -> impl Iterator<Item = io::Result<Vec<InputEvent>>> {
+    std::iter::from_fn(move || {
+        let mut batch = Vec::new();
+        let mut bytes = [0; InputEvent::SIZE];
+        loop {
+            match events.read_exact(&mut bytes) {
+                Ok(()) => batch.extend(InputEvent::decode(&bytes)),
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return None,
+                Err(error) => return Some(Err(error)),
+            }
+            if batch.last().is_some_and(|event| event.kind == EV_SYN) {
+                return Some(Ok(batch));
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -148,6 +170,29 @@ mod tests {
         };
         assert_eq!(InputEvent::decode(&event.encode()), Some(event));
         assert_eq!(InputEvent::decode(&[9; 12]), None);
+    }
+
+    #[test]
+    fn a_batch_ends_with_its_report() {
+        let event = |device, kind| InputEvent {
+            device,
+            kind,
+            code: 0,
+            value: 0,
+        };
+        let sent = [
+            vec![event(Device::Keyboard, 1), event(Device::Keyboard, EV_SYN)],
+            vec![
+                event(Device::Pointer, 3),
+                event(Device::Pointer, 3),
+                event(Device::Pointer, EV_SYN),
+            ],
+        ];
+        let mut bytes: Vec<u8> = sent.iter().flatten().flat_map(InputEvent::encode).collect();
+        // What follows the last report is no batch, and an event of an unknown device is none.
+        bytes.extend([9; 2 * InputEvent::SIZE + 1]);
+        let read: Vec<_> = batches(&bytes[..]).map(Result::unwrap).collect();
+        assert_eq!(read, sent);
     }
 
     /// The lines a guest's agent of another release reads and writes.

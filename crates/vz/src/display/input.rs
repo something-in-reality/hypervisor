@@ -177,7 +177,7 @@ fn typed(code: u16, down: bool, flags: u64) -> bool {
     let Some(events) = screens.0.keyboard.lock().unwrap().key(code, down, flags) else {
         return false;
     };
-    screens.send_keys(&events);
+    screens.input(&events);
     true
 }
 
@@ -193,17 +193,7 @@ impl Screens {
     pub(super) fn release_keys(&self) {
         tap(false);
         let events = self.0.keyboard.lock().unwrap().release();
-        self.send_keys(&events);
-    }
-
-    /// Sends the keyboard's `events`, if any; a press among them is what the next frame answers.
-    fn send_keys(&self, events: &[InputEvent]) {
-        if events.iter().any(|event| event.value != 0) {
-            self.pressed();
-        }
-        if !events.is_empty() {
-            self.input(events);
-        }
+        self.input(&events);
     }
 }
 

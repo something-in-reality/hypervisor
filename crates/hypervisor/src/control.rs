@@ -27,6 +27,8 @@ pub enum Request {
     Stop,
     /// The connection becomes the serial console's stream.
     Console,
+    /// The connection's bytes are `InputEvent`s for the guest's keyboard and pointer.
+    Input,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

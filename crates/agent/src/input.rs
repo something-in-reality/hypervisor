@@ -1,41 +1,33 @@
 //! `hypervisor-agent input`: replays the hypervisor's `InputEvent`s on a uinput keyboard and a
 //! uinput absolute pointer, each batch up to its `SYN_REPORT`.
 
-use std::io::{self, Read};
+use std::io;
 
 use evdev::uinput::VirtualDevice;
 use evdev::{
-    AbsInfo, AbsoluteAxisCode, AttributeSet, EventType, InputEvent as Event, KeyCode,
-    RelativeAxisCode, UinputAbsSetup,
+    AbsInfo, AbsoluteAxisCode, AttributeSet, InputEvent as Event, KeyCode, RelativeAxisCode,
+    UinputAbsSetup,
 };
-use hypervisor_core::protocol::{Device, InputEvent, POINTER};
+use hypervisor_core::input::EV_SYN;
+use hypervisor_core::protocol::{Device, POINTER, batches};
 
 pub fn run() -> io::Result<()> {
     let mut keyboard = keyboard()?;
     let mut pointer = pointer()?;
-    let (mut keys, mut motions) = (Vec::new(), Vec::new());
-    let mut stdin = io::stdin().lock();
-    let mut bytes = [0; InputEvent::SIZE];
-    loop {
-        match stdin.read_exact(&mut bytes) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(error) => return Err(error),
-        }
-        let Some(event) = InputEvent::decode(&bytes) else {
-            continue;
+    for batch in batches(io::stdin().lock()) {
+        let batch = batch?;
+        let device = match batch[0].device {
+            Device::Keyboard => &mut keyboard,
+            Device::Pointer => &mut pointer,
         };
-        let (device, batch) = match event.device {
-            Device::Keyboard => (&mut keyboard, &mut keys),
-            Device::Pointer => (&mut pointer, &mut motions),
-        };
-        if event.kind == EventType::SYNCHRONIZATION.0 {
-            device.emit(batch)?;
-            batch.clear();
-        } else {
-            batch.push(Event::new(event.kind, event.code, event.value));
-        }
+        // `emit` ends the batch with a report of its own.
+        let events = batch.iter().filter(|event| event.kind != EV_SYN);
+        let events: Vec<_> = events
+            .map(|event| Event::new(event.kind, event.code, event.value))
+            .collect();
+        device.emit(&events)?;
     }
+    Ok(())
 }
 
 /// A keyboard with every key code up to `KEY_MICMUTE`.

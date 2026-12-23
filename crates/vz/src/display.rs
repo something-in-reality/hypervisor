@@ -25,7 +25,7 @@ use dispatch2::{DispatchQueue, run_on_main};
 use hypervisor_core::display::offscreen::{Mode as OffscreenMode, mode as offscreen_mode};
 use hypervisor_core::display::{Event, Refresh};
 use hypervisor_core::input::{Keyboard, Output};
-use hypervisor_core::protocol::InputEvent;
+use hypervisor_core::protocol::{Device, InputEvent};
 use hypervisor_devices::gpu::{Cursor, Display, Frame};
 use hypervisor_devices::virtio_gpu::MAX_SCANOUTS;
 use objc2::MainThreadMarker;
@@ -135,9 +135,9 @@ impl Screens {
         self.0.slots.get(index)?.lock().unwrap().screen.clone()
     }
 
-    /// The open displays.
-    fn screens(&self) -> impl Iterator<Item = Arc<Screen>> + '_ {
-        (0..MAX_SCANOUTS).filter_map(|index| self.screen(index))
+    /// The open displays, each with its index.
+    fn screens(&self) -> impl Iterator<Item = (usize, Arc<Screen>)> + '_ {
+        (0..MAX_SCANOUTS).filter_map(|index| Some((index, self.screen(index)?)))
     }
 
     /// The mode of display `index`; `None` while it is off.
@@ -174,8 +174,9 @@ impl Screens {
     /// changes, and with `None` when a display closes.
     pub fn on_change(&self, changed: impl Fn(usize, Option<Display>) + Send + 'static) {
         run_on_main(|_| {
-            let open = (0..MAX_SCANOUTS).filter_map(|index| Some((index, self.size(index)?)));
-            open.for_each(|(index, mode)| changed(index, Some(mode)));
+            for (index, screen) in self.screens() {
+                changed(index, Some(*screen.size.lock().unwrap()));
+            }
             *self.0.changed.lock().unwrap() = Some(Box::new(changed));
         });
     }
@@ -214,15 +215,13 @@ impl Screens {
 
     /// Brings the first open display's window to the front, or opens a display if none is open.
     pub fn show(&self) -> Result<(), Unopened> {
-        run_on_main(
-            |mtm| match (0..MAX_SCANOUTS).find(|&index| self.screen(index).is_some()) {
-                Some(index) => {
-                    window::show(mtm, index, !self.0.scratch);
-                    Ok(())
-                }
-                None => self.open_on_main(mtm).map(drop),
-            },
-        )
+        run_on_main(|mtm| match self.screens().next() {
+            Some((index, _)) => {
+                window::show(mtm, index, !self.0.scratch);
+                Ok(())
+            }
+            None => self.open_on_main(mtm).map(drop),
+        })
     }
 
     /// Closes display `index`, as its window's close button does; `false` when it is not open.
@@ -314,23 +313,23 @@ impl Screens {
         }
     }
 
-    /// Sends `events` to the guest.
-    fn input(&self, events: &[InputEvent]) {
+    /// Sends the keyboard's or the pointer's `events` to the guest. The next frame of each display
+    /// is the answer to a key that went down.
+    pub fn input(&self, events: &[InputEvent]) {
+        if events.is_empty() {
+            return;
+        }
         record::record(CACurrentMediaTime(), Event::Input);
-        for index in 0..MAX_SCANOUTS {
-            if let Some(screen) = self.screen(index) {
-                self.active(index, &screen);
+        let pressed = |event: &InputEvent| event.device == Device::Keyboard && event.value != 0;
+        let pressed = events.iter().any(pressed);
+        for (index, screen) in self.screens() {
+            self.active(index, &screen);
+            if pressed {
+                screen.presenter.pressed();
             }
         }
         if let Some(input) = &*self.0.input.lock().unwrap() {
             let _ = input.send(events.to_vec());
-        }
-    }
-
-    /// A key went down: the next frame flushed to each display is its answer.
-    fn pressed(&self) {
-        for screen in self.screens() {
-            screen.presenter.pressed();
         }
     }
 
