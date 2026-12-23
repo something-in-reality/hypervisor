@@ -90,6 +90,8 @@ pub struct Frames {
     pub missed: usize,
     /// Between two shown frames.
     pub interval: Times,
+    /// Inputs given to the guest; a key is two, its press and its release.
+    pub inputs: usize,
     /// From input to the guest's next flush.
     pub answer: Times,
     /// From a frame's flush to the screen.
@@ -99,10 +101,14 @@ pub struct Frames {
 /// The frames of `record`, the lines recorded in `seconds` of a display of `hz` refreshes a second.
 fn frames(seconds: f64, hz: f64, record: &str) -> Frames {
     let (mut flushes, mut shown) = (HashMap::new(), Vec::new());
-    let (mut input, mut answer, mut screen) = (None, Vec::new(), Vec::new());
+    let (mut inputs, mut input) = (0, None);
+    let (mut answer, mut screen) = (Vec::new(), Vec::new());
     for (time, event) in recording(record) {
         match event {
-            Event::Input => input = Some(time),
+            Event::Input => {
+                inputs += 1;
+                input = Some(time);
+            }
             Event::Flush {
                 display: 0, number, ..
             } => {
@@ -130,8 +136,21 @@ fn frames(seconds: f64, hz: f64, record: &str) -> Frames {
         flushed: flushes.len(),
         missed: refreshes.map(|refreshes| refreshes.saturating_sub(1)).sum(),
         interval: Times::new(intervals),
+        inputs,
         answer: Times::new(answer),
         screen: Times::new(screen),
+    }
+}
+
+impl Frames {
+    /// The keys typed.
+    pub fn typed(&self) -> usize {
+        self.inputs / 2
+    }
+
+    /// Whether each key typed was answered by a flush of its own, but one that the end may cut off.
+    pub fn answers_keys(&self) -> bool {
+        self.typed() > 0 && self.answer.count() + 1 >= self.typed()
     }
 }
 
@@ -357,6 +376,23 @@ mod tests {
             (empty.shown, empty.missed, empty.interval.at(100)),
             (0, 0, 0.0)
         );
+    }
+
+    #[test]
+    fn every_key_typed_needs_a_flush_of_its_own() {
+        // Four keys, each pressed and released, of which the first `answered` get a flush.
+        let answers = |answered: u32| {
+            let key = |key| {
+                let flush = match key < answered {
+                    true => format!("{key}.004 flush 0 {key} 80 60\n"),
+                    false => String::new(),
+                };
+                format!("{key}.000 input\n{flush}{key}.070 input\n")
+            };
+            frames(4.0, 60.0, &(0..4).map(key).collect::<String>()).answers_keys()
+        };
+        assert_eq!([4, 3, 2, 0].map(answers), [true, true, false, false]);
+        assert!(!frames(4.0, 60.0, "").answers_keys());
     }
 
     #[test]

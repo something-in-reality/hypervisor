@@ -338,11 +338,13 @@ fn start(guest: &Guest) -> Result<Row, session::Error> {
 fn keys(guest: &Guest, variant: &Variant) -> Result<Row, session::Error> {
     guest.shell(variant.env, "work", &["typed"])?;
     let rate = during(guest, |seconds| guest.keys(seconds))?;
-    // The window holds a key's press every `session::KEY` seconds, and may cut one at either end.
-    let least = (WINDOW / session::KEY) as usize - 1;
-    let answers = rate.frames.answer.count();
-    let detail = format!("{answers} keys answered of at least {least}");
-    Ok(measured("keys", answers >= least, &rate, &detail))
+    let frames = &rate.frames;
+    let detail = format!(
+        "{} of {} keys answered",
+        frames.answer.count(),
+        frames.typed()
+    );
+    Ok(measured("keys", frames.answers_keys(), &rate, &detail))
 }
 
 /// What the Mac spends on a guest that does nothing.

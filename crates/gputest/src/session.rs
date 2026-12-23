@@ -18,7 +18,7 @@ pub const MAC: &str = "~/Library/Caches/hypervisor-scratch";
 const LIMIT: &str = "300";
 
 /// Seconds between two keys that [`Guest::keys`] types.
-pub const KEY: f64 = 0.137;
+const KEY: f64 = 0.137;
 
 /// The line between the parts of [`Guest::window`]'s answer.
 const SPLIT: &str = "--- gputest ---\n";
