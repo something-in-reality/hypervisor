@@ -152,6 +152,7 @@ fn linux(mac: u16) -> Option<u16> {
 }
 
 const CAPS_LOCK: u16 = 58;
+const F: u16 = 33;
 
 /// The modifiers in the flags of a Mac key event: the flag of either side, then the flag and the
 /// Linux key code of the left key and of the right.
@@ -162,71 +163,43 @@ const MODIFIERS: [(u64, [(u64, u16); 2]); 4] = [
     (0x10_0000, [(0x0008, 125), (0x0010, 126)]), // Command
 ];
 
-const CONTROL_AND_OPTION: [[u16; 2]; 2] = [[29, 97], [56, 100]];
-
-/// The keyboard, which either the guest or the Mac has. The guest gives it back when Control and
-/// Option are pressed and released with no other key or button between.
+/// The guest's keyboard: the Linux codes of the keys that it holds down.
 ///
 /// ```
 /// # use hypervisor_core::input::Keyboard;
 /// let mut keyboard = Keyboard::default();
-/// assert_eq!(keyboard.key(0x26, true, 0), None); // J is the Mac's.
-/// keyboard.take();
-/// let pressed = keyboard.key(0x26, true, 0).expect("the guest's");
+/// let pressed = keyboard.key(0x26, true, 0).expect("J is a key of the guest's");
 /// let released = keyboard.release();
 /// assert_eq!((pressed.len(), released.len()), (2, 2));
 /// ```
 #[derive(Default)]
-pub struct Keyboard {
-    /// The Linux codes of the keys that the guest holds down; `None` while the Mac has the keyboard.
-    held: Option<BTreeSet<u16>>,
-    /// Whether Control and Option were both down since the guest last held no key.
-    both: bool,
-    /// Whether anything else was pressed since then.
-    other: bool,
-}
+pub struct Keyboard(BTreeSet<u16>);
 
 impl Keyboard {
-    /// Gives the guest the keyboard.
-    pub fn take(&mut self) {
-        self.held.get_or_insert_default();
-    }
-
-    /// Whether the guest has the keyboard.
-    pub fn taken(&self) -> bool {
-        self.held.is_some()
-    }
-
-    /// Gives the Mac the keyboard. Returns the release of every key that the guest holds.
+    /// Returns the release of every key that is down.
     pub fn release(&mut self) -> Vec<InputEvent> {
-        let held = self.held.take().unwrap_or_default();
+        let held = std::mem::take(&mut self.0);
         held.into_iter()
             .flat_map(|code| press(code, false))
             .collect()
     }
 
-    /// A mouse button went down.
-    pub fn button(&mut self) {
-        self.other = true;
-    }
-
-    /// Returns what the guest is sent for a key event of the Mac's, or `None` where the event is
-    /// the Mac's.
+    /// Returns what the guest is sent for a key event of the Mac's, or `None` for one that is the
+    /// Mac's own: a key that the guest does not have, and Control-Command-F, which is full screen.
     ///
     /// The event is of the key `mac`, which went `down` or up, with the modifiers in `flags`
     /// (`CGEventFlags`, `NSEventModifierFlags`). The modifier keys follow `flags` alone, whatever
     /// key the event is of.
     pub fn key(&mut self, mac: u16, down: bool, flags: u64) -> Option<Vec<InputEvent>> {
-        let held = self.held.as_mut()?;
         let code = linux(mac)?;
-        if held.is_empty() {
-            (self.both, self.other) = (false, false);
+        if code == F && down && full_screen(flags) && !self.0.contains(&F) {
+            return None;
         }
         let mut hold = |code, down| {
             let changed = if down {
-                held.insert(code)
+                self.0.insert(code)
             } else {
-                held.remove(&code)
+                self.0.remove(&code)
             };
             changed.then(|| press(code, down)).into_iter().flatten()
         };
@@ -241,46 +214,16 @@ impl Keyboard {
         if code == CAPS_LOCK {
             // macOS reports a toggle once, down or up.
             events.extend([press(code, true), press(code, false)].concat());
-            self.other = true;
         } else if !modifiers.any(|&(_, modifier)| modifier == code) {
             events.extend(hold(code, down));
-        }
-        let [control, option] = CONTROL_AND_OPTION.map(|sides| sides.map(|c| held.contains(&c)));
-        self.both |= control.contains(&true) && option.contains(&true);
-        let either = CONTROL_AND_OPTION.as_flattened();
-        self.other |= held.iter().any(|code| !either.contains(code));
-        if held.is_empty() && self.both && !self.other {
-            self.held = None;
         }
         Some(events)
     }
 }
 
-/// A screen's rectangle, from its top left.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Screen {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-/// Returns the point of `screens` that is nearest to `point`, or `None` where `point` is on one of
-/// them or there are none.
-pub fn confine(point: (f64, f64), screens: &[Screen]) -> Option<(f64, f64)> {
-    let distance = |(x, y): (f64, f64)| (x - point.0).hypot(y - point.1);
-    let nearest = screens
-        .iter()
-        .map(|screen| {
-            // The last point of a screen is one before its edge.
-            let clamp = |at: f64, start, length| f64::clamp(at, start, start + length - 1.0);
-            (
-                clamp(point.0, screen.x, screen.width),
-                clamp(point.1, screen.y, screen.height),
-            )
-        })
-        .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))?;
-    (distance(nearest) >= 1.0).then_some(nearest)
+/// Whether `flags` hold Control and Command, and no other of the `MODIFIERS`.
+fn full_screen(flags: u64) -> bool {
+    MODIFIERS.map(|(either, _)| flags & either != 0) == [false, true, false, true]
 }
 
 /// A key's press (`true`) or release on the keyboard, with its `SYN_REPORT`.
@@ -452,8 +395,6 @@ mod tests {
     const J: u16 = 0x26;
     const COMMAND: u16 = 0x37;
     const RIGHT_COMMAND: u16 = 0x36;
-    const CONTROL: u16 = 0x3b;
-    const OPTION: u16 = 0x3a;
     const WITH_COMMAND: u64 = 0x10_0008;
     const WITH_RIGHT_COMMAND: u64 = 0x10_0010;
 
@@ -467,11 +408,9 @@ mod tests {
             .collect()
     }
 
-    /// What the guest is sent for each of the Mac's `events` once it has the keyboard, and then for
-    /// the keyboard's release.
+    /// What the guest is sent for each of the Mac's `events`, and then for the keyboard's release.
     fn sent(events: &[(u16, bool, u64)]) -> Vec<Vec<(u16, bool)>> {
         let mut keyboard = Keyboard::default();
-        keyboard.take();
         let mut sent: Vec<_> = events
             .iter()
             .map(|&(mac, down, flags)| keys(&keyboard.key(mac, down, flags).expect("the guest's")))
@@ -537,64 +476,6 @@ mod tests {
         assert_eq!(sent(&events), [toggle.clone(), toggle, vec![]]);
     }
 
-    /// Whether the guest still has the keyboard after `events`, with a button pressed after the
-    /// event `button`.
-    fn taken(events: &[(u16, bool, u64)], button: Option<usize>) -> bool {
-        let mut keyboard = Keyboard::default();
-        keyboard.take();
-        for (index, &(mac, down, flags)) in events.iter().enumerate() {
-            keyboard.key(mac, down, flags);
-            if button == Some(index) {
-                keyboard.button();
-            }
-        }
-        keyboard.taken()
-    }
-
-    #[test]
-    fn control_and_option_alone_give_the_mac_the_keyboard() {
-        let (control, option) = ((CONTROL, true, 0x4_0001), (OPTION, true, 0xc_0021));
-        let ups = [(CONTROL, false, 0x8_0020), (OPTION, false, 0)];
-        let alone = [control, option, ups[0], ups[1]];
-        assert!(!taken(&alone, None));
-        // The guest saw both keys go up.
-        assert_eq!(sent(&alone[..3]).concat().len(), 4);
-        // After a key that is over, too.
-        let after = [&[(J, true, 0), (J, false, 0)], &alone[..]].concat();
-        assert!(!taken(&after, None));
-
-        assert!(taken(&alone[..3], None));
-        assert!(taken(&alone, Some(1)));
-        let key = [(J, true, 0xc_0021), (J, false, 0xc_0021)];
-        let between = [&alone[..2], &key, &alone[2..]].concat();
-        assert!(taken(&between, None));
-        let command = (COMMAND, true, 0x1c_0029);
-        let with_command = [control, option, command, ups[0], ups[1]];
-        assert!(taken(&with_command, None));
-        assert!(taken(&[control, (CONTROL, false, 0)], None));
-    }
-
-    #[test]
-    fn the_pointer_stays_on_the_screens() {
-        let screen = |x, y, width, height| Screen {
-            x,
-            y,
-            width,
-            height,
-        };
-        let screens = [
-            screen(0.0, 0.0, 100.0, 50.0),
-            screen(100.0, 10.0, 200.0, 100.0),
-        ];
-        for on in [(0.0, 0.0), (99.9, 20.0), (299.5, 109.5)] {
-            assert_eq!(confine(on, &screens), None, "{on:?}");
-        }
-        assert_eq!(confine((50.0, -8.0), &screens), Some((50.0, 0.0)));
-        assert_eq!(confine((350.0, 200.0), &screens), Some((299.0, 109.0)));
-        assert_eq!(confine((40.0, 60.0), &screens), Some((40.0, 49.0)));
-        assert_eq!(confine((40.0, 60.0), &[]), None);
-    }
-
     /// Two Mac keys that were one of the guest's would release each other, and the agent's keyboard
     /// has the codes up to `KEY_MICMUTE`.
     #[test]
@@ -608,8 +489,35 @@ mod tests {
     #[test]
     fn a_key_the_guest_lacks_is_the_macs() {
         let mut keyboard = Keyboard::default();
-        keyboard.take();
         assert_eq!(keyboard.key(0x3f, true, 0x80_0000), None); // Fn
+    }
+
+    #[test]
+    fn control_command_f_is_the_macs_and_every_other_f_the_guests() {
+        const MAC_F: u16 = 0x03;
+        const CONTROL: u64 = 0x04_0001;
+        const SHIFT: u64 = 0x02_0002;
+        let both = CONTROL | WITH_COMMAND;
+        let mut keyboard = Keyboard::default();
+        assert_eq!(keyboard.key(MAC_F, true, both), None);
+        assert_eq!(
+            keyboard
+                .key(MAC_F, false, both)
+                .map(|e| keys(&e).contains(&(33, false))),
+            Some(false)
+        );
+        for flags in [0, CONTROL, WITH_COMMAND, both | SHIFT] {
+            let events = [
+                (MAC_F, true, flags),
+                (MAC_F, true, both),
+                (MAC_F, false, both),
+            ];
+            let sent: Vec<_> = sent(&events).concat();
+            let f: Vec<_> = sent.iter().filter(|(code, _)| *code == 33).collect();
+            assert_eq!(f, [&(33, true), &(33, false)], "{flags:#x}");
+        }
+        // F5 is a key like the others.
+        assert_eq!(sent(&[(0x60, true, 0)])[0], [(63, true)]);
     }
 
     fn output(display: usize, x: i32, y: i32, width: u32, height: u32) -> Output {
@@ -703,8 +611,8 @@ mod tests {
     }
 
     proptest! {
-        /// Whatever the Mac reports and whoever has the keyboard, the guest sees each key go down
-        /// and up in turn, and none is down while the Mac has the keyboard.
+        /// Whatever the Mac reports, the guest sees each key go down and up in turn, and none is
+        /// down after a release.
         #[test]
         fn a_key_goes_down_and_up_in_turn(
             steps in proptest::collection::vec(
@@ -715,24 +623,16 @@ mod tests {
             let mut keyboard = Keyboard::default();
             let mut down = BTreeSet::new();
             for (step, mac, pressed, flags) in steps {
-                let (events, macs) = match step {
-                    0 => (keyboard.release(), true),
-                    1 | 2 => {
-                        keyboard.take();
-                        (Vec::new(), false)
-                    }
-                    _ => (keyboard.key(mac, pressed, flags).unwrap_or_default(), false),
+                let events = match step {
+                    0 => keyboard.release(),
+                    _ => keyboard.key(mac, pressed, flags).unwrap_or_default(),
                 };
                 for (code, press) in keys(&events) {
                     let changed = if press { down.insert(code) } else { down.remove(&code) };
                     prop_assert!(changed);
                 }
-                prop_assert!(!macs || down.is_empty());
+                prop_assert!(step != 0 || down.is_empty());
             }
-            for (code, press) in keys(&keyboard.release()) {
-                prop_assert!(!press && down.remove(&code));
-            }
-            prop_assert!(down.is_empty());
         }
 
         /// A point of a display is where the compositor maps the axes over its layout's bounding

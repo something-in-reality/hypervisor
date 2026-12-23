@@ -78,10 +78,9 @@ module does.
 - The pointer is the Mac's cursor with the guest's image (`UPDATE_CURSOR`), so it never waits for a frame. Its
   position goes to the guest as an absolute pointer over the compositor's layout, which the session's agent
   reports. Linux shows the cursor plane only to a compositor that sets its hot spot: `nix/niri.nix`.
-- The guest has the keyboard while its window is key, and the pointer with it in full screen. Control and
-  Option alone give both back (`core::input::Keyboard`). An event tap hands over the keys before macOS acts on
-  them, and needs Accessibility. AppKit has no public call that confines the pointer, so it is put back when it
-  leaves the screens that show the guest.
+- Every key is the guest's while its window is key. An event tap hands them over before macOS acts on them, and
+  needs Accessibility. Control-Command-F, full screen, is the one shortcut that stays the Mac's
+  (`core::input::Keyboard`).
 - The guest has Vulkan through Venus, on KosmicKrisp on the Mac, and OpenGL through zink on it.
   `nix/mesa.nix` patches Mesa's Wayland WSI: without it a full-screen client's picture is sheared, since its
   row pitch (256 bytes) is not the one that niri imports (16).

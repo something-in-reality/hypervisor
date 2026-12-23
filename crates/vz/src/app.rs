@@ -253,7 +253,6 @@ fn menus(mtm: MainThreadMarker, application: &NSApplication, delegate: &AppDeleg
         menu
     };
     let option = NSEventModifierFlags::Option | COMMAND;
-    let control = NSEventModifierFlags::Control | COMMAND;
 
     let app = menu("Hypervisor");
     add(&app, "Hide Hypervisor", sel!(hide:), "h", COMMAND);
@@ -272,14 +271,14 @@ fn menus(mtm: MainThreadMarker, application: &NSApplication, delegate: &AppDeleg
     guests.setDelegate(Some(ProtocolObject::from_ref(delegate)));
 
     let window = menu("Window");
-    add(&window, "Close", sel!(performClose:), "w", COMMAND);
-    add(&window, "Minimize", sel!(performMiniaturize:), "m", COMMAND);
+    add(&window, "Close", sel!(performClose:), "", COMMAND);
+    add(&window, "Minimize", sel!(performMiniaturize:), "", COMMAND);
     add(
         &window,
         "Enter Full Screen",
         sel!(toggleFullScreen:),
         "f",
-        control,
+        NSEventModifierFlags::Control | COMMAND,
     );
     application.setWindowsMenu(Some(&window));
     application.setMainMenu(Some(&bar));

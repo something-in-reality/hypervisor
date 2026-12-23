@@ -10,16 +10,15 @@ Mac can give it. With the NixOS module it also has the Mac's clipboard, battery 
 
 ## Using it
 
-Open Hypervisor, or click its icon in the Dock: the guest that ran last boots if it is off, and its
-display opens. A display is a Mac window. The green button makes it full screen, and then nothing of the
-Mac shows. **New Display** opens another, which the guest sees as another monitor. Closing a window
-unplugs that display, and the guest runs on. Quitting the app powers the guest off, as logging out and
-shutting the Mac down do.
+Open Hypervisor, or click its icon in the Dock: the guest that ran last boots if it is off, and its display
+opens. A display is a Mac window, with the Mac's full screen. **New Display** opens another, which the guest
+sees as another monitor. Closing a window unplugs that display, and the guest runs on. Quitting the app powers
+the guest off, as logging out and shutting the Mac down do.
 
-While a display's window has the keyboard, every key is the guest's; for the keys that macOS keeps for
-itself, such as Command-Tab, the app asks for Accessibility once. In full screen the pointer stays on the
-screens that show the guest. **Press Control and Option together and let go** to give the keyboard and
-the pointer back to the Mac. A click in the display takes them again.
+While a display's window is in front, every key is the guest's; for the keys that macOS keeps for itself, such
+as Command-Tab, the app asks for Accessibility once. The one exception is macOS's shortcut for full screen,
+**Control-Command-F**: it enters full screen and leaves it. The trackpad's gestures and the hot corners stay
+the Mac's.
 
 A guest runs in a process of its own, so a second one has a second icon in the Dock. The menu **Guest**
 lists them all.
