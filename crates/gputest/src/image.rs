@@ -4,7 +4,7 @@
 use crate::session::{Error, MAC, run};
 
 /// The Mac's file, below [`MAC`], of the image that `installable` names: a flake output such as
-/// `.#gputest-image`, or an image's store path. The Mac keeps the two used last.
+/// `.#gputest-image`, or an image's store path. The Mac keeps the one used last.
 pub fn place(installable: &str) -> Result<String, Error> {
     let built = run(
         "nix",
