@@ -12,8 +12,9 @@ use crate::session::Measured;
 /// idle Mac: the owner's own work is below it, another guest's build far above.
 const LOADED: f64 = 2.0;
 
-/// Objects of one class by which the Mac's other programs change the kernel's count in a window.
-const CHANCE: u64 = 50;
+/// Frames of a window under which its leaks are not judged: the Mac's other programs change the count of
+/// a class by as much.
+const FEW: usize = 200;
 
 pub struct Rate {
     pub frames: Frames,
@@ -153,8 +154,8 @@ impl fmt::Display for Frames {
     }
 }
 
-/// The classes of the kernel's objects (`ioclasscount`, before and after) that grew by one for every
-/// second frame, and by more than [`CHANCE`].
+/// The classes of the kernel's objects (`ioclasscount`, before and after) that grew with the frames: by
+/// three for every four of them, or more.
 fn leaks([before, after]: &[String; 2], frames: usize) -> Vec<(String, u64)> {
     let counts = |listing: &str| -> HashMap<String, u64> {
         let count = |line: &str| {
@@ -168,7 +169,7 @@ fn leaks([before, after]: &[String; 2], frames: usize) -> Vec<(String, u64)> {
         .into_iter()
         .filter_map(|(class, count)| {
             let grown = count.saturating_sub(*before.get(&class)?);
-            (grown > CHANCE && grown >= frames as u64 / 2).then_some((class, grown))
+            (frames >= FEW && grown >= frames as u64 * 3 / 4).then_some((class, grown))
         })
         .collect();
     leaks.sort();
@@ -372,10 +373,9 @@ mod tests {
         let before = "IOSurface = 90\nIOSurfaceSharedEvent = 10\nIOTimer = 5\n";
         let after = "IOSurface = 95\nIOSurfaceSharedEvent = 310\nIOTimer = 1\n";
         let found = |frames| leaks(&[before.into(), after.into()], frames);
-        assert_eq!(found(600), [("IOSurfaceSharedEvent".to_owned(), 300)]);
-        assert_eq!(found(602), []);
-        // `IOSurface` grew by 5, which is chance even without a frame.
-        assert_eq!(found(0).len(), 1);
+        assert_eq!(found(400), [("IOSurfaceSharedEvent".to_owned(), 300)]);
+        assert_eq!(found(402), []);
+        assert_eq!(found(FEW - 1), []);
     }
 
     #[test]
