@@ -24,9 +24,9 @@ use crate::console::Console;
 use crate::control::{self, Request, State};
 use crate::session::Session;
 use crate::store::{Guest, Store};
-use crate::{Error, command, file, report};
+use crate::{Error, command, file, report, room};
 
-/// How often the links to the guest are looked after.
+/// How often the links to the guest and the room for its disk are looked after.
 const TICK: Duration = Duration::from_secs(2);
 /// How long the guest has to power off before its power is cut.
 const POWERS_OFF: Duration = Duration::from_secs(45);
@@ -167,6 +167,7 @@ fn raise_descriptors() {
 /// What stays through every boot.
 struct Running {
     guest: Guest,
+    screens: Screens,
     console: Arc<Console>,
     gpu: Gpu,
     /// When the last machine was started.
@@ -205,6 +206,7 @@ impl Running {
         };
         Ok(Running {
             guest,
+            screens,
             console,
             gpu,
             started,
@@ -299,12 +301,23 @@ impl Running {
         .map_err(file(&path))
     }
 
-    /// Waits until the machine of `boot` has stopped. Returns whether the guest boots again.
+    /// Waits until the machine of `boot` has stopped, and pauses it while its disk has no room to grow.
+    /// Returns whether the guest boots again.
     fn ended(&self, machine: &Machine, boot: u32) -> Result<bool, Error> {
         let started = Instant::now();
+        let mut paused = false;
         loop {
-            match self.received.recv() {
-                Ok(Event::Quit) | Err(_) => {
+            match self.received.recv_timeout(TICK) {
+                Err(RecvTimeoutError::Timeout) => {
+                    let enough = room::enough(&self.guest.disk(), paused).unwrap_or(true);
+                    if enough == paused {
+                        paused = self.pause(machine, !enough);
+                    }
+                }
+                Ok(Event::Quit) | Err(RecvTimeoutError::Disconnected) => {
+                    if paused {
+                        self.pause(machine, false);
+                    }
                     self.power_off(machine, boot);
                     return Ok(false);
                 }
@@ -330,6 +343,26 @@ impl Running {
                 Ok(Event::Stopped(..)) => {}
             }
         }
+    }
+
+    /// Pauses the machine for want of room on the Mac's disk, or resumes it. Returns whether it is paused.
+    fn pause(&self, machine: &Machine, paused: bool) -> bool {
+        let done = match paused {
+            true => machine.pause(),
+            false => machine.resume(),
+        };
+        if let Err(error) = done {
+            eprintln!("{}", chain(&error));
+            return !paused;
+        }
+        match paused {
+            true => {
+                let looking = self.screens.any_open();
+                thread::spawn(move || tell(looking, &Error::Full(room::ENOUGH)));
+            }
+            false => eprintln!("the guest goes on"),
+        }
+        paused
     }
 
     /// Powers the guest off, by force after [`POWERS_OFF`].

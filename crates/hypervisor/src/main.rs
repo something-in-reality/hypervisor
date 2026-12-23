@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use hypervisor_core::chain;
+use hypervisor_core::config::Bytes;
 
 use store::Store;
 
@@ -16,6 +17,7 @@ mod console;
 mod control;
 #[cfg(target_os = "macos")]
 mod guest;
+mod room;
 #[cfg(target_os = "macos")]
 mod session;
 mod store;
@@ -81,6 +83,8 @@ enum Error {
     /// The machine failed while the guest ran.
     #[error("the guest's machine stopped: {0}")]
     Failed(String),
+    #[error("the Mac's disk is full: the guest is paused, and goes on once {0} are free")]
+    Full(Bytes),
     #[error("the app was not opened")]
     Open(#[source] std::io::Error),
     #[error("`{0}` is not in Hypervisor.app, which runs the guests")]

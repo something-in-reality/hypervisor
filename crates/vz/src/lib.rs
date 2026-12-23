@@ -295,6 +295,21 @@ impl Machine {
         .unwrap_or_else(|_| Err(unanswered("request stop")))
     }
 
+    /// Stands the machine still until [`Machine::resume`].
+    #[expect(unsafe_code, reason = "VZVirtualMachine calls on its own queue")]
+    pub fn pause(&self) -> Result<(), Error> {
+        self.complete("pause", |vm, handler| unsafe {
+            vm.pauseWithCompletionHandler(handler)
+        })
+    }
+
+    #[expect(unsafe_code, reason = "VZVirtualMachine calls on its own queue")]
+    pub fn resume(&self) -> Result<(), Error> {
+        self.complete("resume", |vm, handler| unsafe {
+            vm.resumeWithCompletionHandler(handler)
+        })
+    }
+
     /// Stops the machine at once, as pulling its power does.
     #[expect(unsafe_code, reason = "VZVirtualMachine calls on its own queue")]
     pub fn stop(&self) -> Result<(), Error> {
