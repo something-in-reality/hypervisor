@@ -34,7 +34,7 @@ struct Mac {
     peer: Mutex<Option<Arc<Peer>>>,
     /// The files the last `text/uri-list` given to the guest named.
     served: Served,
-    /// `~/<COPIES>`, where the guest's files the Mac cannot see are copied.
+    /// `~/<COPIES>`, where the guest's files are copied.
     copies: PathBuf,
     /// Held while a guest selection is copied to the pasteboard, so copies land in order.
     copying: Mutex<()>,
@@ -135,8 +135,8 @@ impl Mac {
         }
     }
 
-    /// Copies the guest's selection to the pasteboard: its text, its PNG image, and its files,
-    /// each at the same path when the Mac has a file there, else copied.
+    /// Copies the guest's selection to the pasteboard: its text, its PNG image, and copies of its
+    /// files.
     fn copy(&self, types: &[String]) -> std::io::Result<()> {
         let (Some(peer), Some(pasteboard)) = (self.peer(), &self.pasteboard) else {
             return Ok(());

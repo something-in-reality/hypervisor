@@ -29,7 +29,7 @@ pub const PNG: &str = "image/png";
 /// Files, as `file://` URIs, one per line.
 pub const URI_LIST: &str = "text/uri-list";
 
-/// The directory below the user's home where a side copies the other side's files it cannot see.
+/// The directory below the user's home where a side copies the other side's files.
 pub const COPIES: &str = "Downloads/clipboard";
 
 /// The MIME types a Wayland client may offer text under, in order of preference.
@@ -333,26 +333,23 @@ impl Served {
         *self.0.lock().unwrap() = paths;
     }
 
-    /// Opens `path` for reading; `None` for a file that was not named or cannot be opened.
+    /// Opens `path` for reading; `None` for one that was not named, cannot be opened or is no file, as a
+    /// folder.
     pub fn open(&self, path: &Path) -> Option<File> {
-        let named = self.0.lock().unwrap();
-        named
-            .iter()
-            .any(|named| named == path)
-            .then(|| File::open(path).ok())?
+        if !self.0.lock().unwrap().iter().any(|named| named == path) || !path.is_file() {
+            return None;
+        }
+        File::open(path).ok()
     }
 }
 
-/// Where the files the other side's clipboard names are found here: each at the same path when a
-/// file is there, else copied by `peer` into the directory `copies` under its name. Files neither
-/// found nor copied are left out.
+/// Copies the files that the other side's clipboard names into the directory `copies`, each under its name,
+/// and where they are there. One that can't be copied is left out. A path means a file of the other side
+/// alone: a file at that path here is this side's own, and the other side is not to have it.
 pub fn localize(peer: &Peer, paths: &[PathBuf], copies: &Path) -> Vec<PathBuf> {
     paths
         .iter()
         .filter_map(|path| {
-            if path.is_file() {
-                return Some(path.clone());
-            }
             let copy = copies.join(path.file_name()?);
             std::fs::create_dir_all(copies).ok()?;
             let mut file = File::create(&copy).ok()?;
@@ -464,24 +461,19 @@ mod tests {
     }
 
     #[test]
-    fn files_are_found_at_the_same_path_or_copied() {
+    fn files_are_copied_and_a_path_is_never_one_of_this_side_s_own() {
         let dir = tempfile::tempdir().unwrap();
-        let shared = dir.path().join("shared.txt");
-        std::fs::write(&shared, "seen by both").unwrap();
-        let real = dir.path().join("real.bin");
+        let own = dir.path().join("id_ed25519");
+        std::fs::write(&own, "this side's").unwrap();
+        let theirs = dir.path().join("theirs");
         let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
-        std::fs::write(&real, &data).unwrap();
-        let only_mac = dir.path().join("mac/only here.bin");
-        let (_mac, guest) = pair(fixed("", Some((only_mac.clone(), real))), fixed("", None));
+        std::fs::write(&theirs, &data).unwrap();
+        let (_other, peer) = pair(fixed("", Some((own.clone(), theirs))), fixed("", None));
 
         let copies = dir.path().join("Downloads/clipboard");
-        let found = localize(
-            &guest,
-            &[shared.clone(), dir.path().join("mac/gone"), only_mac],
-            &copies,
-        );
-        assert_eq!(found, [shared, copies.join("only here.bin")]);
-        assert_eq!(std::fs::read(copies.join("only here.bin")).unwrap(), data);
+        let found = localize(&peer, &[own, dir.path().join("gone")], &copies);
+        assert_eq!(found, [copies.join("id_ed25519")]);
+        assert_eq!(std::fs::read(&found[0]).unwrap(), data);
         assert!(!copies.join("gone").exists());
     }
 
@@ -493,7 +485,12 @@ mod tests {
         std::fs::write(&other, "other").unwrap();
         let served = Served::default();
         assert!(served.open(&named).is_none());
-        served.name(vec![named.clone(), dir.path().join("missing")]);
+        served.name(vec![
+            named.clone(),
+            dir.path().join("missing"),
+            dir.path().into(),
+        ]);
+        assert!(served.open(dir.path()).is_none());
         let mut text = String::new();
         served
             .open(&named)

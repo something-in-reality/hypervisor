@@ -175,8 +175,8 @@ impl Session {
         }
     }
 
-    /// Writes the Mac's clipboard in `mime` to `to`. Files a `text/uri-list` names that the guest
-    /// does not have at the same path are copied into `~/<COPIES>` first.
+    /// Writes the Mac's clipboard in `mime` to `to`. The files that a `text/uri-list` names are
+    /// copied into `~/<COPIES>` first.
     fn paste(&self, mime: &str, to: OwnedFd) -> io::Result<()> {
         let data = self.peer().want(mime)?;
         let data = if mime == URI_LIST {
