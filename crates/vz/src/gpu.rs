@@ -44,8 +44,9 @@ impl Gpu {
         self.0.configuration()
     }
 
-    /// Drops what is left of a machine that is gone. `restarted` is not called for it afterwards.
-    pub fn clear(&self) {
+    /// Drops what is left of a machine that is gone, for the next one. `restarted` is not called for it
+    /// afterwards. An error if the renderer still waits for the Mac's driver after [`CLEARS`].
+    pub fn clear(&self) -> Result<(), Error> {
         let (cleared, done) = mpsc::channel();
         let device = OnQueue(self.0.clone());
         self.0.ivars().queue.exec_sync(move || {
@@ -54,10 +55,19 @@ impl Gpu {
             device.ivars().device.take();
             device.job(Job::Unplugged(cleared));
         });
-        // An error is the end of the renderer's thread, which said why.
-        let _ = done.recv();
+        match done.recv_timeout(CLEARS) {
+            // The renderer dropped the sender: nothing is left.
+            Err(mpsc::RecvTimeoutError::Disconnected) | Ok(()) => Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::Framework {
+                operation: "gpu",
+                message: "the Mac's GPU driver does not answer".into(),
+            }),
+        }
     }
 }
+
+/// How long the renderer has to drop a machine's contexts and memory.
+const CLEARS: Duration = Duration::from_secs(10);
 
 /// The host-visible region's size: the guest's mapped Vulkan memory at once.
 const REGION: u64 = 8 << 30;

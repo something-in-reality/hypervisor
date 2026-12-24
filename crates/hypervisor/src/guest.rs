@@ -35,6 +35,8 @@ const STARTING: Duration = Duration::from_millis(250);
 const STARTS: Duration = Duration::from_secs(60);
 /// How long the guest has to power off before its power is cut.
 const POWERS_OFF: Duration = Duration::from_secs(45);
+/// How long the guest has for its last sync before that.
+const SYNCS: Duration = Duration::from_secs(10);
 /// How often the power button is pressed meanwhile: a guest that boots does not see it at first.
 const PRESS: Duration = Duration::from_secs(5);
 /// The most open descriptors that macOS grants a process: `OPEN_MAX` in setrlimit(2).
@@ -249,12 +251,12 @@ impl Running {
             })?;
             *self.input.lock().unwrap() = None;
             drop(machine);
-            self.gpu.clear();
             // What is left of the last boot means nothing to the next, but for a quit.
             let quit = self.received.try_iter().any(|e| matches!(e, Event::Quit));
             if quit || !again {
                 break;
             }
+            self.gpu.clear()?;
         }
         Ok(())
     }
@@ -391,8 +393,12 @@ impl Running {
                 }
             }
         }
-        let synced = connect(machine).and_then(|mut agent| agent.ask(&ToGuest::Sync));
-        log!("the guest does not power off: its power is cut; its last sync: {synced:?}");
+        let (synced, sync) = mpsc::channel();
+        if let Ok(mut agent) = connect(machine, SYNCS) {
+            thread::spawn(move || synced.send(agent.ask(&ToGuest::Sync)));
+        }
+        let sync = sync.recv_timeout(SYNCS);
+        log!("the guest does not power off: its power is cut; its last sync: {sync:?}");
         cut(machine);
     }
 }
@@ -469,7 +475,7 @@ impl Links<'_> {
         self.ticked = now;
         let new = self.agent.is_none();
         if new {
-            self.agent = connect(self.machine).ok();
+            self.agent = connect(self.machine, TICK).ok();
         }
         if let Some(agent) = &mut self.agent {
             let clock = (new || slept).then(SystemTime::now);
@@ -492,11 +498,11 @@ impl Links<'_> {
     }
 }
 
-/// Connects to the guest's agent, which then has [`TICK`] for each answer.
-fn connect(machine: &Machine) -> io::Result<Agent<Connection>> {
+/// Connects to the guest's agent, which then has `limit` for each answer.
+fn connect(machine: &Machine, limit: Duration) -> io::Result<Agent<Connection>> {
     let connection = machine.connect(protocol::PORT)?;
     for timeout in [Timeout::Recv, Timeout::Send] {
-        set_socket_timeout(&connection, timeout, Some(TICK))?;
+        set_socket_timeout(&connection, timeout, Some(limit))?;
     }
     Ok(Agent::new(connection))
 }

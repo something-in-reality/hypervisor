@@ -6,6 +6,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hypervisor_core::log;
 use hypervisor_core::protocol::{Power, ToGuest, ToHost};
 
+/// The longest answer that is read, in bytes.
+const ANSWER: u64 = 4096;
+
 pub struct Agent<S> {
     stream: BufReader<S>,
     /// The power last sent.
@@ -26,7 +29,7 @@ impl<S: Read + Write> Agent<S> {
         line.push(b'\n');
         self.stream.get_mut().write_all(&line)?;
         let mut line = String::new();
-        self.stream.read_line(&mut line)?;
+        (&mut self.stream).take(ANSWER).read_line(&mut line)?;
         Ok(serde_json::from_str(&line)?)
     }
 
@@ -129,6 +132,9 @@ mod tests {
         theirs.write_all(b"login: \n").unwrap();
         let error = Agent::new(ours).ask(&ToGuest::Sync).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        thread::spawn(move || while theirs.write_all(&[b' '; 4096]).is_ok() {});
+        assert!(Agent::new(ours).ask(&ToGuest::Sync).is_err());
     }
 
     #[test]
