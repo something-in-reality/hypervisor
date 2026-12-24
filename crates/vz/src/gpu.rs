@@ -15,6 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ffi::c_void;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -78,6 +79,14 @@ const REGION: u64 = 8 << 30;
 /// Guest RAM is mapped in the largest of these aligned windows that is all RAM, or as asked.
 const WINDOWS: [u64; 3] = [1 << 30, 64 << 20, 2 << 20];
 
+/// A blob's memory in the host-visible region.
+struct Placed {
+    size: u64,
+    /// Whether the region refused it, so that unmapping it fails and the guest never sees the memory.
+    refused: Rc<Cell<bool>>,
+    _memory: Mapped,
+}
+
 /// A request's element, and how many times the driver had reset the device when it was taken.
 /// A reset ends the queue the element came from, so an element taken before one is dropped
 /// unanswered.
@@ -126,8 +135,8 @@ pub(crate) struct Ivars {
     /// How many times the driver has reset the device.
     resets: Arc<AtomicU64>,
     device: RefCell<Option<Retained<VZCustomVirtioDevice>>>,
-    /// What is mapped in the host-visible region: each one's offset, size and memory.
-    mapped: RefCell<HashMap<u64, (u64, Mapped)>>,
+    /// What the guest has at each offset of the host-visible region, until it is unmapped.
+    mapped: RefCell<HashMap<u64, Placed>>,
     /// The displays, which take the flushed frames.
     screens: Screens,
 }
@@ -350,20 +359,23 @@ impl GpuDevice {
         let region =
             (device.as_ref()).and_then(|device| device.sharedMemoryRegions().firstObject());
         let mapped = self.ivars().mapped.borrow_mut().remove(&offset);
-        let (Some(region), Some((size, memory))) = (region, mapped) else {
+        let (Some(region), Some(placed)) = (region, mapped) else {
             return then();
         };
-        let held = Cell::new(Some((memory, then)));
+        let size = placed.size;
+        let held = Cell::new(Some((placed, then)));
         let handler = RcBlock::new(move |failure: *mut NSError| {
-            let Some((memory, then)) = held.take() else {
+            let Some((placed, then)) = held.take() else {
                 return;
             };
-            if let Some(failure) = unsafe { failure.as_ref() } {
+            if let Some(failure) = unsafe { failure.as_ref() }
+                && !placed.refused.get()
+            {
                 log!(
                     "gpu: unmap {size:#x} bytes at offset {offset:#x}: {}",
                     crate::message(failure)
                 );
-                std::mem::forget(memory);
+                std::mem::forget(placed);
             }
             then();
         });
@@ -420,13 +432,19 @@ impl GpuDevice {
                 let (Some(region), Entry::Vacant(free)) = (region, mapped.entry(offset)) else {
                     return answer(&resets, &taken, &error);
                 };
-                free.insert((size, memory));
+                let refused = Rc::new(Cell::new(false));
+                free.insert(Placed {
+                    size,
+                    refused: Rc::clone(&refused),
+                    _memory: memory,
+                });
                 drop(mapped);
                 let ok = reply.bytes;
                 let handler = RcBlock::new(move |failure: *mut NSError| {
                     match unsafe { failure.as_ref() } {
                         None => answer(&resets, &taken, &ok),
                         Some(failure) => {
+                            refused.set(true);
                             log!(
                                 "gpu: map {size:#x} bytes at {address:#x} to offset {offset:#x}: {}",
                                 crate::message(failure)
