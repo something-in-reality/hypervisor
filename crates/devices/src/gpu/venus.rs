@@ -1,11 +1,12 @@
 //! Venus through rutabaga_gfx and virglrenderer: the renderer of the Mac's virtio-gpu device.
 
+use magma_gpu::util::{Handle, MAGMA_MAP_ACCESS_RW, MemoryMapping};
 use rutabaga_gfx::{
     RUTABAGA_CAPSET_VENUS, ResourceCreateBlob, Rutabaga, RutabagaBuilder, RutabagaComponentType,
     RutabagaError, RutabagaFence, RutabagaFenceHandler, RutabagaIovec,
 };
 
-use super::{CreateBlob, Fence, Refused, Region, Renderer, Ring};
+use super::{CreateBlob, Fence, Mapped, Refused, Region, Renderer, Ring};
 use crate::Error;
 use crate::virtio_gpu::{FLAG_FENCE, FLAG_INFO_RING_IDX};
 use hypervisor_core::log;
@@ -138,19 +139,17 @@ impl Renderer for Venus {
             .map_err(refused)
     }
 
-    /// Where virglrenderer maps the shm behind a blob's Vulkan memory on the Mac; elsewhere blobs
-    /// are exported as descriptors, which this device does not map.
-    #[cfg(target_os = "macos")]
-    fn map(&mut self, resource_id: u32) -> Result<u64, Refused> {
-        self.0
-            .map(resource_id)
-            .map(|mapping| mapping.ptr)
-            .map_err(refused)
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn map(&mut self, _: u32) -> Result<u64, Refused> {
-        Err(Refused)
+    fn map(&mut self, resource_id: u32, size: u64) -> Result<Mapped, Refused> {
+        let memory = self.0.export_blob(resource_id).map_err(refused)?;
+        let mapping = Handle::try_from(memory).and_then(|memory| {
+            MemoryMapping::from_safe_descriptor(
+                memory.os_handle,
+                size as usize,
+                MAGMA_MAP_ACCESS_RW,
+            )
+        });
+        let mapping = mapping.map_err(|error| refused(error.into()))?;
+        Ok(Mapped::new(mapping.as_raw_mapping().ptr, mapping))
     }
 
     fn map_info(&mut self, resource_id: u32) -> Result<u32, Refused> {

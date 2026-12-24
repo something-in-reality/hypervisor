@@ -6,12 +6,14 @@
 #![expect(
     unsafe_code,
     reason = "a subclass of NSObject, without `Drop`, implementing the custom device delegates' \
-              signatures; copies from guest memory the framework maps; host memory the renderer \
-              keeps mapped while its blob lives"
+              signatures; copies from guest memory the framework maps; host memory that is held \
+              for as long as the framework maps it"
 )]
 
 use hypervisor_core::log;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -19,7 +21,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use hypervisor_devices::gpu::{self, Display, Fences, Frame, Reply, Venus, Wait};
+use hypervisor_devices::gpu::{self, Display, Fences, Frame, Mapped, Reply, Venus, Wait};
 use hypervisor_devices::virtio_gpu;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -53,6 +55,7 @@ impl Gpu {
             let OnQueue(device) = { device };
             device.forget();
             device.ivars().device.take();
+            device.ivars().mapped.take();
             device.job(Job::Unplugged(cleared));
         });
         match done.recv_timeout(CLEARS) {
@@ -92,9 +95,9 @@ enum Answer {
     Request(Taken, Reply),
     /// A new configuration space: a display plugged in, its new mode, or unplugged.
     Config(Vec<u8>),
-    /// A reset's first half: the blobs to unmap from the host-visible region, each by offset
-    /// and size. The sender is dropped once every one is unmapped.
-    Unmap(Vec<(u64, u64)>, mpsc::Sender<()>),
+    /// A reset's first half: what is mapped in the host-visible region is unmapped. The sender is
+    /// dropped once all of it is.
+    Unmap(mpsc::Sender<()>),
     /// A reset's second half: the renderer holds nothing of the last driver's.
     Reset,
 }
@@ -123,6 +126,8 @@ pub(crate) struct Ivars {
     /// How many times the driver has reset the device.
     resets: Arc<AtomicU64>,
     device: RefCell<Option<Retained<VZCustomVirtioDevice>>>,
+    /// What is mapped in the host-visible region: each one's offset, size and memory.
+    mapped: RefCell<HashMap<u64, (u64, Mapped)>>,
     /// The displays, which take the flushed frames.
     screens: Screens,
 }
@@ -280,6 +285,7 @@ impl GpuDevice {
             pending,
             resets,
             device: RefCell::new(None),
+            mapped: RefCell::default(),
             screens: screens.clone(),
         };
         let this: Retained<Self> =
@@ -296,7 +302,14 @@ impl GpuDevice {
                     match answer {
                         Answer::Request(taken, reply) => device.0.reply(taken, reply),
                         Answer::Config(config) => device.0.reconfigure(&config),
-                        Answer::Unmap(mapped, unmapped) => device.0.unmap(mapped, unmapped),
+                        Answer::Unmap(all) => {
+                            let offsets: Vec<u64> =
+                                device.0.ivars().mapped.borrow().keys().copied().collect();
+                            for offset in offsets {
+                                let all = all.clone();
+                                device.0.unmap(offset, move || drop(all));
+                            }
+                        }
                         // A fence the last driver's contexts signalled since the reset began
                         // is forgotten with them.
                         Answer::Reset => drop(device.0.ivars().pending.0.borrow_mut().reset()),
@@ -330,29 +343,31 @@ impl GpuDevice {
         }
     }
 
-    /// Unmaps the last driver's blobs from the host-visible region, and drops `unmapped` once
-    /// every one is unmapped.
-    fn unmap(&self, mapped: Vec<(u64, u64)>, unmapped: mpsc::Sender<()>) {
+    /// Unmaps what is mapped at `offset` in the host-visible region, then lets go of its memory and
+    /// calls `then`. Memory that the region would not let go of stays.
+    fn unmap(&self, offset: u64, then: impl FnOnce() + 'static) {
         let device = self.ivars().device.borrow();
-        let Some(region) = device
-            .as_ref()
-            .and_then(|device| device.sharedMemoryRegions().firstObject())
-        else {
-            return;
+        let region =
+            (device.as_ref()).and_then(|device| device.sharedMemoryRegions().firstObject());
+        let mapped = self.ivars().mapped.borrow_mut().remove(&offset);
+        let (Some(region), Some((size, memory))) = (region, mapped) else {
+            return then();
         };
-        for (offset, size) in mapped {
-            let unmapped = Cell::new(Some(unmapped.clone()));
-            let handler = RcBlock::new(move |failure: *mut NSError| {
-                if let Some(failure) = unsafe { failure.as_ref() } {
-                    log!(
-                        "gpu: unmap {size:#x} bytes at offset {offset:#x}: {}",
-                        crate::message(failure)
-                    );
-                }
-                unmapped.take();
-            });
-            unsafe { region.unmapMemoryAtOffset_size_completionHandler(offset, size, &handler) };
-        }
+        let held = Cell::new(Some((memory, then)));
+        let handler = RcBlock::new(move |failure: *mut NSError| {
+            let Some((memory, then)) = held.take() else {
+                return;
+            };
+            if let Some(failure) = unsafe { failure.as_ref() } {
+                log!(
+                    "gpu: unmap {size:#x} bytes at offset {offset:#x}: {}",
+                    crate::message(failure)
+                );
+                std::mem::forget(memory);
+            }
+            then();
+        });
+        unsafe { region.unmapMemoryAtOffset_size_completionHandler(offset, size, &handler) };
     }
 
     /// Gives the guest the renderer's answer to a request: now, at its fence, or once its blob
@@ -394,14 +409,19 @@ impl GpuDevice {
                 }
             }
             Wait::Map {
-                address,
+                memory,
                 offset,
                 size,
                 error,
             } => {
-                let Some(region) = device.sharedMemoryRegions().firstObject() else {
+                let address = memory.address();
+                let region = device.sharedMemoryRegions().firstObject();
+                let mut mapped = ivars.mapped.borrow_mut();
+                let (Some(region), Entry::Vacant(free)) = (region, mapped.entry(offset)) else {
                     return answer(&resets, &taken, &error);
                 };
+                free.insert((size, memory));
+                drop(mapped);
                 let ok = reply.bytes;
                 let handler = RcBlock::new(move |failure: *mut NSError| {
                     match unsafe { failure.as_ref() } {
@@ -424,23 +444,8 @@ impl GpuDevice {
                     )
                 };
             }
-            Wait::Unmap { offset, size } => {
-                let Some(region) = device.sharedMemoryRegions().firstObject() else {
-                    return answer(&resets, &taken, &reply.bytes);
-                };
-                let ok = reply.bytes;
-                let handler = RcBlock::new(move |failure: *mut NSError| {
-                    if let Some(failure) = unsafe { failure.as_ref() } {
-                        log!(
-                            "gpu: unmap {size:#x} bytes at offset {offset:#x}: {}",
-                            crate::message(failure)
-                        );
-                    }
-                    answer(&resets, &taken, &ok);
-                });
-                unsafe {
-                    region.unmapMemoryAtOffset_size_completionHandler(offset, size, &handler)
-                };
+            Wait::Unmap { offset } => {
+                self.unmap(offset, move || answer(&resets, &taken, &reply.bytes));
             }
         }
     }
@@ -543,13 +548,10 @@ fn render(
                 continue;
             }
             Job::Reset => {
-                // The region lets go of the blobs' memory before the renderer frees it: the
-                // receiver ends when the device's queue has unmapped them all.
+                // The next driver finds the region empty: the receiver ends when the device's queue
+                // has unmapped all of it.
                 let (unmapped, all) = mpsc::channel::<()>();
-                if answers
-                    .send(OnQueue(Answer::Unmap(gpu.mapped(), unmapped)))
-                    .is_err()
-                {
+                if answers.send(OnQueue(Answer::Unmap(unmapped))).is_err() {
                     return;
                 }
                 if all.recv_timeout(Duration::from_secs(5)) == Err(mpsc::RecvTimeoutError::Timeout)

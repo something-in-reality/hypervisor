@@ -1,6 +1,7 @@
 //! A display's presenter: the thread that copies the guest's newest frame into the window's
 //! `CAMetalLayer`, and the frames' way to it from the GPU device.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use hypervisor_core::display::{Clock, DRAWABLES, Event, Frames, Mailbox};
 use hypervisor_core::log;
-use hypervisor_devices::gpu::{Frame, Pixels};
+use hypervisor_devices::gpu::{Frame, Mapped, Pixels};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -31,8 +32,7 @@ use super::record::record;
 use super::wall;
 
 /// The pixels of the guest's scanouts, which the GPU copies into drawables directly: a Metal
-/// buffer holding a 2D resource's pixels, or over the renderer's host memory behind a blob
-/// resource.
+/// buffer holding a 2D resource's pixels, or over a blob resource's memory.
 #[derive(Clone)]
 pub struct FrameBuffer(Retained<ProtocolObject<dyn MTLBuffer>>);
 
@@ -48,17 +48,20 @@ impl Pixels for FrameBuffer {
         Some(pixels)
     }
 
-    fn host(address: u64, len: usize) -> Option<Self> {
+    fn host(memory: Mapped, len: usize) -> Option<Self> {
         let device = MTLCreateSystemDefaultDevice()?;
+        let address = memory.address();
         let bytes = NonNull::new(address as *mut c_void)?;
-        // Page-aligned host memory of `len` bytes that the renderer keeps while the blob lives,
-        // and the device drops this buffer with the blob.
+        // Metal calls the block when nothing reads the buffer any more, copies included.
+        let memory = Cell::new(Some(memory));
+        let unused = RcBlock::new(move |_: NonNull<c_void>, _: usize| drop(memory.take()));
+        // Page-aligned host memory of `len` bytes, mapped until then.
         let buffer = unsafe {
             device.newBufferWithBytesNoCopy_length_options_deallocator(
                 bytes,
                 len,
                 MTLResourceOptions::StorageModeShared,
-                None,
+                Some(&unused),
             )
         };
         if buffer.is_none() {

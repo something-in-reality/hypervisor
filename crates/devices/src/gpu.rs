@@ -2,8 +2,10 @@
 //! resources (the guest's dumb buffers) in host memory for the scanout.
 
 use hypervisor_core::log;
+use std::any::Any;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::DerefMut;
+use std::sync::Arc;
 
 use zerocopy::IntoBytes;
 
@@ -33,6 +35,27 @@ pub struct CreateBlob {
     pub size: u64,
 }
 
+/// A blob's memory, page-aligned, mapped on the host for as long as a clone of this lives.
+#[derive(Clone)]
+pub struct Mapped {
+    address: u64,
+    _mapping: Arc<dyn Any + Send + Sync>,
+}
+
+impl Mapped {
+    /// The memory at `address`, which `mapping` keeps mapped until it is dropped.
+    pub fn new(address: u64, mapping: impl Any + Send + Sync) -> Mapped {
+        Mapped {
+            address,
+            _mapping: Arc::new(mapping),
+        }
+    }
+
+    pub fn address(&self) -> u64 {
+        self.address
+    }
+}
+
 /// What the device forwards to: the guest's contexts, their command streams and fences, and the
 /// blob resources they share with the guest.
 pub trait Renderer {
@@ -60,9 +83,8 @@ pub trait Renderer {
     /// Gives context `ctx_id` the resource.
     fn attach(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Refused>;
     fn detach(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Refused>;
-    /// Maps a blob that is not mapped: the host address of its memory, page-aligned and kept
-    /// while the blob lives.
-    fn map(&mut self, resource_id: u32) -> Result<u64, Refused>;
+    /// Maps the `size` bytes of a blob's memory, which outlive the blob while they are mapped.
+    fn map(&mut self, resource_id: u32, size: u64) -> Result<Mapped, Refused>;
     /// How the guest may cache a blob's mapping (`VIRTIO_GPU_MAP_CACHE_*`).
     fn map_info(&mut self, resource_id: u32) -> Result<u32, Refused>;
 }
@@ -179,16 +201,16 @@ pub enum Wait {
     Now,
     /// The fence.
     Fence(Ring, u64),
-    /// Mapping `size` bytes of host memory at `address` at `offset` in the host-visible region;
-    /// on failure the answer is `error`.
+    /// Mapping `size` bytes of `memory` at `offset` in the host-visible region; on failure the
+    /// answer is `error`.
     Map {
-        address: usize,
+        memory: Mapped,
         offset: u64,
         size: u64,
         error: Vec<u8>,
     },
-    /// Unmapping `size` bytes at `offset` in the host-visible region.
-    Unmap { offset: u64, size: u64 },
+    /// Unmapping what is mapped at `offset` in the host-visible region.
+    Unmap { offset: u64 },
     /// Display `display` copying frame `frame` for the screen: a flush is answered then, so a
     /// driver that waits for the answer reuses no buffer the copy still reads; a `paced` one
     /// (fenced, from a driver that accepted `F_FLUSH_REFRESH`) at the display's first refresh
@@ -210,9 +232,8 @@ pub struct Reply {
 pub trait Pixels: DerefMut<Target = [u8]> + Sized + 'static {
     /// `len` zeroed bytes; `None` when the host has no memory for them.
     fn zeroed(len: usize) -> Option<Self>;
-    /// The `len` bytes of host memory at `address`, which the renderer keeps while the blob
-    /// resource they back lives; `None` when they cannot be shown from there.
-    fn host(address: u64, len: usize) -> Option<Self>;
+    /// The first `len` bytes of `memory`; `None` when they cannot be shown from there.
+    fn host(memory: Mapped, len: usize) -> Option<Self>;
 }
 
 impl Pixels for Vec<u8> {
@@ -220,7 +241,7 @@ impl Pixels for Vec<u8> {
         Some(vec![0; len])
     }
 
-    fn host(_address: u64, _len: usize) -> Option<Self> {
+    fn host(_memory: Mapped, _len: usize) -> Option<Self> {
         None
     }
 }
@@ -268,23 +289,23 @@ impl Backing {
     }
 }
 
-/// A blob resource: its size, the host address of its memory once the renderer has mapped it, its
-/// offset in the host-visible region while the guest maps it, and its host memory as pixels once
-/// a scanout shows it.
+/// A blob resource: its size, its memory once the renderer has mapped it, its offset in the
+/// host-visible region while the guest maps it, and its memory as pixels once a scanout shows it.
 struct Blob<P> {
     size: u64,
-    address: Option<u64>,
+    memory: Option<Mapped>,
     offset: Option<u64>,
     pixels: Option<P>,
 }
 
 impl<P> Blob<P> {
-    /// The host address of the blob's memory, which the renderer maps at the first use.
-    fn address(&mut self, renderer: &mut impl Renderer, resource_id: u32) -> Result<u64, Refused> {
-        if self.address.is_none() {
-            self.address = Some(renderer.map(resource_id)?);
-        }
-        self.address.ok_or(Refused)
+    /// The blob's memory, which the renderer maps at the first use.
+    fn memory(&mut self, renderer: &mut impl Renderer, id: u32) -> Result<Mapped, Refused> {
+        let memory = match self.memory.take() {
+            Some(memory) => memory,
+            None => renderer.map(id, self.size)?,
+        };
+        Ok(self.memory.insert(memory).clone())
     }
 }
 
@@ -425,17 +446,9 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
         std::mem::take(&mut self.left) && !crate::virtio_gpu::kernel(features)
     }
 
-    /// The blobs mapped in the host-visible region: each one's offset and size.
-    pub fn mapped(&self) -> Vec<(u64, u64)> {
-        self.blobs
-            .values()
-            .filter_map(|blob| Some((blob.offset?, blob.size.next_multiple_of(PAGE))))
-            .collect()
-    }
-
     /// The driver reset the device: every context and resource is destroyed and no scanout shows
-    /// one, as before the driver's first request, and no feature is negotiated. What `mapped`
-    /// lists is unmapped first.
+    /// one, as before the driver's first request, and no feature is negotiated. The host unmaps what
+    /// it mapped in the host-visible region.
     pub fn reset(&mut self) {
         self.paced = false;
         self.left |= crate::virtio_gpu::kernel(std::mem::take(&mut self.features));
@@ -608,18 +621,22 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
             }
             CMD_RESOURCE_UNREF => {
                 let (c, _) = parse::<resource_id>(body)?;
+                let mut reply = now(reply(RESP_OK_NODATA, hdr).as_bytes().to_vec());
                 if self.images.remove(&c.resource_id).is_none() {
-                    self.blobs.remove(&c.resource_id);
+                    let blob = self.blobs.remove(&c.resource_id);
                     self.renderer
                         .unref(c.resource_id)
                         .map_err(|_| RESP_ERR_INVALID_RESOURCE_ID)?;
+                    if let Some(offset) = blob.and_then(|blob| blob.offset) {
+                        reply.wait = Wait::Unmap { offset };
+                    }
                 }
                 for shown in &mut self.scanouts {
                     if shown.shows(c.resource_id) {
                         *shown = Scanout::None;
                     }
                 }
-                nodata()
+                Ok(reply)
             }
             CMD_SET_SCANOUT => {
                 let (c, _) = parse::<set_scanout>(body)?;
@@ -645,8 +662,8 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                         .blobs
                         .get_mut(&c.resource_id)
                         .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
-                    let address = blob
-                        .address(&mut self.renderer, c.resource_id)
+                    let memory = blob
+                        .memory(&mut self.renderer, c.resource_id)
                         .map_err(unspec)?;
                     let end = c.offsets[0] as u64 + c.strides[0] as u64 * c.height as u64;
                     if end > blob.size || c.strides[0] < c.width * 4 || !shown(c.format) {
@@ -654,7 +671,7 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                     }
                     if blob.pixels.is_none() {
                         let len = blob.size.next_multiple_of(PAGE) as usize;
-                        blob.pixels = Some(P::host(address, len).ok_or(RESP_ERR_UNSPEC)?);
+                        blob.pixels = Some(P::host(memory, len).ok_or(RESP_ERR_UNSPEC)?);
                     }
                     Scanout::Blob {
                         resource_id: c.resource_id,
@@ -788,7 +805,7 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                     c.resource_id,
                     Blob {
                         size: c.size,
-                        address: None,
+                        memory: None,
                         offset: None,
                         pixels: None,
                     },
@@ -801,15 +818,19 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                     .blobs
                     .get_mut(&c.resource_id)
                     .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
-                let address = blob
-                    .address(&mut self.renderer, c.resource_id)
+                if blob.offset.is_some() {
+                    return Err(RESP_ERR_INVALID_PARAMETER);
+                }
+                let memory = blob
+                    .memory(&mut self.renderer, c.resource_id)
                     .map_err(unspec)?;
                 let map_info = self.renderer.map_info(c.resource_id).map_err(unspec)?;
                 let size = blob.size.next_multiple_of(PAGE);
-                if address % PAGE != 0 || c.offset % PAGE != 0 {
+                if memory.address() % PAGE != 0 || c.offset % PAGE != 0 {
                     log!(
-                        "gpu: blob {} at {address:#x} or offset {:#x} is not 16 KiB aligned",
+                        "gpu: blob {} at {:#x} or offset {:#x} is not 16 KiB aligned",
                         c.resource_id,
+                        memory.address(),
                         c.offset
                     );
                     return Err(RESP_ERR_INVALID_PARAMETER);
@@ -823,7 +844,7 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                 Ok(Reply {
                     bytes: info.as_bytes().to_vec(),
                     wait: Wait::Map {
-                        address: address as usize,
+                        memory,
                         offset: c.offset,
                         size,
                         error: reply(RESP_ERR_UNSPEC, hdr).as_bytes().to_vec(),
@@ -839,10 +860,7 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                 let offset = blob.offset.take().ok_or(RESP_ERR_INVALID_PARAMETER)?;
                 Ok(Reply {
                     bytes: reply(RESP_OK_NODATA, hdr).as_bytes().to_vec(),
-                    wait: Wait::Unmap {
-                        offset,
-                        size: blob.size.next_multiple_of(PAGE),
-                    },
+                    wait: Wait::Unmap { offset },
                 })
             }
             CMD_UPDATE_CURSOR | CMD_MOVE_CURSOR => {
@@ -1043,10 +1061,12 @@ mod tests {
         }
     }
 
-    /// A renderer that records the calls it takes and refuses fences when told to.
+    /// A renderer that records the calls it takes and refuses fences when told to. Each mapping
+    /// it makes holds a clone of `mapping`.
     #[derive(Default)]
     struct Recorded {
         calls: Vec<String>,
+        mapping: Arc<()>,
         no_fences: bool,
     }
 
@@ -1106,14 +1126,10 @@ mod tests {
         fn detach(&mut self, _: u32, _: u32) -> Result<(), Refused> {
             Err(Refused)
         }
-        /// As virglrenderer, which refuses to map a resource it has mapped.
-        fn map(&mut self, resource_id: u32) -> Result<u64, Refused> {
-            let call = format!("map {resource_id}");
-            if self.calls.contains(&call) {
-                return Err(Refused);
-            }
-            self.call(call)?;
-            Ok(resource_id as u64 * PAGE)
+        fn map(&mut self, resource_id: u32, size: u64) -> Result<Mapped, Refused> {
+            self.call(format!("map {resource_id} of {size}"))?;
+            let mapping = Arc::clone(&self.mapping);
+            Ok(Mapped::new(resource_id as u64 * PAGE, mapping))
         }
         fn map_info(&mut self, _: u32) -> Result<u32, Refused> {
             Ok(0)
@@ -1527,9 +1543,11 @@ mod tests {
     }
 
     #[test]
-    fn a_blob_is_mapped_by_the_renderer_once() {
+    fn a_blobs_memory_is_mapped_once_and_until_nothing_uses_it() {
         let (mut gpu, _) = device(Recorded::default());
         let ram = Ram(vec![]);
+        let mapping = Arc::downgrade(&gpu.renderer.mapping);
+        let mappings = || mapping.strong_count() - 1;
         let create = resource_create_blob {
             resource_id: 3,
             // VIRTIO_GPU_BLOB_MEM_HOST3D.
@@ -1539,44 +1557,48 @@ mod tests {
             blob_id: 7,
             size: 16,
         };
-        let reply = gpu.process(
-            &request(CMD_RESOURCE_CREATE_BLOB, 0, 1, &[create.as_bytes()]),
-            &ram,
-        );
-        assert_eq!(answered(&reply), RESP_OK_NODATA);
-
         let map = resource_map_blob {
             resource_id: 3,
             padding: 0,
             offset: 2 * PAGE,
         };
-        let unmap = resource_id {
+        let blob = resource_id {
             resource_id: 3,
             padding: 0,
         };
-        for _ in 0..2 {
-            let reply = gpu.process(
-                &request(CMD_RESOURCE_MAP_BLOB, 0, 1, &[map.as_bytes()]),
-                &ram,
-            );
-            assert_eq!(answered(&reply), RESP_OK_MAP_INFO);
-            let Wait::Map {
-                address,
-                offset,
-                size,
-                ..
-            } = reply.wait
-            else {
-                panic!("a mapping is made before its answer");
-            };
-            assert_eq!((address as u64, offset, size), (3 * PAGE, 2 * PAGE, PAGE));
-            let reply = gpu.process(
-                &request(CMD_RESOURCE_UNMAP_BLOB, 0, 1, &[unmap.as_bytes()]),
-                &ram,
-            );
-            assert_eq!(answered(&reply), RESP_OK_NODATA);
-        }
-        assert_eq!(gpu.renderer.calls, ["blob 3 of 16", "map 3"]);
+        let mut ask = |type_, body: &[u8]| gpu.process(&request(type_, 0, 1, &[body]), &ram);
+        let created = ask(CMD_RESOURCE_CREATE_BLOB, create.as_bytes());
+        assert_eq!(answered(&created), RESP_OK_NODATA);
+
+        let first = ask(CMD_RESOURCE_MAP_BLOB, map.as_bytes());
+        assert_eq!(answered(&first), RESP_OK_MAP_INFO);
+        let again = ask(CMD_RESOURCE_MAP_BLOB, map.as_bytes());
+        assert_eq!(answered(&again), RESP_ERR_INVALID_PARAMETER);
+        let unmapped = ask(CMD_RESOURCE_UNMAP_BLOB, blob.as_bytes());
+        assert!(matches!(unmapped.wait, Wait::Unmap { offset } if offset == 2 * PAGE));
+        let mapped = ask(CMD_RESOURCE_MAP_BLOB, map.as_bytes());
+        // A blob that goes while the guest maps it is unmapped.
+        let gone = ask(CMD_RESOURCE_UNREF, blob.as_bytes());
+        assert!(matches!(gone.wait, Wait::Unmap { offset } if offset == 2 * PAGE));
+        assert_eq!(
+            gpu.renderer.calls,
+            ["blob 3 of 16", "map 3 of 16", "unref 3"]
+        );
+
+        let Wait::Map {
+            memory,
+            offset,
+            size,
+            ..
+        } = mapped.wait
+        else {
+            panic!("a mapping is made before its answer");
+        };
+        assert_eq!((memory.address(), offset, size), (3 * PAGE, 2 * PAGE, PAGE));
+        drop(first);
+        assert_eq!(mappings(), 1, "the host still maps it");
+        drop(memory);
+        assert_eq!(mappings(), 0);
     }
 
     #[test]
@@ -1622,12 +1644,10 @@ mod tests {
         for request in &setup {
             assert!(answered(&gpu.process(request, &ram)) < RESP_ERR_UNSPEC);
         }
-        assert_eq!(gpu.mapped(), [(2 * PAGE, PAGE)]);
         gpu.renderer.calls.clear();
 
         gpu.reset();
         assert_eq!(gpu.renderer.calls, ["destroy 1", "unref 3"]);
-        assert!(gpu.mapped().is_empty());
         // The next driver's first resources have the ids the last one's had.
         gpu.renderer.calls.clear();
         for request in &setup {

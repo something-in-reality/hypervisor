@@ -10,10 +10,12 @@ workspace = true
 [features]
 # `gpu::Venus`, the device's renderer over rutabaga_gfx and virglrenderer; needs virglrenderer
 # through pkg-config.
-gpu = ["dep:rutabaga_gfx"]
+gpu = ["dep:magma-gpu", "dep:rutabaga_gfx"]
 
 [dependencies]
 hypervisor-core.workspace = true
 thiserror = { workspace = true }
 zerocopy = { version = "0.8", features = ["derive"] }
+# rutabaga_gfx's own crate for descriptors of memory and their mappings.
+magma-gpu = { version = "0.1.91", optional = true }
 rutabaga_gfx = { version = "0.1.90", features = ["virgl_renderer"], optional = true }
