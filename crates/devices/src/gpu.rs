@@ -411,6 +411,9 @@ pub struct Gpu<R, P: Pixels = Vec<u8>> {
 /// The host's page size: the alignment of blob sizes and offsets in the host-visible region.
 const PAGE: u64 = 16 << 10;
 
+/// The host-visible region's size: the guest's mapped Vulkan memory at once.
+pub const REGION: u64 = 8 << 30;
+
 impl<R: Renderer, P: Pixels> Gpu<R, P> {
     /// A device of guest `guest` with `MAX_SCANOUTS` scanouts and no display plugged in,
     /// forwarding to `renderer`. `present` takes each flushed frame of a display and returns its
@@ -826,6 +829,11 @@ impl<R: Renderer, P: Pixels> Gpu<R, P> {
                     .map_err(unspec)?;
                 let map_info = self.renderer.map_info(c.resource_id).map_err(unspec)?;
                 let size = blob.size.next_multiple_of(PAGE);
+                // Virtualization raises an exception, which ends the app, for a mapping that is not
+                // within the region.
+                if !(PAGE..=REGION).contains(&size) || c.offset > REGION - size {
+                    return Err(RESP_ERR_INVALID_PARAMETER);
+                }
                 if memory.address() % PAGE != 0 || c.offset % PAGE != 0 {
                     log!(
                         "gpu: blob {} at {:#x} or offset {:#x} is not 16 KiB aligned",
@@ -1570,6 +1578,11 @@ mod tests {
         let created = ask(CMD_RESOURCE_CREATE_BLOB, create.as_bytes());
         assert_eq!(answered(&created), RESP_OK_NODATA);
 
+        for offset in [REGION, REGION - PAGE + 1, u64::MAX] {
+            let beyond = resource_map_blob { offset, ..map };
+            let refused = ask(CMD_RESOURCE_MAP_BLOB, beyond.as_bytes());
+            assert_eq!(answered(&refused), RESP_ERR_INVALID_PARAMETER);
+        }
         let first = ask(CMD_RESOURCE_MAP_BLOB, map.as_bytes());
         assert_eq!(answered(&first), RESP_OK_MAP_INFO);
         let again = ask(CMD_RESOURCE_MAP_BLOB, map.as_bytes());

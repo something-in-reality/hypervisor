@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use hypervisor_devices::gpu::{self, Display, Fences, Frame, Mapped, Reply, Venus, Wait};
+use hypervisor_devices::gpu::{self, Display, Fences, Frame, Mapped, REGION, Reply, Venus, Wait};
 use hypervisor_devices::virtio_gpu;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -72,9 +72,6 @@ impl Gpu {
 
 /// How long the renderer has to drop a machine's contexts and memory.
 const CLEARS: Duration = Duration::from_secs(10);
-
-/// The host-visible region's size: the guest's mapped Vulkan memory at once.
-const REGION: u64 = 8 << 30;
 
 /// Guest RAM is mapped in the largest of these aligned windows that is all RAM, or as asked.
 const WINDOWS: [u64; 3] = [1 << 30, 64 << 20, 2 << 20];
