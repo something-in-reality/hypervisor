@@ -12,6 +12,7 @@ serde.workspace = true
 serde_ignored.workspace = true
 toml.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
 url = "2"
@@ -19,4 +20,3 @@ png = "0.18"
 
 [dev-dependencies]
 proptest.workspace = true
-tempfile.workspace = true

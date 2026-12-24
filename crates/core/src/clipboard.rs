@@ -343,25 +343,19 @@ impl Served {
     }
 }
 
-/// Copies the files that the other side's clipboard names into the directory `copies`, each under its name,
-/// and where they are there. One that can't be copied is left out. A path means a file of the other side
-/// alone: a file at that path here is this side's own, and the other side is not to have it.
+/// Copies the files that the other side's clipboard names, each under its name into a new directory in
+/// `copies`, so that it replaces no other; where they are there. One that can't be copied is left out. A path
+/// means a file of the other side alone: a file at that path here is this side's own, and the other side is
+/// not to have it.
 pub fn localize(peer: &Peer, paths: &[PathBuf], copies: &Path) -> Vec<PathBuf> {
-    paths
-        .iter()
-        .filter_map(|path| {
-            let copy = copies.join(path.file_name()?);
-            std::fs::create_dir_all(copies).ok()?;
-            let mut file = File::create(&copy).ok()?;
-            match peer.file(path, &mut file) {
-                Ok(()) => Some(copy),
-                Err(_) => {
-                    let _ = std::fs::remove_file(&copy);
-                    None
-                }
-            }
-        })
-        .collect()
+    let copy = |path: &PathBuf| {
+        std::fs::create_dir_all(copies)?;
+        let directory = tempfile::Builder::new().prefix("").tempdir_in(copies)?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidFilename)?;
+        peer.file(path, &mut File::create(directory.path().join(name))?)?;
+        Ok::<_, io::Error>(directory.keep().join(name))
+    };
+    paths.iter().filter_map(|path| copy(path).ok()).collect()
 }
 
 #[cfg(test)]
@@ -471,10 +465,15 @@ mod tests {
         let (_other, peer) = pair(fixed("", Some((own.clone(), theirs))), fixed("", None));
 
         let copies = dir.path().join("Downloads/clipboard");
-        let found = localize(&peer, &[own, dir.path().join("gone")], &copies);
-        assert_eq!(found, [copies.join("id_ed25519")]);
-        assert_eq!(std::fs::read(&found[0]).unwrap(), data);
-        assert!(!copies.join("gone").exists());
+        let named = [own.clone(), dir.path().join("gone"), own];
+        let found = localize(&peer, &named, &copies);
+        assert_eq!(found.len(), 2);
+        assert_ne!(found[0], found[1]);
+        for copy in found {
+            assert!(copy.starts_with(&copies) && copy.ends_with("id_ed25519"));
+            assert_eq!(std::fs::read(copy).unwrap(), data);
+        }
+        assert_eq!(std::fs::read_dir(copies).unwrap().count(), 2);
     }
 
     #[test]
