@@ -14,8 +14,6 @@
 #                            divide: the processes and the kernel's objects by class, each at the start
 #                            and at the end, the memory of the guest's processes, and what the
 #                            presenters recorded meanwhile
-#   input <period> <ticks>   the guest's devices given <ticks>, each some events in hexadecimal, with
-#                            `.` between two, one each <period> seconds
 #   native <package> <seconds>
 #                            the flake output <package> of `source`, run for at most <seconds>
 #
@@ -137,21 +135,6 @@ window() {
   done
   echo "--- gputest ---"
   sed -n "$((first + 1)),${last}p" record
-}
-
-input() {
-  perl -MTime::HiRes=time,sleep -MIO::Socket::UNIX -e '
-    my ($period, $ticks, $socket) = @ARGV;
-    my $guest = IO::Socket::UNIX->new(Peer => $socket) or die "$socket: $!";
-    $guest->autoflush(1);
-    print $guest qq("input"\n);
-    my $due = time;
-    for my $tick (split /\./, $ticks) {
-      print $guest pack "H*", $tick;
-      $due += $period;
-      my $wait = $due - time;
-      sleep $wait if $wait > 0;
-    }' "$1" "$2" $GUEST/control.sock
 }
 
 # launchd runs the program in the login session at an app's priority, which a program started from

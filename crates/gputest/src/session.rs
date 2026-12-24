@@ -2,9 +2,10 @@
 //! The Mac is reached through `locket run laptop`, where `mac/mac.sh` acts, and the guest's root shell
 //! over ssh from there.
 
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{ChildStdin, Command, Output, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use hypervisor_core::input::{BTN_LEFT, Keyboard, Pointer};
@@ -74,6 +75,15 @@ pub enum Error {
 /// Runs `program` with `args`, `input` on its standard input; its output, or what it said when it
 /// failed.
 pub fn run(program: &str, args: &[&str], input: &[u8]) -> Result<Output, Error> {
+    feed(program, args, |stdin| stdin.write_all(input))
+}
+
+/// [`run`] with what `give` writes to the program's standard input.
+fn feed(
+    program: &str,
+    args: &[&str],
+    give: impl FnOnce(&mut ChildStdin) -> io::Result<()>,
+) -> Result<Output, Error> {
     let command = format!("{program} {}", args.join(" "));
     let mut child = Command::new(program)
         .args(args)
@@ -86,7 +96,7 @@ pub fn run(program: &str, args: &[&str], input: &[u8]) -> Result<Output, Error> 
             source,
         })?;
     // A child that exits without reading its input closes the pipe; its status says why.
-    let _ = child.stdin.take().map(|mut stdin| stdin.write_all(input));
+    let _ = child.stdin.take().map(|mut stdin| give(&mut stdin));
     let output = child.wait_with_output().map_err(|source| Error::Spawn {
         command: command.clone(),
         source,
@@ -292,18 +302,26 @@ impl Guest {
         self.input(0.1, [position.to_vec(), button(true), button(false)])
     }
 
-    /// Gives the app `ticks` for the guest's devices, one each `period` seconds.
+    /// Gives the app `ticks` for the guest's devices, one each `period` seconds. They are timed here, as
+    /// macOS wakes a script up to 150 ms late.
     fn input(
         &self,
         period: f64,
         ticks: impl IntoIterator<Item = Vec<InputEvent>>,
     ) -> Result<(), Error> {
-        let hex = |events: Vec<InputEvent>| -> String {
-            let bytes = events.iter().flat_map(InputEvent::encode);
-            bytes.map(|byte| format!("{byte:02x}")).collect()
-        };
-        let ticks: Vec<String> = ticks.into_iter().map(hex).collect();
-        mac("input", &[&period.to_string(), &ticks.join(".")]).map(drop)
+        let shell = format!("exec /usr/bin/nc -U {MAC}/home/gputest/control.sock");
+        feed("locket", &["run", "laptop", &shell], |app| {
+            app.write_all(b"\"input\"\n")?;
+            let mut due = Instant::now();
+            for tick in ticks {
+                thread::sleep(due.saturating_duration_since(Instant::now()));
+                let events: Vec<u8> = tick.iter().flat_map(InputEvent::encode).collect();
+                app.write_all(&events)?;
+                due += Duration::from_secs_f64(period);
+            }
+            Ok(())
+        })
+        .map(drop)
     }
 
     /// Opens a display; its number.
