@@ -7,15 +7,17 @@
 use std::cell::Cell;
 use std::thread;
 
-use dispatch2::{DispatchQueue, MainThreadBound, run_on_main};
+use dispatch2::{DispatchQueue, MainThreadBound};
+use hypervisor_core::log;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSApplicationTerminateReply, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSMenu,
     NSMenuDelegate, NSMenuItem,
 };
+use objc2_core_foundation::{CFString, CFUserNotification, kCFUserNotificationCautionAlertLevel};
 use objc2_foundation::{NSObject, NSObjectNSDelayedPerforming, NSObjectProtocol, NSString};
 
 use crate::display::{Screens, Unopened};
@@ -76,19 +78,25 @@ pub fn quit() {
     });
 }
 
-/// Shows `message` to the user until they close it.
+/// Shows `message` to the user until they close it, which nothing waits for: macOS shows it, not the app.
 pub fn alert(message: &str) {
     if crate::scratch() {
         return;
     }
-    let message = NSString::from_str(message).to_string();
-    run_on_main(move |mtm| {
-        activate(&NSApplication::sharedApplication(mtm));
-        let alert = NSAlert::new(mtm);
-        alert.setMessageText(&NSString::from_str("Hypervisor"));
-        alert.setInformativeText(&NSString::from_str(&message));
-        alert.runModal();
-    });
+    let [title, message, close] = ["Hypervisor", message, "OK"].map(CFString::from_str);
+    let error = CFUserNotification::display_notice(
+        0.0,
+        kCFUserNotificationCautionAlertLevel,
+        None,
+        None,
+        None,
+        Some(&title),
+        Some(&message),
+        Some(&close),
+    );
+    if error != 0 {
+        log!("macOS does not show an alert: error {error}");
+    }
 }
 
 /// Brings the app in front of the others.

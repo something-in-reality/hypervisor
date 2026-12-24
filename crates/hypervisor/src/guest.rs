@@ -363,10 +363,7 @@ impl Running {
             return !paused;
         }
         match paused {
-            true => {
-                let looking = self.screens.any_open();
-                thread::spawn(move || tell(looking, &Error::Full(room::ENOUGH)));
-            }
+            true => tell(self.screens.any_open(), &Error::Full(room::ENOUGH)),
             false => log!("the guest goes on"),
         }
         paused
