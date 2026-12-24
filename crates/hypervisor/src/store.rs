@@ -10,10 +10,10 @@ use hypervisor_core::config::{self, Config};
 use crate::{Error, file};
 
 #[cfg(target_os = "macos")]
-use vz::test_guests;
+use vz::test_home;
 
 #[cfg(not(target_os = "macos"))]
-fn test_guests() -> Option<PathBuf> {
+fn test_home() -> Option<PathBuf> {
     None
 }
 
@@ -22,18 +22,19 @@ fn test_guests() -> Option<PathBuf> {
 pub struct Store {
     /// `$HYPERVISOR_HOME`, or `~/.hypervisor`, or a test build's own.
     pub directory: PathBuf,
-    /// The user's home directory.
+    /// The user's home directory, or a test build's own.
     pub home: PathBuf,
 }
 
 impl Store {
     /// Opens the store, and makes its directory if there is none.
     pub fn open() -> Result<Store, Error> {
-        let home = std::env::home_dir().ok_or(Error::Home)?;
+        let test = test_home();
+        let home = (test.clone().or_else(std::env::home_dir)).ok_or(Error::Home)?;
         let directory = std::env::var_os("HYPERVISOR_HOME")
             .filter(|directory| !directory.is_empty())
             .map(PathBuf::from)
-            .or_else(test_guests)
+            .or(test)
             .unwrap_or_else(|| home.join(".hypervisor"));
         fs::create_dir_all(&directory).map_err(file(&directory))?;
         Ok(Store { directory, home })

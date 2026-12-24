@@ -12,10 +12,13 @@ use objc2_app_kit::{
     NSPasteboard, NSPasteboardItem, NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
     NSPasteboardTypeString, NSPasteboardWriting,
 };
-use objc2_foundation::{NSArray, NSData, NSString, NSURL};
+use objc2_foundation::{NSArray, NSData, NSString, NSURL, ns_string};
 
 /// How often the pasteboard's `changeCount` is read.
 const POLL: Duration = Duration::from_millis(200);
+
+/// The name of a scratch app's pasteboard.
+const SCRATCH: &str = "local.hypervisor.scratch";
 
 /// A kind of content the pasteboard holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,8 +51,8 @@ pub struct Pasteboard {
 }
 
 impl Pasteboard {
-    /// Opens the general pasteboard on a thread of its own; `None` outside the login session,
-    /// where there is no pasteboard.
+    /// Opens the general pasteboard, or a scratch app's own ([`crate::scratch`]), on a thread of its own;
+    /// `None` outside the login session, where there is no pasteboard.
     ///
     /// `changed` is called on that thread with the kinds the pasteboard holds each time another
     /// process changes it; a change written through `write` is not reported.
@@ -57,7 +60,11 @@ impl Pasteboard {
         let (requests, queue) = mpsc::channel();
         let (opened, open) = mpsc::channel();
         thread::spawn(move || {
-            let Some(pasteboard) = pasteboard() else {
+            let pasteboard = match crate::scratch() {
+                true => Some(NSPasteboard::pasteboardWithName(ns_string!(SCRATCH))),
+                false => general(),
+            };
+            let Some(pasteboard) = pasteboard else {
                 let _ = opened.send(false);
                 return;
             };
@@ -121,7 +128,7 @@ impl Pasteboard {
     reason = "NSPasteboard's class method, whose nil result outside the login session the \
               bindings' non-optional return type does not allow for"
 )]
-fn pasteboard() -> Option<Retained<NSPasteboard>> {
+fn general() -> Option<Retained<NSPasteboard>> {
     unsafe { msg_send![NSPasteboard::class(), generalPasteboard] }
 }
 

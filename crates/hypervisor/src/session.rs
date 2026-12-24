@@ -4,7 +4,7 @@
 //!
 //! The guest's selection is copied to the pasteboard as soon as the agent offers it; the
 //! pasteboard's contents go to the guest when a guest client pastes them. Without the pasteboard
-//! (a scratch app, or outside the login session) the clipboard is off and the layout still comes.
+//! (outside the login session) the clipboard is off and the layout still comes.
 
 use std::fs::File;
 use std::os::fd::AsFd;
@@ -50,26 +50,19 @@ fn mime(kind: Kind) -> &'static str {
 }
 
 impl Session {
-    /// The session, its clipboard on the general pasteboard when `clipboard` asks for it and the
-    /// process is in the login session, which has the pasteboard. `outputs` takes the guest's
-    /// layout of its displays whenever the guest reports it.
-    pub fn new(
-        home: &Path,
-        clipboard: bool,
-        outputs: impl Fn(Vec<Output>) + Send + Sync + 'static,
-    ) -> Session {
+    /// The session, its clipboard on the pasteboard if the process is in the login session, which has it.
+    /// `outputs` takes the guest's layout of its displays whenever the guest reports it.
+    pub fn new(home: &Path, outputs: impl Fn(Vec<Output>) + Send + Sync + 'static) -> Session {
         let owner = Arc::new(OnceLock::<Weak<Mac>>::new());
-        let pasteboard = clipboard
-            .then(|| {
-                let owner = Arc::clone(&owner);
-                Pasteboard::open(move |kinds| {
-                    if let Some(mac) = owner.get().and_then(Weak::upgrade) {
-                        mac.offer(&kinds);
-                    }
-                })
-            })
-            .flatten();
-        if clipboard && pasteboard.is_none() {
+        let pasteboard = Pasteboard::open({
+            let owner = Arc::clone(&owner);
+            move |kinds| {
+                if let Some(mac) = owner.get().and_then(Weak::upgrade) {
+                    mac.offer(&kinds);
+                }
+            }
+        });
+        if pasteboard.is_none() {
             log!("no pasteboard outside the login session: the clipboard is off");
         }
         let mac = Arc::new_cyclic(|this| Mac {

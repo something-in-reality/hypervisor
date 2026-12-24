@@ -35,7 +35,7 @@ module does.
   permissions: the microphone, asked for when a guest with `sound.input` starts, and Accessibility, for the
   keys that macOS keeps, asked for when a display opens. A test build has a name, a
   bundle identifier and a certificate of its own, and its guests are in `home` beside it, so that nobody opens
-  one of them for the app: `scratch`, which takes no focus, no keys from macOS and no pasteboard, and any other
+  one of them for the app: `scratch`, which takes no focus, no keys from macOS and has a pasteboard of its own, and any other
   name, which behaves as the app does.
 
 ## The app

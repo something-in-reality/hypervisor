@@ -567,13 +567,14 @@ fn test_build() -> Option<String> {
 }
 
 /// Whether this is the test build `scratch`. It takes nothing of the user's session: its windows open
-/// without the focus, it takes no keys from macOS, and its guests have no clipboard.
+/// without the focus, it takes no keys from macOS, and its guests' clipboard is a pasteboard of its own.
 pub fn scratch() -> bool {
     test_build().is_some_and(|name| name == "scratch")
 }
 
-/// The directory of a test build's guests: `home`, beside the app. `None` for the app itself.
-pub fn test_guests() -> Option<PathBuf> {
+/// A test build's home, which holds its guests and the files that they put on the clipboard: `home`, beside
+/// the app. `None` for the app itself.
+pub fn test_home() -> Option<PathBuf> {
     test_build()?;
     let app = PathBuf::from(NSBundle::mainBundle().bundlePath().to_string());
     Some(app.with_file_name("home"))

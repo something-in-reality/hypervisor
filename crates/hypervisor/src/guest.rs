@@ -103,7 +103,7 @@ pub fn run(store: &Store, name: Option<&str>) -> Result<(), Error> {
         if shown {
             open(&screens);
         }
-        let session = Session::new(&home, !vz::scratch(), {
+        let session = Session::new(&home, {
             let screens = screens.clone();
             move |outputs| screens.lay_out(outputs)
         });
