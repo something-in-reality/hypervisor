@@ -215,8 +215,6 @@ pub struct Frames {
     window: Report,
     /// Frames whose drawable was never shown.
     unshown: u64,
-    /// Frames counted as presented.
-    counted: u64,
     /// The seconds a window runs before its report, if not [`WINDOW`].
     every: Option<f64>,
 }
@@ -300,16 +298,14 @@ impl Frames {
         self.pressed = Some(now);
     }
 
-    /// A frame was flushed at `now`; returns its number, and the pause it ends, in seconds, if one of a second
-    /// or more.
-    pub fn flushed(&mut self, now: f64) -> (u64, Option<f64>) {
+    /// A frame was flushed at `now`; returns its number.
+    pub fn flushed(&mut self, now: f64) -> u64 {
         self.flushes += 1;
-        let idle = (self.flushed != 0.0 && now - self.flushed >= 1.0).then_some(now - self.flushed);
         self.flushed = now;
         if let Some(pressed) = self.pressed.take() {
             self.window.key.add(now - pressed);
         }
-        (self.flushes, idle)
+        self.flushes
     }
 
     /// The presenter held a drawable at `now` for a frame flushed at `flushed`.
@@ -330,11 +326,6 @@ impl Frames {
         self.unshown.is_power_of_two().then_some(self.unshown)
     }
 
-    /// The number of frames counted as presented so far.
-    pub fn counted(&self) -> u64 {
-        self.counted
-    }
-
     /// A frame flushed at `flushed` was presented at `time`; returns the window's report once it
     /// has run 5 s. A frame that a pause followed is not counted.
     pub fn presented(&mut self, flushed: f64, time: f64) -> Option<Report> {
@@ -347,7 +338,6 @@ impl Frames {
             self.window.longest = self.window.longest.max(time - self.last);
         }
         self.last = time;
-        self.counted += 1;
         self.window.screen.add(time - flushed);
         let seconds = time - self.since;
         (seconds >= self.every.unwrap_or(WINDOW)).then(|| Report {
@@ -363,20 +353,6 @@ impl Frames {
 /// covers what a pixel of the guest's frame covers, so the pointer is the size the guest drew it.
 pub fn cursor_points(side: u32, pixels: u32, points: f64) -> f64 {
     f64::from(side) * points / f64::from(pixels.max(1))
-}
-
-/// The width and height of what is not clear in a square B8G8R8A8 image of `side` pixels.
-pub fn drawn(pixels: &[u8], side: usize) -> (usize, usize) {
-    let opaque = |x: usize, y: usize| pixels.get((y * side + x) * 4 + 3).is_some_and(|&a| a != 0);
-    let span = |used: &dyn Fn(usize) -> bool| {
-        let first = (0..side).find(|&at| used(at));
-        let last = (0..side).rfind(|&at| used(at));
-        first.zip(last).map_or(0, |(first, last)| last - first + 1)
-    };
-    (
-        span(&|x| (0..side).any(|y| opaque(x, y))),
-        span(&|y| (0..side).any(|x| opaque(x, y))),
-    )
 }
 
 /// The drawables of a display's layer: one on the screen, one the window server holds until its
@@ -699,16 +675,6 @@ mod tests {
     }
 
     #[test]
-    fn what_is_drawn_in_a_pointer_image() {
-        let mut image = vec![0u8; 8 * 8 * 4];
-        for (x, y) in [(1, 2), (3, 2), (2, 6)] {
-            image[(y * 8 + x) * 4 + 3] = 255;
-        }
-        assert_eq!(drawn(&image, 8), (3, 5));
-        assert_eq!(drawn(&[0; 8 * 8 * 4], 8), (0, 0));
-    }
-
-    #[test]
     fn a_readout_is_a_few_short_lines() {
         let mut frames = Frames::every(1.0);
         frames.pressed(0.99);
@@ -733,18 +699,10 @@ mod tests {
         frames.flushed(1.0);
         frames.pressed(1.5);
         frames.pressed(1.6);
-        assert_eq!(frames.flushed(1.616), (2, None));
+        assert_eq!(frames.flushed(1.616), 2);
         frames.flushed(1.7);
         assert_eq!(frames.window.key.count(), 1);
         assert!((frames.window.key.max() - 16.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn a_flush_reports_the_pause_it_ends() {
-        let mut frames = Frames::default();
-        assert_eq!(frames.flushed(10.0), (1, None));
-        assert_eq!(frames.flushed(10.5), (2, None));
-        assert_eq!(frames.flushed(12.0), (3, Some(1.5)));
     }
 
     #[test]
@@ -754,9 +712,9 @@ mod tests {
         // The next flush comes 2 s later, and macOS reports the first frame only then.
         frames.flushed(3.0);
         assert_eq!(frames.presented(1.0, 3.005), None);
-        assert_eq!(frames.counted(), 0);
+        assert_eq!(frames.window.screen.count(), 0);
         frames.presented(3.0, 3.01);
-        assert_eq!(frames.counted(), 1);
+        assert_eq!(frames.window.screen.count(), 1);
     }
 
     #[test]

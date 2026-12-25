@@ -75,19 +75,8 @@ struct Screen {
     presenter: Arc<Presenter>,
     /// The display's mode: its view's size, or the offscreen mode.
     size: Mutex<Display>,
-    /// When the guest last reported its pointer moving, on the media clock.
-    moved: Mutex<Option<f64>>,
     /// The request for the Mac display's full refresh rate while the guest is in use.
     refresh: Mutex<Refresh>,
-}
-
-/// Seconds since the Unix epoch at `time` on the media clock that `presentedTime` uses.
-fn wall(time: f64) -> f64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64();
-    now - (CACurrentMediaTime() - time)
 }
 
 impl Screens {
@@ -248,7 +237,6 @@ impl Screens {
         let screen = Screen {
             presenter,
             size: Mutex::new(mode),
-            moved: Mutex::new(None),
             refresh: Mutex::default(),
         };
         *self.0.slots[index].lock().unwrap() = Some(Arc::new(screen));
@@ -344,29 +332,6 @@ impl Screens {
     /// the guest shows none, a clear one.
     pub fn cursor(&self, cursor: Cursor) {
         input::cursor(cursor);
-    }
-
-    /// The guest reported its pointer moving on display `index`: the first report after a second
-    /// without one is logged with its wall-clock time, which against the time of the Mac's
-    /// event is how long the guest's compositor takes to follow the pointer.
-    pub fn pointer_moved(&self, index: usize) {
-        let Some(screen) = self.screen(index) else {
-            return;
-        };
-        let now = CACurrentMediaTime();
-        let mut moved = screen.moved.lock().unwrap();
-        match moved.map(|moved| now - moved) {
-            Some(still) if still < 1.0 => {}
-            Some(still) => log!(
-                "display {index}: guest pointer moved after {still:.1} s at {:.3}",
-                wall(now)
-            ),
-            None => log!(
-                "display {index}: guest pointer moved first at {:.3}",
-                wall(now)
-            ),
-        }
-        *moved = Some(now);
     }
 }
 

@@ -29,7 +29,6 @@ use objc2_quartz_core::{
 
 use super::offscreen::Offscreen;
 use super::record::record;
-use super::wall;
 
 /// The pixels of the guest's scanouts, which the GPU copies into drawables directly: a Metal
 /// buffer holding a 2D resource's pixels, or over a blob resource's memory.
@@ -255,11 +254,7 @@ impl Presenter {
     /// Stages `frame` for the next refresh, with its flush's `answer`; it never waits.
     pub(super) fn stage(&self, frame: Frame<'_, FrameBuffer>, paced: bool, answer: Answer) {
         let (index, flushed) = (self.index, CACurrentMediaTime());
-        let (number, idle) = self.frames.lock().unwrap().flushed(flushed);
-        if let Some(idle) = idle {
-            let at = wall(flushed);
-            log!("display {index}: frame after {idle:.1} s idle flushed at {at:.3}");
-        }
+        let number = self.frames.lock().unwrap().flushed(flushed);
         let staged = Staged {
             pixels: frame.pixels.clone(),
             layout: frame.layout,
@@ -489,14 +484,7 @@ impl Presenter {
             return self.unshown();
         }
         let mut frames = self.frames.lock().unwrap();
-        let before = frames.counted();
         let report = frames.presented(flushed, time);
-        if before == 0 && frames.counted() == 1 {
-            log!(
-                "display {index}: first frame presented at {:.3}",
-                wall(time)
-            );
-        }
         if let Some(report) = report {
             log!("display {index}: {report}");
             if let Some(overlay) = &self.overlay {

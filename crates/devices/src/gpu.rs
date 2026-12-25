@@ -829,24 +829,22 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
                 self.host.unmap(placed, answer.clone());
                 nodata()
             }
-            CMD_UPDATE_CURSOR | CMD_MOVE_CURSOR => {
+            CMD_UPDATE_CURSOR => {
                 let (c, _) = parse::<update_cursor>(body)?;
                 let scanout = c.pos.scanout_id as usize;
                 if scanout >= self.scanouts.len() {
                     return Err(RESP_ERR_INVALID_SCANOUT_ID);
                 }
-                if hdr.type_ == CMD_UPDATE_CURSOR {
-                    let cursor = if c.resource_id == 0 {
-                        Cursor::Hidden { scanout }
-                    } else {
-                        Cursor::Image {
-                            scanout,
-                            hot: (c.hot_x, c.hot_y),
-                            pixels: self.cursor_pixels(c.resource_id)?,
-                        }
-                    };
-                    self.host.cursor(cursor);
-                }
+                let cursor = if c.resource_id == 0 {
+                    Cursor::Hidden { scanout }
+                } else {
+                    Cursor::Image {
+                        scanout,
+                        hot: (c.hot_x, c.hot_y),
+                        pixels: self.cursor_pixels(c.resource_id)?,
+                    }
+                };
+                self.host.cursor(cursor);
                 nodata()
             }
             _ => Err(RESP_ERR_UNSPEC),
@@ -899,16 +897,11 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
     }
 }
 
-/// The scanout of a cursor move in `request`, and its answer: moves need none of the device's
-/// state, so they are answered without waiting behind the renderer's work.
-pub fn cursor_move(request: &[u8]) -> Option<(usize, Vec<u8>)> {
-    let (hdr, body) = split::<ctrl_hdr>(request)?;
-    if hdr.type_ != CMD_MOVE_CURSOR {
-        return None;
-    }
-    let (c, _) = split::<update_cursor>(body)?;
-    let scanout = c.pos.scanout_id as usize;
-    Some((scanout, reply(RESP_OK_NODATA, &hdr).as_bytes().to_vec()))
+/// The answer to `request` if it is a cursor move. The Mac's pointer is where the guest's is, so a move needs
+/// nothing of the device and doesn't wait behind the renderer's work.
+pub fn cursor_move(request: &[u8]) -> Option<Vec<u8>> {
+    let (hdr, _) = split::<ctrl_hdr>(request)?;
+    (hdr.type_ == CMD_MOVE_CURSOR).then(|| reply(RESP_OK_NODATA, &hdr).as_bytes().to_vec())
 }
 
 fn parse<T: zerocopy::FromBytes>(body: &[u8]) -> Result<(T, &[u8]), u32> {

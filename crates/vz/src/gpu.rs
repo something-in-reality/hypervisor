@@ -205,8 +205,6 @@ pub(crate) struct Ivars {
     queue: Arc<Queue>,
     config: Vec<u8>,
     jobs: mpsc::Sender<Job>,
-    /// The displays, which take the flushed frames.
-    screens: Screens,
 }
 
 define_class!(
@@ -240,10 +238,7 @@ define_class!(
                     .map_or_else(|_| Vec::new(), |data| data.to_vec());
                 let answer = ivars.queue.answer(element);
                 match gpu::cursor_move(&request) {
-                    Some((scanout, ok)) => {
-                        ivars.screens.pointer_moved(scanout);
-                        answer.set(&ok);
-                    }
+                    Some(ok) => answer.set(&ok),
                     None => self.job(Job::Request(request, answer)),
                 }
             }
@@ -343,7 +338,6 @@ impl GpuDevice {
             queue,
             config,
             jobs: jobs.clone(),
-            screens: screens.clone(),
         };
         let this: Retained<Self> =
             unsafe { msg_send![super(Self::alloc().set_ivars(ivars)), init] };
