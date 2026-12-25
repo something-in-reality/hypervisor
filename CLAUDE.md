@@ -77,7 +77,7 @@ The guest is not trusted: a program in it may send any bytes. What it reaches of
 |---|---|---|
 | Files | read and write `disk.raw` and its EFI variables | the image's size |
 | | append to `console.log` and, by its errors, to `hypervisor.log` | each is emptied past 64 MiB |
-| | have its files copied to `~/Downloads/clipboard` | each in a new directory, under its last path component |
+| | have its files copied to `~/Downloads/clipboard` | each in a new directory, under its last path component; none that leaves the Mac less than 5 GiB |
 | | read the files that the pasteboard held when it last asked for them | by number: it never names a path |
 | Pasteboard | read and replace its text, image and files, at any time | shared by design, passwords included |
 | Network | reach what the Mac reaches, and the Mac, through VZ's NAT | none; the Mac listens on no vsock port |

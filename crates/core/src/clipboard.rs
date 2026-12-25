@@ -18,6 +18,7 @@ use std::thread;
 use serde::{Deserialize, Serialize};
 
 use crate::input::Output;
+use crate::log;
 
 /// The session agent's vsock port in the guest.
 pub const PORT: u32 = 1026;
@@ -86,11 +87,18 @@ pub trait Clipboard: Send + Sync + 'static {
 /// A chunk of an answer; an empty chunk ends it.
 type Chunk = io::Result<Vec<u8>>;
 
+/// A request that waits for its answer.
+struct Waiting {
+    /// The longest answer that it takes, in bytes.
+    most: u64,
+    chunks: SyncSender<Chunk>,
+}
+
 /// The other side of a connection.
 pub struct Peer {
     writer: Mutex<Box<dyn Write + Send>>,
     /// The requests that wait for answers, in the order sent; `None` once the connection has ended.
-    waiting: Mutex<Option<VecDeque<SyncSender<Chunk>>>>,
+    waiting: Mutex<Option<VecDeque<Waiting>>>,
     /// Signalled when the connection has ended.
     ended: Condvar,
     /// Where the other side's files are copied.
@@ -181,21 +189,32 @@ impl Peer {
     }
 
     /// The other side's clipboard, of `kinds`. Its files are copies, each under its name in a new directory,
-    /// so that none replaces another; one that cannot be copied is left out.
-    pub fn read(&self, kinds: &[Kind]) -> io::Result<Contents> {
+    /// so that none replaces another; one that cannot be copied, or is larger than the `room` that this side has
+    /// for it in bytes, is left out.
+    pub fn read(&self, kinds: &[Kind], room: impl Fn() -> u64) -> io::Result<Contents> {
         let mut contents = Contents::default();
         for kind in kinds {
             let mut data = Vec::new();
-            self.request(&Message::Want(*kind), &mut Held(&mut data))?;
+            self.request(&Message::Want(*kind), HELD, &mut data)?;
             match kind {
                 Kind::Text => contents.text = String::from_utf8(data).ok(),
                 Kind::Png => contents.png = Some(data),
                 Kind::Files => {
                     let names: Vec<String> = serde_json::from_slice(&data)?;
-                    let copies = names.iter().enumerate();
-                    contents.files = copies
-                        .filter_map(|(number, name)| self.copy(number, name).ok())
-                        .collect();
+                    let mut failed = None;
+                    for (number, name) in names.iter().enumerate() {
+                        match self.copy(number, name, &room) {
+                            Ok(copy) => contents.files.push(copy),
+                            Err(error) => failed = Some(error),
+                        }
+                    }
+                    if let Some(error) = failed {
+                        let left = names.len() - contents.files.len();
+                        log!(
+                            "{left} of the clipboard's {} files not copied: {error}",
+                            names.len()
+                        );
+                    }
                 }
             }
         }
@@ -203,7 +222,7 @@ impl Peer {
     }
 
     /// Copies the other side's file `number`, which it calls `name`; where the copy is.
-    fn copy(&self, number: usize, name: &str) -> io::Result<PathBuf> {
+    fn copy(&self, number: usize, name: &str, room: impl Fn() -> u64) -> io::Result<PathBuf> {
         if Path::new(name).file_name() != Some(name.as_ref()) {
             return Err(io::ErrorKind::InvalidFilename.into());
         }
@@ -213,7 +232,7 @@ impl Peer {
             .prefix("")
             .tempdir_in(&self.copies)?;
         let mut file = File::create_new(directory.path().join(name))?;
-        self.request(&Message::File(number), &mut file)?;
+        self.request(&Message::File(number), room(), &mut file)?;
         Ok(directory.keep().join(name))
     }
 
@@ -221,14 +240,17 @@ impl Peer {
         send(&mut *self.writer.lock().unwrap(), message)
     }
 
-    /// Sends the request `message` and writes its answer to `to`.
-    fn request(&self, message: &Message, to: &mut impl Write) -> io::Result<()> {
+    /// Sends the request `message` and writes its answer to `to`, unless that is longer than `most` bytes.
+    fn request(&self, message: &Message, most: u64, to: &mut impl Write) -> io::Result<()> {
         let (sender, chunks) = mpsc::sync_channel(4);
         {
             // Held for both, so that the requests wait in the order sent.
             let mut writer = self.writer.lock().unwrap();
             match &mut *self.waiting.lock().unwrap() {
-                Some(waiting) => waiting.push_back(sender),
+                Some(waiting) => waiting.push_back(Waiting {
+                    most,
+                    chunks: sender,
+                }),
                 None => return Err(io::ErrorKind::BrokenPipe.into()),
             }
             send(&mut *writer, message)?;
@@ -261,7 +283,7 @@ impl Peer {
                 Message::Data { length } => forward(&mut reader, length, next())?,
                 Message::Unavailable => {
                     if let Some(waiting) = next() {
-                        let _ = waiting.send(Err(io::ErrorKind::NotFound.into()));
+                        let _ = waiting.chunks.send(Err(io::ErrorKind::NotFound.into()));
                     }
                 }
             }
@@ -324,30 +346,17 @@ fn send(writer: &mut dyn Write, message: &Message) -> io::Result<()> {
     writer.flush()
 }
 
-/// An answer that is kept in memory, of at most [`HELD`] bytes.
-struct Held<'a>(&'a mut Vec<u8>);
-
-impl Write for Held<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if (self.0.len() + bytes.len()) as u64 > HELD {
-            return Err(io::ErrorKind::FileTooLarge.into());
-        }
-        self.0.write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Passes `length` bytes of `reader` to the waiting request in chunks, then the empty chunk.
-/// Without a waiting request, or once the request has stopped listening, the bytes are read and
-/// dropped, which keeps the stream at the next message.
-fn forward(
-    reader: &mut impl Read,
-    length: u64,
-    waiting: Option<SyncSender<Chunk>>,
-) -> io::Result<()> {
+/// Without a waiting request, or one that takes so many, or once the request has stopped listening, the bytes
+/// are read and dropped, which keeps the stream at the next message.
+fn forward(reader: &mut impl Read, length: u64, waiting: Option<Waiting>) -> io::Result<()> {
+    let waiting = waiting.and_then(|Waiting { most, chunks }| {
+        if length <= most {
+            return Some(chunks);
+        }
+        let _ = chunks.send(Err(io::ErrorKind::FileTooLarge.into()));
+        None
+    });
     let mut left = length;
     while left > 0 {
         let mut chunk = vec![0; left.min(256 << 10) as usize];
@@ -470,7 +479,7 @@ mod tests {
             let contents = Contents { text: Some(text), png: Some(png.repeat(repeat)), files };
             let clipboard = Arc::new(Fixed { contents: contents.clone(), ..Fixed::default() });
             let ends = pair([Arc::clone(&clipboard), clipboard], directory.path());
-            let read = ends.map(|end| thread::spawn(move || end.read(&ALL).unwrap()));
+            let read = ends.map(|end| thread::spawn(move || end.read(&ALL, || u64::MAX).unwrap()));
             for read in read {
                 let read = read.join().unwrap();
                 prop_assert_eq!(&read.text, &contents.text);
@@ -525,7 +534,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let copies = directory.path().join("copies");
         let (mut raw, peer) = raw(Arc::default(), &copies);
-        let read = thread::spawn(move || peer.read(&[Kind::Files]).unwrap());
+        let read = thread::spawn(move || peer.read(&[Kind::Files], || u64::MAX).unwrap());
         assert_eq!(line(&mut raw), r#"{"want":"files"}"#);
         let names = r#"["../up","/etc/passwd","..",".","","a/b","well"]"#;
         write!(
@@ -545,6 +554,33 @@ mod tests {
         assert_eq!(std::fs::read(&files[0]).unwrap(), b"ok");
     }
 
+    /// The other side sends a file larger than the room and one that fits, and announces an endless text.
+    #[test]
+    fn an_answer_that_is_too_long_is_refused_before_it_comes() {
+        let directory = tempfile::tempdir().unwrap();
+        let copies = directory.path().join("copies");
+        let (mut raw, peer) = raw(Arc::default(), &copies);
+        let read = thread::spawn(move || {
+            let files = peer.read(&[Kind::Files], || 4).unwrap().files;
+            (files, peer.read(&[Kind::Text], || 4))
+        });
+        line(&mut raw);
+        let mut answer = |bytes: &[u8]| {
+            writeln!(raw.get_mut(), "{{\"data\":{{\"length\":{}}}}}", bytes.len()).unwrap();
+            raw.get_mut().write_all(bytes).unwrap();
+            line(&mut raw)
+        };
+        answer(br#"["large","fits"]"#);
+        assert_eq!(answer(b"12345"), r#"{"file":1}"#);
+        assert_eq!(answer(b"1234"), r#"{"want":"text"}"#);
+        writeln!(raw.get_mut(), "{{\"data\":{{\"length\":{}}}}}", u64::MAX).unwrap();
+        drop(raw);
+        let (files, text) = read.join().unwrap();
+        assert_eq!(text.unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+        assert!(files.len() == 1 && files[0].ends_with("fits"));
+        assert_eq!(std::fs::read_dir(copies).unwrap().count(), 1);
+    }
+
     #[test]
     fn what_a_side_tells_reaches_the_other_past_data_nobody_asked_for() {
         let directory = tempfile::tempdir().unwrap();
@@ -558,7 +594,7 @@ mod tests {
             .unwrap();
         drop(raw);
         peer.wait();
-        assert!(peer.closed() && peer.read(&[Kind::Text]).is_err());
+        assert!(peer.closed() && peer.read(&[Kind::Text], || 0).is_err());
         let output = Output {
             display: 1,
             x: -960,

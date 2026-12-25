@@ -184,7 +184,7 @@ impl Session {
 
     /// Writes the Mac's clipboard in `mime` to `to`.
     fn paste(&self, mime: &str, to: OwnedFd) -> io::Result<()> {
-        let contents = self.peer().read(&kinds(&[mime.to_owned()]))?;
+        let contents = self.peer().read(&kinds(&[mime.to_owned()]), || u64::MAX)?;
         let data = match contents {
             Contents {
                 text: Some(text), ..

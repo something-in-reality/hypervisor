@@ -24,6 +24,12 @@ pub fn enough(path: &Path, paused: bool) -> io::Result<bool> {
     Ok(suffices(volume.f_bavail * volume.f_frsize, holes, paused))
 }
 
+/// The bytes that a file at `path` can take without a guest being paused for it.
+pub fn beside(path: &Path) -> u64 {
+    let free = statvfs(path).map_or(0, |volume| volume.f_bavail * volume.f_frsize);
+    free.saturating_sub(ENOUGH.0)
+}
+
 /// Whether `free` bytes suffice an image that has `holes` bytes left to fill.
 fn suffices(free: u64, holes: u64, paused: bool) -> bool {
     let least = if paused { ENOUGH.0 } else { LEAST };

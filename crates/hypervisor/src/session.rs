@@ -17,6 +17,8 @@ use hypervisor_core::log;
 use vz::Machine;
 use vz::pasteboard::Pasteboard;
 
+use crate::room;
+
 /// The pasteboard and the session agent's connection, when there is one.
 pub struct Session {
     mac: Arc<Mac>,
@@ -123,7 +125,7 @@ impl Clipboard for Mac {
         let Some(pasteboard) = &self.pasteboard else {
             return;
         };
-        match peer.read(&kinds) {
+        match peer.read(&kinds, || room::beside(&self.copies)) {
             Ok(contents) if contents != Contents::default() => pasteboard.write(contents),
             Ok(_) => {}
             Err(error) => log!("the guest's clipboard was not copied: {error}"),
