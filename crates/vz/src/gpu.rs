@@ -148,6 +148,7 @@ impl Host for Mac {
                 if let (Some(answer), Some(failure)) = (held.take(), unsafe { failure.as_ref() }) {
                     let failure = crate::message(failure);
                     log!("gpu: map {size:#x} bytes to offset {offset:#x}: {failure}");
+                    placed.refused.store(true, Ordering::Relaxed);
                     answer.refuse();
                 }
             });
@@ -173,6 +174,7 @@ impl Host for Mac {
             let unmapped = RcBlock::new(move |failure: *mut NSError| {
                 if let (Some((placed, _answer)), Some(failure)) =
                     (held.take(), unsafe { failure.as_ref() })
+                    && !placed.refused.load(Ordering::Relaxed)
                 {
                     let failure = crate::message(failure);
                     log!("gpu: unmap {size:#x} bytes at offset {offset:#x}: {failure}");

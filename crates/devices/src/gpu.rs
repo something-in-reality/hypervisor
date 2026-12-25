@@ -6,6 +6,7 @@ use std::any::Any;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::DerefMut;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use zerocopy::IntoBytes;
 
@@ -324,6 +325,8 @@ pub struct Placed {
     pub memory: Mapped,
     pub offset: u64,
     pub size: u64,
+    /// Whether the region refused it, so that unmapping it fails and the guest never sees the memory.
+    pub refused: Arc<AtomicBool>,
 }
 
 pub struct Gpu<R, H: Host> {
@@ -783,6 +786,7 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
                         .map_err(unspec)?,
                     offset: c.offset,
                     size,
+                    refused: Arc::default(),
                 };
                 self.host
                     .map(blob.placed.insert(placed).clone(), answer.clone());
