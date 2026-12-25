@@ -767,12 +767,17 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
                     .get(&c.resource_id)
                     .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
                 let size = blob.size.next_multiple_of(PAGE);
-                let end = c.offset.saturating_add(size);
+                // Virtualization raises an exception, which ends the app, for a mapping that is not
+                // within the region.
+                if !(PAGE..=REGION).contains(&size) || c.offset > REGION - size {
+                    return Err(RESP_ERR_INVALID_PARAMETER);
+                }
+                let end = c.offset + size;
                 let free = self.blobs.values().all(|other| {
                     let placed = other.placed.as_ref();
                     placed.is_none_or(|at| end <= at.offset || at.offset + at.size <= c.offset)
                 });
-                if blob.placed.is_some() || !free || end > REGION || c.offset % PAGE != 0 {
+                if blob.placed.is_some() || !free || c.offset % PAGE != 0 {
                     return Err(RESP_ERR_INVALID_PARAMETER);
                 }
                 let map_info = self.renderer.map_info(c.resource_id).map_err(unspec)?;
