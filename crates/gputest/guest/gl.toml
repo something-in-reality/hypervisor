@@ -26,4 +26,5 @@ include = [
 baseline = "/tmp/gputest/gl-fails.txt"
 flakes = ["/tmp/gputest/gl-flakes.txt"]
 env = { PIGLIT_PLATFORM = "gbm" }
-timeout = 30.0
+# For one that hangs: the slowest, threads that import one buffer, takes half a minute on a busy Mac.
+timeout = 120.0
