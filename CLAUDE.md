@@ -8,7 +8,7 @@ module does.
 
 | Crate | What | Builds on |
 |---|---|---|
-| `core` | What is decided without macOS: `config` (the guest's file and hardware), `input` (which keys are the guest's, the pointer), `display` (modes, the frames' mailbox, pacing, replay), the agents' `protocol` and `clipboard` | Linux and Mac |
+| `core` | What is decided without macOS: `config` (the guest's file and hardware), `input` (which keys are the guest's, the pointer), `display` (modes, the frames' mailbox and its pacing), the agents' `protocol` and `clipboard` | Linux and Mac |
 | `devices` | The virtio-gpu device over a `gpu::Renderer`; `gpu::Venus` (feature `gpu`) is rutabaga and virglrenderer | Linux and Mac; `Venus` links on the Mac |
 | `vz` | Everything that touches macOS: `Machine`, `Gpu`, `app`, `display` (`window`, `input`, `presenter`), `pasteboard`, power | Mac |
 | `hypervisor` | The binary: `guest` (the app's process), `command` (the client), `control` (its socket), `store` (`~/.hypervisor`), `console`, `agent` and `session` (the links to the guest's agents) | Mac; all but `guest` and `session` test on Linux |
@@ -69,6 +69,24 @@ module does.
   session. Everything else is the network: the Mac reaches the guest at its address on VZ's NAT, and by its
   `.local` name if it runs an mDNS responder.
 
+## What a guest may ask of the Mac
+
+The guest is not trusted: a program in it may send any bytes. What it reaches of the Mac is this alone.
+
+| What | The guest may | Rule |
+|---|---|---|
+| Files | read and write `disk.raw` and its EFI variables | the image's size |
+| | append to `console.log` and, by its errors, to `hypervisor.log` | each is emptied past 64 MiB |
+| | have its files copied to `~/Downloads/clipboard` | each in a new directory, under its last path component |
+| | read the files that the pasteboard held when it last asked for them | by number: it never names a path |
+| Pasteboard | read and replace its text, image and files, at any time | shared by design, passwords included |
+| Network | reach what the Mac reaches, and the Mac, through VZ's NAT | none; the Mac listens on no vsock port |
+| Processes | have one render worker for each GPU context, run as the user without a sandbox | 256 |
+| Memory | have the Mac hold 2D resources, blobs and Vulkan memory | 1 GiB of 2D resources; 4096 blobs, 8 GiB of them mapped at once; none for Vulkan memory |
+| Screen | draw in the windows that the user opened, and set the pointer's image over them | |
+| Input | receive the keys while one of its windows is key, the pointer over them, and, with `sound.input`, the microphone | macOS asks once |
+| Power | power off, which ends the app, and restart | |
+
 ## Display
 
 - A display is one of the GPU's sixteen scanouts: closed, which the guest sees as a connector with nothing in
@@ -92,7 +110,7 @@ module does.
   row pitch (256 bytes) is not the one that niri imports (16).
 - For tests: `HYPERVISOR_TEST_SCREEN=offscreen[:<width>x<height>@<hz>]` opens displays without windows,
   `HYPERVISOR_SNAPSHOT=<file>` writes the next frame as a PNG whenever the file is missing,
-  `HYPERVISOR_RECORD=<file>` records what the presenters see for `core::display::replay`, and
+  `HYPERVISOR_RECORD=<file>` records what the presenters see, for `gputest`, and
   `HYPERVISOR_OVERLAY=1` shows and logs each second's figures.
 
 ## Tests in a guest
