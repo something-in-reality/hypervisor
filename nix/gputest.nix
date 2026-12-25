@@ -115,11 +115,17 @@ in
     };
   };
   security.pam.services.sshd.allowNullPassword = true;
+  # Avahi takes its own query for a conflict, and the guest becomes `scratch-2.local`, if an address goes
+  # while it claims the name (avahi/avahi#117), as the link-local IPv6 address does at the start.
   services.avahi = {
     enable = true;
-    settings.publish = {
-      disable-publishing = false;
-      publish-addresses = true;
+    settings = {
+      server.use-ipv6 = false;
+      publish = {
+        disable-publishing = false;
+        publish-addresses = true;
+        publish-aaaa-on-ipv4 = false;
+      };
     };
   };
 
