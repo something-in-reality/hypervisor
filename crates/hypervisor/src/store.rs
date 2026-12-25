@@ -130,6 +130,7 @@ impl Guest {
     }
 
     /// Empties each log that has grown past [`LOG`]: the guest writes one of them, and what it does wrong the other.
+    /// Whoever writes a log has it open to append, so the next write is at the start of the emptied file.
     pub fn bound_logs(&self) -> io::Result<()> {
         for log in [self.log(), self.console_log()] {
             if fs::metadata(&log)?.len() > LOG {
