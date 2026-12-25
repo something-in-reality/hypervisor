@@ -107,12 +107,16 @@ fn started(guest: &Guest, ran: Duration, mut ended: impl FnMut() -> bool) -> Res
 
 /// Powers `guest` off, if it runs, and waits until its process has ended.
 pub fn stop(guest: &Guest) -> Result<(), Error> {
-    let socket = guest.socket();
-    if let Ok(mut stream) = control::request(&socket, Request::Stop) {
-        // The connection ends with the process.
-        let _ = stream.read_to_end(&mut Vec::new());
+    loop {
+        if let Ok(mut stream) = control::request(&guest.socket(), Request::Stop) {
+            // The connection ends with the process, or because the process did not take it.
+            let _ = stream.read_to_end(&mut Vec::new());
+        }
+        if guest.claim()?.is_some() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
     }
-    Ok(())
 }
 
 /// Shows `guest` in front of the other apps, and starts it first if it is off.
@@ -172,7 +176,32 @@ pub fn list(store: &Store) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixListener;
+
     use super::*;
+
+    #[test]
+    fn a_stop_ends_with_the_guests_process_and_not_with_a_connection() {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir(home.path().join("vm")).unwrap();
+        fs::write(home.path().join("vm/config.toml"), "").unwrap();
+        let guest = Store::at(home.path()).guest("vm").unwrap();
+        stop(&guest).unwrap();
+
+        let claim = guest.claim().unwrap();
+        let listener = UnixListener::bind(guest.socket()).unwrap();
+        let process = thread::spawn(move || {
+            // It hangs up on two clients, and ends while the third waits.
+            for _ in 0..2 {
+                drop(listener.accept().unwrap());
+            }
+            let _third = listener.accept().unwrap();
+            drop(claim);
+        });
+        stop(&guest).unwrap();
+        assert!(guest.claim().unwrap().is_some());
+        process.join().unwrap();
+    }
 
     fn listed(name: &str, running: bool, changed: bool, file: &str) -> Listed {
         Listed {
