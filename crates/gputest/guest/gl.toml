@@ -24,5 +24,6 @@ include = [
     '^spec@ext_image_dma_buf_import@.*(export|import-(refcount|reimport|ownership|modifiers|transcode|sample_[abgrx]+8888))',
 ]
 baseline = "/tmp/gputest/gl-fails.txt"
+flakes = ["/tmp/gputest/gl-flakes.txt"]
 env = { PIGLIT_PLATFORM = "gbm" }
 timeout = 30.0

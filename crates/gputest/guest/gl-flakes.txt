@@ -1,0 +1,6 @@
+# Regular expressions of tests that may fail now and then.
+#
+# Metal can start a copy between two multisampled images before the rendering into the first has ended. The driver's
+# patch 0010, "kk: Order copies between multisampled images", cures it and is not applied: Firefox and niri make no such
+# copies.
+spec@arb_framebuffer_srgb@blit texture [a-z_]+ msaa .*

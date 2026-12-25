@@ -37,6 +37,7 @@ fn prepare(guest: &Guest) -> Result<(), session::Error> {
         ("pattern.html", include_str!("../guest/pattern.html")),
         ("gl.toml", include_str!("../guest/gl.toml")),
         ("gl-fails.txt", include_str!("../guest/gl-fails.txt")),
+        ("gl-flakes.txt", include_str!("../guest/gl-flakes.txt")),
         ("vk-copy.toml", include_str!("../guest/vk-copy.toml")),
         (
             "vk-copy-fails.txt",
@@ -67,7 +68,7 @@ fn check_of(guest: &Guest, check: &str) -> Result<Vec<Row>, session::Error> {
     Ok(vec![row])
 }
 
-/// deqp-runner's suite `guest/<check>.toml`: nothing fails but what `guest/<check>-fails.txt` lists, and no
+/// deqp-runner's suite `guest/<check>.toml`: nothing fails but what the lists that it names allow, and no
 /// more than `skipped` tests find that they can't run, as they would for an extension that the driver lost.
 fn conformance(guest: &Guest, check: &str, skipped: u32) -> Result<Row, session::Error> {
     let output = guest.shell("deqp", &[check])?;

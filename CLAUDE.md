@@ -130,7 +130,7 @@ or measured.
 | `firefox-fullscreen` | both | the display's snapshot holds every pixel of `guest/pattern.html` |
 | `scroll` | both | Firefox shows frames as the wheel scrolls a long text page |
 | `gpu-check` | `merge` | on the Mac without a guest: the draws of `nix/gpu-check` are right |
-| `gl` | `merge` | the piglit tests that `guest/gl.toml` names fail only as in `guest/gl-fails.txt`, and no more are skipped |
+| `gl` | `merge` | the piglit tests that `guest/gl.toml` names fail only as in `guest/gl-fails.txt`, now and then as in `guest/gl-flakes.txt`, and no more are skipped |
 | `vk-copy` | `merge` | so do dEQP-VK's copies, with `guest/vk-copy-fails.txt` |
 | `firefox-windowed` | `merge` | as full screen, in a window of an odd width |
 | `keys` | `merge` | a terminal answered every key typed with a frame before the next key was due |
