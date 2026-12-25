@@ -1,5 +1,5 @@
 //! What a row reads of a window of seconds in which the Mac shows the guest at work: its frames, what
-//! the Mac spent on them and what it kept of them. And the replay's line.
+//! the Mac spent on them and what it kept of them.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -32,6 +32,22 @@ impl Rate {
             frames,
         }
     }
+
+    /// `rates` of the same work: a class leaks if it grew with the frames in each of them, since the count
+    /// is the whole Mac's and another program's may grow by as much once.
+    pub fn repeated(mut rates: Vec<Rate>) -> Vec<Rate> {
+        let grew = |rate: &Rate, class: &str| rate.leaks.iter().any(|(name, _)| name == class);
+        let every: Vec<String> = rates
+            .iter()
+            .flat_map(|rate| &rate.leaks)
+            .filter(|(class, _)| rates.iter().all(|rate| grew(rate, class)))
+            .map(|(class, _)| class.clone())
+            .collect();
+        for rate in &mut rates {
+            rate.leaks.retain(|(class, _)| every.contains(class));
+        }
+        rates
+    }
 }
 
 impl fmt::Display for Rate {
@@ -57,6 +73,12 @@ impl Times {
         self.0.len()
     }
 
+    /// The mean of the longest hundredth of them, one at least, in seconds.
+    fn slowest(&self) -> Option<f64> {
+        let slowest = &self.0[self.0.len() - self.0.len().div_ceil(100)..];
+        (!slowest.is_empty()).then(|| slowest.iter().sum::<f64>() / slowest.len() as f64)
+    }
+
     /// The shortest time that `percent` of them do not exceed, in milliseconds.
     fn at(&self, percent: usize) -> f64 {
         let rank = (self.0.len() * percent).div_ceil(100).max(1);
@@ -65,15 +87,9 @@ impl Times {
 }
 
 impl fmt::Display for Times {
-    /// The median, the 99th percentile and the longest, in milliseconds.
+    /// The median and the 99th percentile, in milliseconds.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{:.1}/{:.1}/{:.1}",
-            self.at(50),
-            self.at(99),
-            self.at(100)
-        )
+        write!(f, "{:.1}/{:.1}", self.at(50), self.at(99))
     }
 }
 
@@ -84,30 +100,31 @@ pub struct Frames {
     pub seconds: f64,
     /// Frames shown: one a refresh at most.
     pub shown: usize,
-    /// Frames the guest flushed, of which the presenter shows the newest at each refresh.
-    pub flushed: usize,
-    /// Refreshes between two shown frames that showed none.
-    pub missed: usize,
+    /// The part of the refreshes between the first frame shown and the last that had no new one.
+    pub dropped: f64,
     /// Between two shown frames.
     pub interval: Times,
-    /// Inputs given to the guest; a key is two, its press and its release.
+    /// Inputs given to the guest that ask for a frame: keys pressed, and the pointer's.
     pub inputs: usize,
-    /// From input to the guest's next flush.
+    /// From the first input after a flush to the next one.
     pub answer: Times,
+    /// How long the first input after the last flush waited until the window's end.
+    pub waited: f64,
     /// From a frame's flush to the screen.
     pub screen: Times,
 }
 
-/// The frames of `record`, the lines recorded in `seconds` of a display of `hz` refreshes a second.
+/// The frames of `record`, the lines recorded in `seconds` of a display at `hz`.
 fn frames(seconds: f64, hz: f64, record: &str) -> Frames {
     let (mut flushes, mut shown) = (HashMap::new(), Vec::new());
-    let (mut inputs, mut input) = (0, None);
+    let (mut inputs, mut input, mut last) = (0, None, 0.0);
     let (mut answer, mut screen) = (Vec::new(), Vec::new());
     for (time, event) in recording(record) {
+        last = time;
         match event {
             Event::Input => {
                 inputs += 1;
-                input = Some(time);
+                input.get_or_insert(time);
             }
             Event::Flush {
                 display: 0, number, ..
@@ -127,42 +144,34 @@ fn frames(seconds: f64, hz: f64, record: &str) -> Frames {
         }
     }
     let intervals: Vec<f64> = shown.windows(2).map(|pair| pair[1] - pair[0]).collect();
-    let refreshes = intervals
-        .iter()
-        .map(|interval| (interval * hz).round() as usize);
+    let refreshes: f64 = intervals.iter().map(|time| (time * hz).round()).sum();
     Frames {
         seconds,
         shown: shown.len(),
-        flushed: flushes.len(),
-        missed: refreshes.map(|refreshes| refreshes.saturating_sub(1)).sum(),
+        dropped: 1.0 - intervals.len() as f64 / refreshes.max(1.0),
         interval: Times::new(intervals),
         inputs,
         answer: Times::new(answer),
+        waited: input.map_or(0.0, |input| last - input),
         screen: Times::new(screen),
     }
 }
 
 impl Frames {
-    /// The keys typed.
-    pub fn typed(&self) -> usize {
-        self.inputs / 2
-    }
-
-    /// Whether each key typed was answered by a flush of its own, but one that the end may cut off.
-    pub fn answers_keys(&self) -> bool {
-        self.typed() > 0 && self.answer.count() + 1 >= self.typed()
+    /// The longest that an input waited for a flush, in seconds; `None` without input.
+    pub fn longest_wait(&self) -> Option<f64> {
+        let answered = self.answer.0.last().copied().unwrap_or(0.0);
+        (self.inputs > 0).then(|| answered.max(self.waited))
     }
 }
 
 impl fmt::Display for Frames {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let rate = |frames: usize| frames as f64 / self.seconds;
+        let low = self.interval.slowest().map_or(0.0, |slowest| 1.0 / slowest);
         write!(
             f,
-            "{:.1} frames/s of {:.1}, {} refreshes missed; ms 50/99/100 %: interval {}, flush to screen {}",
-            rate(self.shown),
-            rate(self.flushed),
-            self.missed,
+            "{:.1} fps, slowest 1 % of frames {low:.1} fps; ms 50/99 %: frame time {}, flush to screen {}",
+            self.shown as f64 / self.seconds,
             self.interval,
             self.screen,
         )?;
@@ -174,14 +183,20 @@ impl fmt::Display for Frames {
 }
 
 /// The classes of the kernel's objects (`ioclasscount`, before and after) that grew with the frames: by
-/// three for every four of them, or more.
+/// three for every four of them, or more. A class listed twice has the lower count, since the Mac's programs
+/// make some thousand objects for a moment.
 fn leaks([before, after]: &[String; 2], frames: usize) -> Vec<(String, u64)> {
-    let counts = |listing: &str| -> HashMap<String, u64> {
+    let counts = |listing: &str| {
         let count = |line: &str| {
             let (class, count) = line.split_once(" = ")?;
             Some((class.to_owned(), count.trim().parse().ok()?))
         };
-        listing.lines().filter_map(count).collect()
+        let mut counts = HashMap::<String, u64>::new();
+        for (class, count) in listing.lines().filter_map(count) {
+            let least = counts.entry(class).or_insert(count);
+            *least = count.min(*least);
+        }
+        counts
     };
     let before = counts(before);
     let mut leaks: Vec<(String, u64)> = counts(after)
@@ -309,42 +324,6 @@ impl fmt::Display for Mac {
     }
 }
 
-/// `gpu-replay`'s line: `N frames: P passes, GPU X ms a frame; wall W ms a frame`.
-#[derive(Debug, PartialEq)]
-pub struct Replay {
-    /// The frames of the untimed runs.
-    pub frames: u32,
-    /// Render passes a frame, and the GPU milliseconds a frame from the first's start to the
-    /// last's end, of the timed run.
-    pub passes: f64,
-    pub gpu: f64,
-    /// Wall milliseconds a frame of the fastest untimed run.
-    pub wall: f64,
-}
-
-pub fn replay(line: &str) -> Option<Replay> {
-    let (frames, rest) = line.trim().split_once(" frames: ")?;
-    let (passes, rest) = rest.split_once(" passes, GPU ")?;
-    let (gpu, rest) = rest.split_once(" ms a frame; wall ")?;
-    let wall = rest.strip_suffix(" ms a frame")?;
-    Some(Replay {
-        frames: frames.parse().ok()?,
-        passes: passes.parse().ok()?,
-        gpu: gpu.parse().ok()?,
-        wall: wall.parse().ok()?,
-    })
-}
-
-impl fmt::Display for Replay {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{:.0} passes in GPU {:.1} ms a frame, wall {:.1} ms a frame, {} frames",
-            self.passes, self.gpu, self.wall, self.frames
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,53 +344,74 @@ mod tests {
 10.032000 shown 0 11 0.000000
 ";
         let frames = frames(0.5, 120.0, record);
-        // The intervals are 8.3 ms and 25 ms, in which two refreshes showed nothing.
         assert_eq!(
             frames.to_string(),
-            "6.0 frames/s of 6.0, 2 refreshes missed; ms 50/99/100 %: interval 8.3/25.0/25.0, \
-             flush to screen 6.7/8.3/8.3, input to flush 6.0/6.0/6.0 of 1"
+            "6.0 fps, slowest 1 % of frames 40.0 fps; ms 50/99 %: frame time 8.3/25.0, \
+             flush to screen 6.7/8.3, input to flush 6.0/6.0 of 1"
         );
-        let empty = super::frames(4.0, 120.0, "");
-        assert_eq!(
-            (empty.shown, empty.missed, empty.interval.at(100)),
-            (0, 0, 0.0)
+        // Shown at 1, 2 and 5 refreshes after the first line: 4 refreshes, 2 of them with a new frame.
+        assert_eq!(frames.dropped, 0.5);
+        assert!(
+            super::frames(4.0, 120.0, "")
+                .to_string()
+                .starts_with("0.0 fps, slowest 1 % of frames 0.0")
         );
     }
 
     #[test]
-    fn every_key_typed_needs_a_flush_of_its_own() {
-        // Four keys, each pressed and released, of which the first `answered` get a flush.
-        let answers = |answered: u32| {
-            let key = |key| {
-                let flush = match key < answered {
-                    true => format!("{key}.004 flush 0 {key} 80 60\n"),
-                    false => String::new(),
-                };
-                format!("{key}.000 input\n{flush}{key}.070 input\n")
-            };
-            frames(4.0, 60.0, &(0..4).map(key).collect::<String>()).answers_keys()
-        };
-        assert_eq!([4, 3, 2, 0].map(answers), [true, true, false, false]);
-        assert!(!frames(4.0, 60.0, "").answers_keys());
+    fn an_input_waits_from_the_first_that_no_flush_answered() {
+        let waits = |record| frames(4.0, 120.0, record).longest_wait();
+        let near = |found: Option<f64>, wait: f64| (found.unwrap() - wait).abs() < 1e-6;
+        // Three keys at once have one answer; the guest that stands still from 1.0 on has none.
+        let bunch = "0.000 input\n0.001 input\n0.002 input\n0.012 flush 0 1 80 60\n";
+        assert!(near(waits(bunch), 0.012));
+        let still = [bunch, "1.0 input\n1.5 input\n2.0 input\n"].concat();
+        assert!(near(waits(&still), 1.0));
+        let late = [&still, "2.1 flush 0 2 80 60\n"].concat();
+        assert!(near(waits(&late), 1.1));
+        assert_eq!(waits("0.0 flush 0 1 80 60\n"), None);
     }
 
     #[test]
-    fn the_99th_percentile_leaves_out_the_longest_hundredth() {
+    fn the_longest_hundredth_is_averaged_and_the_99th_percentile_leaves_it_out() {
         let times = Times::new((1..=200).rev().map(f64::from).collect());
-        assert_eq!(
-            [50, 99, 100].map(|share| times.at(share)),
-            [100e3, 198e3, 200e3]
-        );
+        assert_eq!([50, 99].map(|share| times.at(share)), [100e3, 198e3]);
+        assert_eq!(times.slowest(), Some(199.5));
     }
 
     #[test]
     fn a_class_that_grows_with_the_frames_is_a_leak() {
-        let before = "IOSurface = 90\nIOSurfaceSharedEvent = 10\nIOTimer = 5\n";
-        let after = "IOSurface = 95\nIOSurfaceSharedEvent = 310\nIOTimer = 1\n";
-        let found = |frames| leaks(&[before.into(), after.into()], frames);
+        let before = "IOSurface = 90\nIOSurfaceSharedEvent = 10\nOSNumber = 5\n";
+        let after = "IOSurface = 95\nIOSurfaceSharedEvent = 310\nOSNumber = 3404\n";
+        let again = "IOSurface = 95\nIOSurfaceSharedEvent = 311\nOSNumber = 5\n";
+        let found = |frames| leaks(&[before.into(), [after, again].concat()], frames);
         assert_eq!(found(400), [("IOSurfaceSharedEvent".to_owned(), 300)]);
         assert_eq!(found(402), []);
         assert_eq!(found(FEW - 1), []);
+    }
+
+    #[test]
+    fn a_leak_is_in_every_run_of_the_same_work() {
+        let run = |leaks: &[(&str, u64)]| Rate {
+            leaks: leaks
+                .iter()
+                .map(|(class, grown)| (class.to_string(), *grown))
+                .collect(),
+            ..Rate::of(&Measured::default())
+        };
+        let rates = [
+            run(&[("A", 300), ("B", 617)]),
+            run(&[("A", 310)]),
+            run(&[("A", 290)]),
+        ];
+        let grown: Vec<_> = Rate::repeated(rates.into())
+            .into_iter()
+            .map(|rate| rate.leaks)
+            .collect();
+        assert_eq!(
+            grown,
+            [300, 310, 290].map(|grown| vec![("A".to_owned(), grown)])
+        );
     }
 
     #[test]
@@ -456,24 +456,9 @@ mod tests {
         assert!(
             Rate::of(&measured)
                 .to_string()
-                .starts_with("MEASURED UNDER LOAD: 0.0 frames/s")
+                .starts_with("MEASURED UNDER LOAD: 0.0 fps")
         );
         assert_eq!(seconds("1-02:03:04.5"), Some(93784.5));
         assert_eq!(seconds("x"), None);
-    }
-
-    #[test]
-    fn the_replays_line_is_read() {
-        let line = "32 frames: 41 passes, GPU 7.0 ms a frame; wall 9.5 ms a frame\n";
-        assert_eq!(
-            replay(line),
-            Some(Replay {
-                frames: 32,
-                passes: 41.0,
-                gpu: 7.0,
-                wall: 9.5
-            })
-        );
-        assert_eq!(replay("no frames"), None);
     }
 }

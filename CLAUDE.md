@@ -13,7 +13,7 @@ module does.
 | `vz` | Everything that touches macOS: `Machine`, `Gpu`, `app`, `display` (`window`, `input`, `presenter`), `pasteboard`, power | Mac |
 | `hypervisor` | The binary: `guest` (the app's process), `command` (the client), `control` (its socket), `store` (`~/.hypervisor`), `console`, `agent` and `session` (the links to the guest's agents) | Mac; all but `guest` and `session` test on Linux |
 | `agent` | The guest's side: clock, battery, uinput devices, the session's clipboard and outputs | Linux |
-| `gputest` | The GPU path's checks in a test guest on the Mac; see "GPU tests" | Linux |
+| `gputest` | The GPU path's checks in a test guest on the Mac; see "Tests in a guest" | Linux |
 
 `nix/`: `app.nix` (Hypervisor.app and its installer), `darwin.nix` and `guest.nix` (the two modules),
 `gputest.nix` (the test guest), `workspace.nix` (crane).
@@ -95,44 +95,43 @@ module does.
   `HYPERVISOR_RECORD=<file>` records what the presenters see for `core::display::replay`, and
   `HYPERVISOR_OVERLAY=1` shows and logs each second's figures.
 
-## GPU tests
+## Tests in a guest
 
-`nix develop -c cargo run --release -p gputest -- change` tests the whole path from Firefox to the Mac's screen
-in a test guest on the Mac, and prints a table: a check, its verdict, its seconds, and what it saw or measured. Run
-it for any change to the driver stack, the device, the presenter or the guest module.
+`gputest` (`nix develop -c cargo run --release -p gputest -- <command>`) tests the whole path from the guest's programs
+to the Mac's screen in a test guest on the Mac, and prints a table: a check, its verdict, its seconds, and what it saw
+or measured.
 
-| Check | Passes if |
-|---|---|
-| `gpu-check`, `replay` | on the Mac without a guest: the draws of `nix/gpu-check` are right; a capture of Firefox's frames is replayed, with its render passes and GPU time a frame |
-| `start` | no unit of the guest failed in its start |
-| `upload` | 900 texture uploads read back as they were sent, on OpenGL ES 3.2 and 4.6 |
-| `scenes` | still scenes differ from llvmpipe's by no more than their bound in `guest/scenes.list` |
-| `vk-copy` | dEQP-VK's copies differ from `guest/venus-kk-fails.txt` only for the better |
-| `firefox-*` | the display's snapshot holds every pixel of `guest/pattern.html`, in windows and full screen |
-| `rate-*` | a workload full screen: its still picture is the CPU's, within `guest/rates.list` |
-| `keys` | every key typed into a terminal was answered with a frame |
-| `idle`, `disk` | they ran: what a guest without windows costs the Mac, and fio's speeds |
-| `displays` | niri follows displays as they open and close, and a click lands on the display it was made on |
+- `change`, the test after a change, a minute: for the driver stack, the device, the presenter or the guest module.
+- `merge`, the test before a merge, some minutes.
+- `benchmark`, as needed, 15 minutes: glmark2, vkmark and MotionMark as their authors released them, at the length of
+  their published scores, and fio on the guest's disk.
 
-- `rate-*`, `keys` and `idle` measure 5 s of the presenter's recording and of the Mac's processes: frames shown and
-  missed, the times between frames, from input to flush and from flush to screen, CPUs, and the app's memory. They
-  fail if a class of the kernel's objects grew with the frames. `MEASURED UNDER LOAD` says that the rest of the Mac
-  kept more than two CPUs busy: such a figure is not to be compared.
+| Check | In | Passes if |
+|---|---|---|
+| `start` | both | no unit of the guest failed in its start, and programs get OpenGL 4.6 and ES 3.2 on the Mac's GPU |
+| `firefox-fullscreen` | both | the display's snapshot holds every pixel of `guest/pattern.html` |
+| `scroll` | both | Firefox shows frames as the wheel scrolls a long text page |
+| `gpu-check` | `merge` | on the Mac without a guest: the draws of `nix/gpu-check` are right |
+| `gl` | `merge` | the piglit tests that `guest/gl.toml` names fail only as in `guest/gl-fails.txt`, and no more are skipped |
+| `vk-copy` | `merge` | so do dEQP-VK's copies, with `guest/vk-copy-fails.txt` |
+| `firefox-windowed` | `merge` | as full screen, in a window of an odd width |
+| `keys` | `merge` | a terminal answered every key typed with a frame before the next key was due |
+| `idle` | `merge` | it ran: what a guest without windows costs the Mac |
+| `clipboard` | `merge` | text, a picture and a file arrive both ways, and a hostile guest gets no file of the Mac's |
+| `displays` | `merge` | niri follows displays as they open and close, and a click lands on the display it was made on |
+
+- `scroll`, `keys` and `idle` measure 5 s of the presenter's recording and of the Mac's processes: average fps, the
+  average of the slowest 1 % of frames, the frame time, the times from input to flush and from flush to screen, CPUs,
+  and the app's memory. They fail if a class of the kernel's objects grew with the frames. `MEASURED UNDER LOAD` says
+  that the rest of the Mac kept more than two CPUs busy: such a figure is not to be compared.
 - The display is offscreen, at 3600x2338 and 120 Hz, and shows what the guest and the GPU path deliver without the
   window server. `--window` opens a window of the scratch app instead: only on a Mac that nobody has touched for 15
   minutes, and until somebody does. The layer's drawables, and what they hold of the kernel's, exist only there.
-- `--only <prefix>` runs some checks, `--keep` leaves the guest up for the next run, `--env VAR=value` is for the guest's
-  programs, `--host-env VAR=value` for the app and the render server it starts: `VK_DRIVER_FILES=<icd.json>` there tests
-  another build of the Mac's driver.
-- `gputest accept` tests the pattern check itself: with nixpkgs' Venus driver `firefox-fullscreen` must fail.
-- `mac/mac.sh` is what a run does on the Mac, in `~/Library/Caches/hypervisor-scratch`; `guest/guest.sh` what it does in the
-  guest. The guest ends 300 s after its start whatever becomes of the run. Pictures that differ are kept in
-  `$TMPDIR/gputest-frames`.
-
-The driver alone, on the Mac without a guest: `nix run .#gpu-replay` replays `nix/gpu-replay/heavy.gfxr.zst` and prints
-the passes, GPU time and wall time a frame. It has the frames' passes and submits and none of their fragment work, so it
-judges a change to how the driver encodes them. A capture is taken as `nix/gpu-replay.nix` says. With
-`KK_PASS_TIME=1` and that file's build of the driver, a guest's worker prints its passes' times too.
+- `--only <check>` runs one check, `--keep` leaves the guest up for the next run, `--host-env VAR=value` is for the
+  app and the render server it starts: `VK_DRIVER_FILES=<icd.json>` there tests another build of the Mac's driver.
+- `mac/mac.sh` is what a run does on the Mac, in `~/Library/Caches/hypervisor-scratch`; `guest/guest.sh` what it does
+  in the guest. The guest ends 20 min after its start whatever becomes of the run. A picture that differs is kept in
+  `$TMPDIR`.
 
 ## Build and test
 

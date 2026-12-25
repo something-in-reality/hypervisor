@@ -16,4 +16,3 @@ serde_json.workspace = true
 hypervisor-core.workspace = true
 
 [dev-dependencies]
-proptest.workspace = true

@@ -10,6 +10,9 @@
 #   close <n>                display <n> closed; the answer
 #   layout                   the last layout of the guest's outputs that its process logged
 #   snapshot                 the next frame, as a PNG file; nothing after 5 s without one
+#   copy <kind>              a new text, picture or file (and a folder) on the scratch app's pasteboard; what it is
+#   paste <kind>             what the pasteboard holds of that kind
+#   secret                   a file's path and what it holds, a new secret
 #   window <seconds>         `<start> <end> <pid> <load> <hz>`, then parts that lines `--- gputest ---`
 #                            divide: the processes and the kernel's objects by class, each at the start
 #                            and at the end, the memory of the guest's processes, and what the
@@ -40,8 +43,9 @@ unused() {
 }
 
 app() {
-  nix run $BUILD "path:$PWD/source#install" -- \
-    --identity "$PWD/identity.pem" --destination "$PWD" --test scratch | tail -1
+  installed=$(nix run $BUILD "path:$PWD/source#install" -- \
+    --identity "$PWD/identity.pem" --destination "$PWD" --test scratch)
+  printf '%s\n' "$installed" | tail -1
 }
 
 start() {
@@ -95,7 +99,7 @@ start() {
 
 stop() {
   if pid >/dev/null; then "$(program)" stop gputest; fi
-  rm -rf $GUEST
+  rm -rf $GUEST clip secret "$(dirname "$(cat app 2>/dev/null)")/home/Downloads"
 }
 
 snapshot() {
@@ -109,12 +113,54 @@ snapshot() {
   cat snap.png
 }
 
+# A script on the scratch app's pasteboard `p`; what it answers.
+pasteboard() {
+  osascript -l JavaScript -e "ObjC.import(\"AppKit\"); const p = \$.NSPasteboard.pasteboardWithName(\"local.hypervisor.scratch\"); $1"
+}
+hash() { shasum -a 256 | cut -d" " -f1; }
+
+copy() {
+  file="$PWD/clip/a file"
+  mkdir -p clip
+  head -c 300000 /dev/urandom >"$file"
+  sum=$(hash <"$file")
+  case $1 in
+    text)
+      pasteboard "p.clearContents; p.setStringForType(\"from the Mac, ü $sum\", \$.NSPasteboardTypeString)" >&2
+      echo "from the Mac, ü $sum" ;;
+    picture)
+      pasteboard "p.clearContents; p.setDataForType(\$.NSData.dataWithContentsOfFile(\"$file\"), \$.NSPasteboardTypePNG)" >&2
+      echo "$sum" ;;
+    file)
+      pasteboard "p.clearContents; p.writeObjects(\$([\"$file\", \"$PWD/clip\"].map(path => \$.NSURL.fileURLWithPath(path))))" >&2
+      echo "a file $sum" ;;
+  esac
+}
+
+paste() {
+  case $1 in
+    text) pasteboard "p.stringForType(\$.NSPasteboardTypeString).js" ;;
+    picture)
+      mkdir -p clip
+      pasteboard "p.dataForType(\$.NSPasteboardTypePNG).writeToFileAtomically(\"$PWD/clip/pasted\", true)" >/dev/null
+      hash <clip/pasted ;;
+    file)
+      pasteboard "p.pasteboardItems.js.map(item => \$.NSURL.URLWithString(item.stringForType(\$.NSPasteboardTypeFileURL)).path.js).join(\"\\n\")" |
+        while read -r file; do echo "$(basename "$file") $(hash <"$file")"; done ;;
+  esac 2>&1 || true
+}
+
+secret() {
+  head -c 16 /dev/urandom | hash >secret
+  echo "$PWD/secret"
+  cat secret
+}
+
 now() { perl -MTime::HiRes=time -e 'printf "%.6f", time'; }
 counts() {
   ps -A -o pid=,ppid=,etime=,time=,comm=
   echo "--- gputest ---"
   ioclasscount
-  echo "--- gputest ---"
 }
 
 window() {
@@ -124,12 +170,14 @@ window() {
   sleep "$1"
   last=$(wc -l <record)
   end=$(now)
-  after=$(counts)
+  after=$(counts; sleep 0.5; ioclasscount)
   ours=$(pid)
   hz=$(sed -n 's/^display 0.* at \([0-9]*\) Hz$/\1/p' $GUEST/hypervisor.log | tail -1)
   echo "$start $end $ours $(sysctl -n vm.loadavg | cut -d' ' -f2) $hz"
-  echo "$before"
-  echo "$after"
+  for part in "$before" "$after"; do
+    echo "$part"
+    echo "--- gputest ---"
+  done
   for process in $ours $(pgrep -P "$ours") $(pgrep -P "$ours" | xargs -n1 pgrep -P); do
     footprint -p "$process" | sed -n 's/^ *phys_footprint: //p'
   done

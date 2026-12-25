@@ -1,0 +1,28 @@
+# OpenGL through zink, Venus and KosmicKrisp: a part of piglit's `quick_gl`, against the known failures.
+[[piglit]]
+piglit_folder = "/etc/gputest/piglit"
+profile = "quick_gl"
+process_isolation = true
+include = [
+    # Uploads and readbacks: buffers to images and back, at every pitch and offset.
+    '^spec@!opengl 1\.1@(texsubimage$|teximage-colors gl_(rgba8|rgb8|rg8|r8|rgb10_a2|rgba16f)$|getteximage-formats|copyteximage|readpix)',
+    '^spec@arb_pixel_buffer_object@(pbo|fbo|texsubimage pbo)',
+    # Copies and blits between images: Venus' copies, KosmicKrisp's blits (patch 0008).
+    '^spec@arb_copy_image@arb_copy_image-(simple|targets gl_texture_2d 32 32 1 gl_texture_2d )',
+    '^spec@ext_framebuffer_blit@',
+    # Texel buffers of three components (patch 0002).
+    '^spec@arb_texture_buffer_object@formats',
+    # Transform feedback and the provoking vertex (patches 0005 and 0007).
+    '^spec@ext_transform_feedback@(builtin-varyings|structs array-struct|generatemipmap)',
+    '^spec@arb_transform_feedback3@',
+    '^spec@(arb|ext)_provoking_vertex@',
+    # Colours: sRGB, blending, multisampling as niri and Firefox use them.
+    '^spec@ext_texture_srgb@(fbo|multisample|tex-srgb)',
+    '^spec@arb_framebuffer_srgb@blit texture .*(disabled render|enabled clear)$',
+    '^spec@arb_blend_func_extended@',
+    # Buffers shared with the compositor.
+    '^spec@ext_image_dma_buf_import@.*(export|import-(refcount|reimport|ownership|modifiers|transcode|sample_[abgrx]+8888))',
+]
+baseline = "/tmp/gputest/gl-fails.txt"
+env = { PIGLIT_PLATFORM = "gbm" }
+timeout = 30.0

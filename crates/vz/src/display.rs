@@ -301,9 +301,11 @@ impl Screens {
         if events.is_empty() {
             return;
         }
-        record::record(CACurrentMediaTime(), Event::Input);
         let pressed = |event: &InputEvent| event.device == Device::Keyboard && event.value != 0;
         let pressed = events.iter().any(pressed);
+        if pressed || events[0].device == Device::Pointer {
+            record::record(CACurrentMediaTime(), Event::Input);
+        }
         for (index, screen) in self.screens() {
             self.active(index, &screen);
             if pressed {

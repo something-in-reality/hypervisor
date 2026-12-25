@@ -243,7 +243,7 @@ pub struct Frames {
     /// The frames flushed, and when the last one was.
     flushes: u64,
     flushed: f64,
-    /// When the last key went down that no frame was flushed since.
+    /// When the first key went down that no frame was flushed since.
     pressed: Option<f64>,
     /// When the window began and when its last frame was presented.
     since: f64,
@@ -331,7 +331,7 @@ impl Frames {
 
     /// A key went down at `now`: the next frame flushed is its answer.
     pub fn pressed(&mut self, now: f64) {
-        self.pressed = Some(now);
+        self.pressed.get_or_insert(now);
     }
 
     /// A frame was flushed at `now`; returns its number.
@@ -438,7 +438,7 @@ impl Refresh {
 /// <display> …`, the seconds on the presenter's clock.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
-    /// The guest took input.
+    /// The guest took input that asks for a frame: any but the release of a key.
     Input,
     /// The guest flushed frame `number` of `width` by `height` pixels.
     Flush {
@@ -723,7 +723,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_is_answered_by_the_next_flush() {
+    fn keys_are_answered_by_the_next_flush() {
         let mut frames = Frames::default();
         frames.flushed(1.0);
         frames.pressed(1.5);
@@ -731,7 +731,7 @@ mod tests {
         assert_eq!(frames.flushed(1.616), 2);
         frames.flushed(1.7);
         assert_eq!(frames.window.key.count(), 1);
-        assert!((frames.window.key.max() - 16.0).abs() < 1e-6);
+        assert!((frames.window.key.max() - 116.0).abs() < 1e-6);
     }
 
     #[test]

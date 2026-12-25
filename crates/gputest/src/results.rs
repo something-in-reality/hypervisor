@@ -1,5 +1,5 @@
-//! What the guest's programs hand back: deqp-runner's unexpected results, fio's speeds and the
-//! display's snapshots.
+//! What the guest's programs hand back: deqp-runner's unexpected results, the benchmarks' scores, fio's
+//! speeds and the display's snapshots.
 
 use std::fmt;
 
@@ -24,6 +24,17 @@ pub fn unexpected(failures: &str) -> Unexpected {
     unexpected
 }
 
+/// The tests that deqp-runner's summary, `Pass: 855, Skip: 29, …`, counts as skipped.
+pub fn skipped(summary: &str) -> Option<u32> {
+    let counts = summary
+        .split(", ")
+        .filter_map(|count| count.split_once(": "));
+    let mut skipped = counts.filter(|(result, _)| *result == "Skip");
+    skipped
+        .next()
+        .map_or(Some(0), |(_, count)| count.parse().ok())
+}
+
 impl fmt::Display for Unexpected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -37,6 +48,34 @@ impl fmt::Display for Unexpected {
         }
         Ok(())
     }
+}
+
+/// The score that glmark2 or vkmark prints, and the device it drew on; `None` unless that is the Mac's by
+/// Venus, for glmark2 with OpenGL ES 3.2, zink's highest, which needs all that the guest uses of the Mac's
+/// driver.
+pub fn score(output: &str) -> Option<String> {
+    let value = |name: &str| {
+        let lines = output.lines().map(str::trim);
+        let mut values = lines.filter_map(|line| line.strip_prefix(name));
+        values.next().map(str::trim)
+    };
+    let (score, device) = match value("GL_RENDERER:") {
+        Some(device) => {
+            value("GL_VERSION:").filter(|version| version.starts_with("OpenGL ES 3.2"))?;
+            (value("glmark2 Score:")?, device)
+        }
+        None => (value("vkmark Score:")?, value("Device Name:")?),
+    };
+    (device.contains("Venus") && score.parse::<u32>().ok()? > 0)
+        .then(|| format!("score {score} on {device}"))
+}
+
+/// The score and its confidence interval in the text of MotionMark's results.
+pub fn motionmark(output: &str) -> Option<String> {
+    let mut lines = output.lines().map(str::trim);
+    let score = lines.find(|line| line.contains(" @ ") && line.ends_with("fps"))?;
+    let interval = lines.find(|line| line.contains("% / +"))?;
+    Some(format!("score {score}, {interval}"))
 }
 
 /// The speeds of `guest.sh disk`'s jobs `write`, `read` and `sync` in fio's JSON, on one line; `None`
@@ -97,6 +136,44 @@ mod tests {
             }
         );
         assert_eq!(unexpected(""), Unexpected::default());
+        assert_eq!(skipped("Pass: 663, Skip: 120, Duration: 25"), Some(120));
+        assert_eq!(skipped("Pass: 663, Duration: 25"), Some(0));
+    }
+
+    #[test]
+    fn a_score_counts_on_the_macs_device_alone() {
+        let gl = |renderer: &str, version: &str, score: &str| {
+            format!(
+                "    GL_VENDOR:      Mesa\n    GL_RENDERER:    {renderer}\n    \
+                 GL_VERSION:     OpenGL ES {version} Mesa 26.3.1\n[terrain] <default>: FPS: 249\n     \
+                 glmark2 Score: {score} \n"
+            )
+        };
+        let zink = "zink Vulkan 1.4(Virtio-GPU Venus (Apple M3 Pro) (MESA_KOSMICKRISP))";
+        assert_eq!(
+            score(&gl(zink, "3.2", "1816")),
+            Some(format!("score 1816 on {zink}"))
+        );
+        assert_eq!(score(&gl(zink, "3.1", "1816")), None);
+        assert_eq!(score(&gl("llvmpipe (LLVM 21.1)", "3.2", "300")), None);
+        assert_eq!(score(&gl(zink, "3.2", "0")), None);
+        let vkmark = "    Device Name:    Virtio-GPU Venus (Apple M3 Pro)\n   vkmark Score: 6087\n";
+        assert_eq!(
+            score(vkmark).as_deref(),
+            Some("score 6087 on Virtio-GPU Venus (Apple M3 Pro)")
+        );
+        assert_eq!(score("Error: Failed to find device"), None);
+    }
+
+    #[test]
+    fn motionmarks_score_has_its_interval() {
+        let page = "MotionMark score\nversion 1.3.3\n\n419.49 @ 120fps\n\nScore profile: \n\n\
+                    -6.19% / +10.47%\n\nScore\n";
+        assert_eq!(
+            motionmark(page).as_deref(),
+            Some("score 419.49 @ 120fps, -6.19% / +10.47%")
+        );
+        assert_eq!(motionmark("MotionMark did not end"), None);
     }
 
     #[test]

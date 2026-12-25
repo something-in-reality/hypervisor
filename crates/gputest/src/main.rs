@@ -1,9 +1,6 @@
-//! `gputest`: checks of the GPU path (guest app, Mesa, Venus, virglrenderer, KosmicKrisp, Metal,
-//! the device and the presenter) in a test guest on the Mac with an offscreen display, printed as
-//! one table. It runs on Linux and reaches the Mac with `locket run`.
-//!
-//! The guest runs a clone of a `gputest-image` ([`image`]) under a scratch app on the Mac
-//! ([`session`]); see CLAUDE.md, "GPU tests".
+//! `gputest`: tests of Hypervisor from the guest's programs to the Mac's screen, in a test guest on the Mac,
+//! printed as a table. It runs on Linux and reaches the Mac with `locket run`; see CLAUDE.md, "Tests in a
+//! guest".
 
 use std::process::ExitCode;
 use std::time::Instant;
@@ -18,10 +15,8 @@ mod image;
 mod pattern;
 mod rate;
 mod results;
-mod scenes;
 mod session;
 
-use checks::{Variant, gate, prepare};
 use session::Guest;
 
 #[derive(Parser)]
@@ -33,32 +28,14 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Gate 1, for every driver, device or presenter change: the driver's native checks on the
-    /// Mac, GL uploads, the scenes against llvmpipe, dEQP-VK's copies between buffers and
-    /// images, Firefox's frames compared with the pattern they draw, windowed and full screen,
-    /// and the speed: the driver's replay of Firefox's frames and the frames presented of five
-    /// workloads, whose pictures are compared with llvmpipe's; the time from a key to the screen,
-    /// what an idle guest costs, and the disk; then niri's outputs as displays open and close, and
-    /// the pointer placed over them.
-    Change {
-        /// Only the checks whose names begin with one of these.
-        #[arg(long)]
-        only: Vec<String>,
-        /// `VAR=value` for every program the checks start in the guest: a driver variant, such
-        /// as `VK_DRIVER_FILES=/etc/mesa-stock/share/vulkan/icd.d/virtio_icd.aarch64.json`.
-        #[arg(long)]
-        env: Vec<String>,
-        #[command(flatten)]
-        target: Target,
-    },
-    /// The gate's own acceptance, in one boot: the Firefox checks with nixpkgs' stock Venus
-    /// driver, whose WSI presents a full-screen window through a prime blit niri reads at another
-    /// row pitch, where `firefox-fullscreen` must fail, then with the image's, where every check
-    /// must pass.
-    Accept {
-        #[command(flatten)]
-        target: Target,
-    },
+    /// The test after a change, a minute: the guest is up with OpenGL on the Mac's GPU, a picture arrives
+    /// exactly, and a page scrolls as it does on `main`.
+    Change(Target),
+    /// The test before a merge, some minutes: that, the drivers' conformance and their native checks,
+    /// Firefox in a window, typing, an idle guest, and displays that come and go.
+    Merge(Target),
+    /// glmark2, vkmark and MotionMark at the length that their published scores have, and the disk: 15 minutes.
+    Benchmark(Target),
     /// Stop the test guest.
     Stop,
 }
@@ -76,13 +53,14 @@ struct Target {
     /// the Mac's driver, such as `VK_DRIVER_FILES=<another KosmicKrisp's ICD file>`.
     #[arg(long, value_parser = host_env)]
     host_env: Vec<String>,
+    /// Run only this check, or these.
+    #[arg(long)]
+    only: Vec<String>,
     /// Leave the test guest up for the next run.
     #[arg(long)]
     keep: bool,
     /// Open display 0 in a window of the scratch app, on the screen macOS places it, instead of
     /// offscreen: the rates are then the screen's pacing, the window server's composition in it.
-    /// `--host-env HYPERVISOR_TEST_SCREEN=offscreen:<width>x<height>@<hz>` is another offscreen
-    /// mode.
     #[arg(long)]
     window: bool,
     /// The commit whose app and native programs run on the Mac (default: this tree's HEAD).
@@ -99,8 +77,7 @@ enum Verdict {
     Error,
 }
 
-/// A row of the table: a check, or one of its parts (a scene), with the check's seconds on its
-/// first row.
+/// A row of the table: a check, or one of its windows, with the check's seconds on its first row.
 struct Row {
     check: String,
     verdict: Verdict,
@@ -119,117 +96,36 @@ impl Row {
     }
 }
 
-/// The checks of gate 1 on the Mac without a guest, which run before the guest starts: the
-/// guest holds the Mac's lock.
-const NATIVE: [&str; 2] = ["gpu-check", "replay"];
-
-/// The checks of gate 1 in the guest, in the order they run: Firefox's windowed widths come
-/// before its full screen, which is the state the last leaves; the displays come last, as they
-/// restart the guest's session.
-const CHANGE: [&str; 16] = [
+/// The checks of each command, in the order they run. Firefox's window comes before its full screen, and the
+/// clipboard, whose attack ends the session's agent, and the displays, which restart the session, last.
+const CHANGE: [&str; 3] = ["start", "firefox-fullscreen", "scroll"];
+const MERGE: [&str; 11] = [
+    "gpu-check",
     "start",
-    "upload",
-    "scenes",
+    "gl",
     "vk-copy",
-    "firefox-windowed-1365",
-    "firefox-windowed-1024",
+    "firefox-windowed",
     "firefox-fullscreen",
-    "rate-text-script",
-    "rate-text-wheel",
-    "rate-webgl",
-    "rate-heavy",
-    "rate-terminal",
+    "scroll",
     "keys",
     "idle",
-    "disk",
+    "clipboard",
     "displays",
 ];
-
-/// The Firefox checks, which the acceptance runs.
-const FIREFOX: [&str; 3] = [CHANGE[4], CHANGE[5], CHANGE[6]];
-
-/// nixpkgs' Venus driver, whose WSI is without the image's patch.
-const STOCK_WSI: &str =
-    "VK_DRIVER_FILES=/etc/mesa-stock/share/vulkan/icd.d/virtio_icd.aarch64.json";
+const BENCHMARK: [&str; 4] = ["glmark2", "vkmark", "motionmark", "disk"];
 
 fn main() -> ExitCode {
-    match Cli::parse().command {
-        Command::Stop => match session::stop() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                log!("gputest: {}", chain(&error));
-                ExitCode::FAILURE
-            }
-        },
-        Command::Change { only, env, target } => {
-            let chosen = |checks: &[&'static str]| -> Vec<&'static str> {
-                checks
-                    .iter()
-                    .copied()
-                    .filter(|check| {
-                        only.is_empty() || only.iter().any(|prefix| check.starts_with(prefix))
-                    })
-                    .collect()
-            };
-            let checks = chosen(&CHANGE);
-            let Some(rows) = session(&target, &chosen(&NATIVE), |guest| {
-                gate(
-                    guest,
-                    &checks,
-                    &Variant {
-                        env: &env,
-                        prefix: "",
-                    },
-                )
-            }) else {
-                return ExitCode::FAILURE;
-            };
-            status(rows.iter().all(|row| row.verdict == Verdict::Pass))
-        }
-        Command::Accept { target } => {
-            let Some(rows) = session(&target, &[], |guest| {
-                let stock = [STOCK_WSI.to_owned()];
-                let stock = gate(
-                    guest,
-                    &FIREFOX,
-                    &Variant {
-                        env: &stock,
-                        prefix: "stock-wsi/",
-                    },
-                );
-                let image = gate(
-                    guest,
-                    &FIREFOX,
-                    &Variant {
-                        env: &[],
-                        prefix: "",
-                    },
-                );
-                [stock, image].into_iter().flatten().collect()
-            }) else {
-                return ExitCode::FAILURE;
-            };
-            let verdict = |check: &str| {
-                rows.iter()
-                    .find(|row| row.check == check)
-                    .map(|row| row.verdict)
-            };
-            let without = verdict("stock-wsi/firefox-fullscreen") == Some(Verdict::Fail);
-            let with = FIREFOX
-                .iter()
-                .all(|check| verdict(check) == Some(Verdict::Pass));
-            println!(
-                "acceptance: {} without the WSI fix, {} with it: {}",
-                if without { "fails" } else { "does not fail" },
-                if with { "passes" } else { "does not pass" },
-                if without && with {
-                    "holds"
-                } else {
-                    "DOES NOT HOLD"
-                },
-            );
-            status(without && with)
-        }
+    let passed = match Cli::parse().command {
+        Command::Stop => session::stop()
+            .inspect_err(|error| log!("gputest: {}", chain(error)))
+            .is_ok(),
+        Command::Change(target) => session(&target, &CHANGE),
+        Command::Merge(target) => session(&target, &MERGE),
+        Command::Benchmark(target) => session(&target, &BENCHMARK),
+    };
+    match passed {
+        true => ExitCode::SUCCESS,
+        false => ExitCode::FAILURE,
     }
 }
 
@@ -246,65 +142,43 @@ fn host_env(value: &str) -> Result<String, String> {
     }
 }
 
-fn status(success: bool) -> ExitCode {
-    if success {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+/// Runs `checks` for `target`, prints their table, and returns whether all passed. The guest is stopped
+/// unless it is to be kept.
+fn session(target: &Target, checks: &[&str]) -> bool {
+    let began = Instant::now();
+    let checks = checks.iter().copied();
+    let chosen =
+        |check: &&str| target.only.is_empty() || target.only.iter().any(|only| only == check);
+    let rows = rows(target, &checks.filter(chosen).collect::<Vec<_>>()).unwrap_or_else(|error| {
+        log!("gputest: {}", chain(&error));
+        Vec::new()
+    });
+    print(&rows);
+    println!("{:.1} s in all", began.elapsed().as_secs_f64());
+    !rows.is_empty() && rows.iter().all(|row| row.verdict == Verdict::Pass)
 }
 
-/// Places `target`'s image, runs the `native` checks, brings the guest up, prepares it and runs
-/// `checks` on it, then stops it unless kept, and prints the table with the times; `None` when no
-/// guest came up.
-fn session(
-    target: &Target,
-    native: &[&str],
-    checks: impl FnOnce(&Guest) -> Vec<Row>,
-) -> Option<Vec<Row>> {
-    let began = Instant::now();
+fn rows(target: &Target, checks: &[&str]) -> Result<Vec<Row>, session::Error> {
     let tree = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let tree = tree.canonicalize().unwrap_or(tree);
-    let installable = target
-        .image
-        .clone()
-        .unwrap_or_else(|| format!("{}#gputest-image", tree.display()));
-    let failed = |error: session::Error| log!("gputest: {}", chain(&error));
-    let rev = target.rev.clone().map_or_else(|| head(&tree), Ok);
-    let rev = rev.map_err(failed).ok()?;
-    session::send(&tree, &rev).map_err(failed).ok()?;
-    let app = target.app.clone().map_or_else(session::build_app, Ok);
-    let app = app.map_err(failed).ok()?;
-    let image = image::place(&installable).map_err(failed).ok()?;
-    let placed = began.elapsed().as_secs_f64();
-    let mut rows: Vec<Row> = native.iter().map(|check| natively(check, &rev)).collect();
-    let up = Instant::now();
-    // Offscreen in the default mode, unless the run asks for a window or a mode of its own.
-    let screen = (!target.window
-        && !target
-            .host_env
-            .iter()
-            .any(|var| var.starts_with("HYPERVISOR_TEST_SCREEN=")))
-    .then(|| "HYPERVISOR_TEST_SCREEN=offscreen".to_owned());
-    let host_env: Vec<String> = screen.into_iter().chain(target.host_env.clone()).collect();
-    let guest = Guest::up(&image, &app, &host_env).map_err(failed).ok()?;
-    rows.extend(match prepare(&guest) {
-        Ok(()) => checks(&guest),
-        Err(error) => vec![Row::new("prepare", Verdict::Error, chain(&error))],
-    });
-    let boot = guest.boot;
-    if let Err(error) = guest.end(target.keep) {
-        log!("gputest: stop: {}", chain(&error));
+    let of_tree = || format!("{}#gputest-image", tree.display());
+    let rev = target.rev.clone().map_or_else(|| head(&tree), Ok)?;
+    session::send(&tree, &rev)?;
+    let app = target.app.clone().map_or_else(session::build_app, Ok)?;
+    let image = image::place(&target.image.clone().unwrap_or_else(of_tree))?;
+    let (native, checks): (Vec<_>, Vec<_>) =
+        checks.iter().partition(|check| **check == "gpu-check");
+    let mut rows: Vec<Row> = native.into_iter().map(natively).collect();
+    let mut env = target.host_env.clone();
+    if !target.window {
+        env.push("HYPERVISOR_TEST_SCREEN=offscreen".into());
     }
-    print(&rows);
-    let boot = boot.map_or("guest was up".into(), |boot| format!("boot {boot:.1} s"));
-    let checks: f64 = rows.iter().filter_map(|row| row.seconds).sum();
-    println!(
-        "image and app {placed:.1} s, {boot}, checks {checks:.1} s (target 90 s), guest up to stopped {:.1} s, all {:.1} s",
-        up.elapsed().as_secs_f64(),
-        began.elapsed().as_secs_f64()
-    );
-    Some(rows)
+    let guest = Guest::up(&image, &app, &env)?;
+    rows.extend(checks::run(&guest, &checks));
+    if !target.keep {
+        session::stop()?;
+    }
+    Ok(rows)
 }
 
 /// The commit `tree` has checked out.
@@ -314,30 +188,17 @@ fn head(tree: &std::path::Path) -> Result<String, session::Error> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// Runs the native check `check` of the commit `rev` on the Mac: `gpu-check`, which passes when
-/// it exits 0, or `replay`, which passes when it replays frames with their passes timed and
-/// measures the GPU's milliseconds a frame.
-fn natively(check: &str, rev: &str) -> Row {
+/// Runs the flake output `check` on the Mac without a guest, which passes when it exits with 0.
+fn natively(check: &str) -> Row {
     let start = Instant::now();
-    let package = if check == "replay" {
-        "gpu-replay"
-    } else {
-        check
-    };
-    let (verdict, said) = match session::native(package, 120) {
+    let (verdict, detail) = match session::native(check, 120) {
         Err(error) => (Verdict::Error, chain(&error)),
         Ok((output, false)) => (Verdict::Fail, output),
-        Ok((output, true)) if check == "replay" => match rate::replay(&output) {
-            Some(replay) => (Verdict::Pass, replay.to_string()),
-            None => (Verdict::Error, format!("not the replay's line: {output}")),
-        },
-        Ok((output, true)) => {
-            let last = output.lines().last().unwrap_or("no output");
-            (Verdict::Pass, last.to_owned())
-        }
+        Ok((output, true)) => (
+            Verdict::Pass,
+            output.lines().last().unwrap_or_default().to_owned(),
+        ),
     };
-    let said: Vec<&str> = said.lines().map(str::trim).collect();
-    let detail = format!("{}; at {}", said.join("; "), &rev[..rev.len().min(9)]);
     Row {
         seconds: Some(start.elapsed().as_secs_f64()),
         ..Row::new(check, verdict, detail)

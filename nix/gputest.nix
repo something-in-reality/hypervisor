@@ -25,15 +25,6 @@ let
     initrd /EFI/nixos/initrd.efi
     options init=${toplevel}/init ${toString config.boot.kernelParams}
   '';
-
-  # A program of `guest/<name>.c` on surfaceless EGL and GLES: `upload`, texture uploads with
-  # pixel-store parameters read back and compared; `scenes`, still scenes read back to files.
-  program =
-    name:
-    pkgs.runCommandCC "gputest-${name}" { buildInputs = [ pkgs.libGL ]; } ''
-      mkdir -p $out/bin
-      $CC -O2 -Wall -o $out/bin/gputest-${name} ${../crates/gputest/guest + "/${name}.c"} -lEGL -lGLESv2
-    '';
 in
 {
   imports = [
@@ -164,21 +155,37 @@ in
   };
 
   environment.systemPackages = [
-    (program "upload")
-    (program "scenes")
     pkgs.vulkan-cts
+    pkgs.piglit
     pkgs.deqp-runner
     pkgs.fio
+    pkgs.glmark2
+    pkgs.vkmark
+    # MotionMark's: its web server, and Firefox by WebDriver.
+    pkgs.darkhttpd
+    pkgs.geckodriver
+    pkgs.curl
+    pkgs.jq
     pkgs.foot
     pkgs.firefox
-    # For runs by hand: eglinfo, vulkaninfo, wayland-info, wl-copy and wl-paste.
+    # eglinfo, wl-copy and wl-paste.
     pkgs.mesa-demos
+    pkgs.wl-clipboard
+    # For runs by hand: vulkaninfo and wayland-info.
     pkgs.vulkan-tools
     pkgs.wayland-utils
-    pkgs.wl-clipboard
   ];
   # dEQP-VK's case lists, which suites name.
   environment.etc."gputest/vk-default".source = "${pkgs.vulkan-cts}/vk-default";
+  environment.etc."gputest/piglit".source = "${pkgs.piglit}/lib/piglit";
+  environment.etc."gputest/MotionMark".source = "${
+    pkgs.fetchFromGitHub {
+      owner = "WebKit";
+      repo = "MotionMark";
+      tag = "release/MotionMark1.3.3";
+      hash = "sha256-/2C6E5PEBQkpjJk2cIMN0cca1cVn1Ttca07HluMNrIE=";
+    }
+  }/MotionMark";
 
   nix.enable = false;
 }

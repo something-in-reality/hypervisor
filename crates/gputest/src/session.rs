@@ -16,26 +16,27 @@ use serde::de::DeserializeOwned;
 pub const MAC: &str = "~/Library/Caches/hypervisor-scratch";
 
 /// Seconds that a test guest runs at most, also when the session that started it is gone.
-const LIMIT: &str = "300";
+const LIMIT: &str = "1200";
 
 /// Seconds between two keys that [`Guest::keys`] types.
-const KEY: f64 = 0.137;
+pub const KEY: f64 = 0.137;
 
 /// The line between the parts of [`Guest::window`]'s answer.
 const SPLIT: &str = "--- gputest ---\n";
 
 /// A window of seconds on the Mac's clock, as `mac/mac.sh window` prints it.
+#[derive(Default)]
 pub struct Measured {
     pub seconds: f64,
     /// The process that runs the test guest.
     pub pid: u32,
     /// The Mac's one-minute load average at the end.
     pub load: f64,
-    /// Display 0's refreshes a second.
+    /// Display 0's refresh rate.
     pub hz: f64,
     /// `ps -A -o pid=,ppid=,etime=,time=,comm=` at the start and at the end.
     pub processes: [String; 2],
-    /// `ioclasscount` at the start and at the end.
+    /// `ioclasscount` at the start, and twice at the end.
     pub classes: [String; 2],
     /// The footprint of the app and of each of its descendants, a line each.
     pub memory: String,
@@ -166,6 +167,20 @@ pub fn native(package: &str, limit: u64) -> Result<(String, bool), Error> {
     }
 }
 
+/// Puts something new on the scratch app's pasteboard (`copy <kind>`) or says what it holds (`paste <kind>`).
+pub fn pasteboard(args: &[&str; 2]) -> Result<String, Error> {
+    line(args[0], &args[1..])
+}
+
+/// The path of a file on the Mac, and the secret that it holds.
+pub fn secret() -> Result<(String, String), Error> {
+    let answer = line("secret", &[])?;
+    let (path, secret) = answer
+        .split_once('\n')
+        .ok_or(Error::Answer(answer.clone()))?;
+    Ok((path.to_owned(), secret.to_owned()))
+}
+
 /// Stops the test guest, if it is up, and removes it.
 pub fn stop() -> Result<(), Error> {
     mac("stop", &[]).map(drop)
@@ -199,7 +214,7 @@ impl Guest {
         }
         let mut guest = Guest { config, boot: None };
         let limit = 60;
-        while guest.shell(&[], "ready", &[]).is_err() {
+        while guest.shell("ready", &[]).is_err() {
             if began.elapsed() > Duration::from_secs(limit) {
                 return Err(Error::NoSession(limit));
             }
@@ -230,14 +245,9 @@ impl Guest {
         .map(drop)
     }
 
-    /// Runs `guest/guest.sh` with `action` and `args`, `env` (`VAR=value` each) the environment
-    /// of every program it starts.
-    pub fn shell(&self, env: &[String], action: &str, args: &[&str]) -> Result<String, Error> {
-        let command = format!(
-            "GPUTEST_ENV='{}' sh -s -- {action} {}",
-            env.join(" "),
-            args.join(" ")
-        );
+    /// Runs `guest/guest.sh` with `action` and `args`.
+    pub fn shell(&self, action: &str, args: &[&str]) -> Result<String, Error> {
+        let command = format!("sh -s -- {action} {}", args.join(" "));
         self.run(&command, include_bytes!("../guest/guest.sh"))
     }
 
@@ -275,12 +285,13 @@ impl Guest {
         measured.ok_or_else(|| Error::Answer(output.lines().next().unwrap_or_default().to_owned()))
     }
 
-    /// Turns the guest's wheel down a quarter of a detent at each refresh of a 120 Hz display, for
-    /// `seconds`, with the pointer in the middle of display 0.
-    pub fn wheel(&self, seconds: f64) -> Result<(), Error> {
-        const RATE: f64 = 120.0;
+    /// Turns the guest's wheel by quarters of a detent for `seconds`, down for a `way` of -1 and up for 1, with
+    /// the pointer in the middle of display 0: as often as a 120 Hz display refreshes, less once in 5 seconds,
+    /// in which the turns thus come at every point between two refreshes.
+    pub fn wheel(&self, seconds: f64, way: f64) -> Result<(), Error> {
+        const RATE: f64 = 120.0 - 1.0 / 5.0;
         let mut pointer = Pointer::default();
-        let turns = (0..(seconds * RATE) as usize).map(|_| pointer.wheel(0.0, -0.25));
+        let turns = (0..(seconds * RATE) as usize).map(|_| pointer.wheel(0.0, 0.25 * way));
         let place = Pointer::position(&[], 0, 0.5, 0.5).to_vec();
         self.input(1.0 / RATE, [place].into_iter().chain(turns))
     }
@@ -309,14 +320,20 @@ impl Guest {
         period: f64,
         ticks: impl IntoIterator<Item = Vec<InputEvent>>,
     ) -> Result<(), Error> {
-        let shell = format!("exec /usr/bin/nc -U {MAC}/home/gputest/control.sock");
+        const REQUEST: &[u8] = b"\"input\"\n";
+        let encode = |tick: Vec<InputEvent>| tick.iter().flat_map(InputEvent::encode).collect();
+        let ticks: Vec<Vec<u8>> = ticks.into_iter().map(encode).collect();
+        // `locket run` may keep the end of its input from the program, so `dd` counts the bytes.
+        let length = REQUEST.len() + ticks.iter().map(Vec::len).sum::<usize>();
+        let shell = format!(
+            "/bin/dd bs=1 count={length} 2>/dev/null | /usr/bin/nc -U {MAC}/home/gputest/control.sock"
+        );
         feed("locket", &["run", "laptop", &shell], |app| {
-            app.write_all(b"\"input\"\n")?;
+            app.write_all(REQUEST)?;
             let mut due = Instant::now();
             for tick in ticks {
                 thread::sleep(due.saturating_duration_since(Instant::now()));
-                let events: Vec<u8> = tick.iter().flat_map(InputEvent::encode).collect();
-                app.write_all(&events)?;
+                app.write_all(&tick)?;
                 due += Duration::from_secs_f64(period);
             }
             Ok(())
@@ -338,10 +355,5 @@ impl Guest {
     pub fn layout(&self) -> Result<Option<String>, Error> {
         let line = line("layout", &[])?;
         Ok((!line.is_empty()).then_some(line))
-    }
-
-    /// Stops the guest, unless it is to be kept for the next run.
-    pub fn end(self, keep: bool) -> Result<(), Error> {
-        if keep { Ok(()) } else { stop() }
     }
 }
