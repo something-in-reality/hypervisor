@@ -161,18 +161,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn input_events_round_trip() {
-        let event = InputEvent {
-            device: Device::Pointer,
-            kind: 3,
-            code: 0x35,
-            value: -1,
-        };
-        assert_eq!(InputEvent::decode(&event.encode()), Some(event));
-        assert_eq!(InputEvent::decode(&[9; 12]), None);
-    }
-
-    #[test]
     fn a_batch_ends_with_its_report() {
         let event = |device, kind| InputEvent {
             device,

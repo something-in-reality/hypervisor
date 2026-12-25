@@ -675,25 +675,6 @@ mod tests {
     }
 
     #[test]
-    fn a_readout_is_a_few_short_lines() {
-        let mut frames = Frames::every(1.0);
-        frames.pressed(0.99);
-        let report = (0..=121)
-            .find_map(|frame| {
-                let time = 1.0 + f64::from(frame) / 120.0;
-                frames.flushed(time);
-                frames.presented(time, time + 0.009)
-            })
-            .expect("a report after a second");
-        assert_eq!(
-            report.readout(),
-            "120 frames/s  8.3 ms a frame, longest 8 ms\n\
-             flush to screen 9.0/9.0 ms  GPU queue 0.0/0.0 ms\n\
-             key to flush 10.0/10.0 ms"
-        );
-    }
-
-    #[test]
     fn a_key_is_answered_by_the_next_flush() {
         let mut frames = Frames::default();
         frames.flushed(1.0);

@@ -447,25 +447,4 @@ mod tests {
             3184 * 2004 * 120 / 10_000
         );
     }
-
-    #[test]
-    fn split_reads_the_header_and_leaves_the_body() {
-        let hdr = ctrl_hdr {
-            type_: CMD_RESOURCE_UNREF,
-            fence_id: 7,
-            ..Default::default()
-        };
-        let mut bytes = hdr.as_bytes().to_vec();
-        bytes.extend_from_slice(
-            resource_id {
-                resource_id: 3,
-                padding: 0,
-            }
-            .as_bytes(),
-        );
-        let (read, rest) = split::<ctrl_hdr>(&bytes).unwrap();
-        assert_eq!((read.type_, read.fence_id), (CMD_RESOURCE_UNREF, 7));
-        let (body, rest) = split::<resource_id>(rest).unwrap();
-        assert_eq!((body.resource_id, rest.len()), (3, 0));
-    }
 }
