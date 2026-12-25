@@ -227,6 +227,7 @@ impl Backing {
 /// A blob resource: its size, its memory once the renderer has mapped it, its place in the
 /// host-visible region while the guest maps it, and its memory as pixels once a scanout shows it.
 struct Blob<P> {
+    /// In whole pages, and within the region.
     size: u64,
     memory: Option<Mapped>,
     placed: Option<Placed>,
@@ -657,8 +658,9 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
                         let memory = blob
                             .memory(&mut self.renderer, c.resource_id)
                             .map_err(unspec)?;
-                        let len = blob.size.next_multiple_of(PAGE) as usize;
-                        blob.pixels = Some(H::Pixels::host(memory, len).ok_or(RESP_ERR_UNSPEC)?);
+                        blob.pixels = Some(
+                            H::Pixels::host(memory, blob.size as usize).ok_or(RESP_ERR_UNSPEC)?,
+                        );
                     }
                     Ok(Scanout {
                         resource_id: c.resource_id,
@@ -775,6 +777,9 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
             CMD_RESOURCE_CREATE_BLOB => {
                 let (c, rest) = parse::<resource_create_blob>(body)?;
                 self.is_new(c.resource_id)?;
+                if !(1..=REGION).contains(&c.size) {
+                    return Err(RESP_ERR_INVALID_PARAMETER);
+                }
                 if self.blobs.len() == BLOBS {
                     return Err(RESP_ERR_OUT_OF_MEMORY);
                 }
@@ -795,7 +800,7 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
                 self.blobs.insert(
                     c.resource_id,
                     Blob {
-                        size: c.size,
+                        size: c.size.next_multiple_of(PAGE),
                         memory: None,
                         placed: None,
                         pixels: None,
@@ -809,10 +814,10 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
                     .blobs
                     .get(&c.resource_id)
                     .ok_or(RESP_ERR_INVALID_RESOURCE_ID)?;
-                let size = blob.size.next_multiple_of(PAGE);
+                let size = blob.size;
                 // Virtualization raises an exception, which ends the app, for a mapping that is not
                 // within the region.
-                if !(PAGE..=REGION).contains(&size) || c.offset > REGION - size {
+                if c.offset > REGION - size {
                     return Err(RESP_ERR_INVALID_PARAMETER);
                 }
                 let end = c.offset + size;
@@ -1427,6 +1432,10 @@ mod tests {
 
     /// The guest makes blob `resource_id` of 16 bytes and maps it at page `at`; the map's response type.
     fn blob(gpu: &mut Device, resource_id: u32, at: u64) -> u32 {
+        sized(gpu, resource_id, 16, at)
+    }
+
+    fn sized(gpu: &mut Device, resource_id: u32, size: u64, at: u64) -> u32 {
         let create = resource_create_blob {
             resource_id,
             // VIRTIO_GPU_BLOB_MEM_HOST3D.
@@ -1434,7 +1443,7 @@ mod tests {
             blob_flags: 1,
             nr_entries: 0,
             blob_id: 7,
-            size: 16,
+            size,
         };
         match type_of(&ask(gpu, CMD_RESOURCE_CREATE_BLOB, create.as_bytes())) {
             RESP_OK_NODATA => map(gpu, resource_id, at),
@@ -1467,7 +1476,7 @@ mod tests {
         assert_eq!(map(&mut gpu, 4, REGION / PAGE), RESP_ERR_INVALID_PARAMETER);
         assert_eq!(
             world.calls(),
-            ["blob 3 of 16", "map 3 of 16", "blob 4 of 16"]
+            ["blob 3 of 16", "map 3 of 16384", "blob 4 of 16"]
         );
         {
             let world = world.0.borrow();
@@ -1490,6 +1499,17 @@ mod tests {
         unmap(&mut gpu, CMD_RESOURCE_UNREF);
         assert_eq!(world.calls(), ["unref 3"]);
         assert_eq!(mappings(), 0);
+    }
+
+    #[test]
+    fn a_blob_has_some_bytes_and_fits_the_region() {
+        let (mut gpu, world) = device();
+        for size in [0, REGION + 1, u64::MAX] {
+            assert_eq!(sized(&mut gpu, 3, size, 0), RESP_ERR_INVALID_PARAMETER);
+        }
+        assert!(world.calls().is_empty());
+        assert_eq!(sized(&mut gpu, 3, REGION - 1, 0), RESP_OK_MAP_INFO);
+        assert_eq!(world.0.borrow().region[0].size, REGION);
     }
 
     #[test]
