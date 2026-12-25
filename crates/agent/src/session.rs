@@ -11,11 +11,11 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
-use hypervisor_core::clipboard::{self, COPIES, Clipboard, Peer, Served, URI_LIST};
+use hypervisor_core::clipboard::{self, COPIES, Clipboard, Contents, Kind, Peer};
 use hypervisor_core::input::Output;
 use hypervisor_core::log;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
@@ -53,7 +53,6 @@ pub fn run() -> io::Result<()> {
         connection: connection.clone(),
         handle: handle.clone(),
         selection: Mutex::new(Selection::None),
-        served: Served::default(),
         peer: OnceLock::new(),
         layout,
         outputs: Mutex::default(),
@@ -63,7 +62,10 @@ pub fn run() -> io::Result<()> {
             session.watch(globals.registry(), global.name, global.version);
         }
     }
-    let peer = clipboard::connect(io::stdin(), io::stdout(), session.clone());
+    let peer = {
+        let copies = std::env::home_dir().unwrap_or_default().join(COPIES);
+        clipboard::connect(io::stdin(), io::stdout(), session.clone(), copies)
+    };
     let _ = session.peer.set(Arc::clone(&peer));
     let mut state = State(Arc::clone(&session));
     thread::spawn(move || {
@@ -96,8 +98,6 @@ struct Session {
     manager: ExtDataControlManagerV1,
     device: ExtDataControlDeviceV1,
     selection: Mutex<Selection>,
-    /// The files the last `text/uri-list` given to the Mac named.
-    served: Served,
     peer: OnceLock<Arc<Peer>>,
     /// `xdg-output`, which gives each output's place in the layout.
     layout: Option<ZxdgOutputManagerV1>,
@@ -175,30 +175,43 @@ impl Session {
         }
     }
 
-    /// Writes the Mac's clipboard in `mime` to `to`. The files that a `text/uri-list` names are
-    /// copied into `~/<COPIES>` first.
+    /// Writes the Mac's clipboard in `mime` to `to`.
     fn paste(&self, mime: &str, to: OwnedFd) -> io::Result<()> {
-        let data = self.peer().want(mime)?;
-        let data = if mime == URI_LIST {
-            let copies = std::env::home_dir().unwrap_or_default().join(COPIES);
-            clipboard::uri_list(&clipboard::localize(
-                self.peer(),
-                &clipboard::paths(&data),
-                &copies,
-            ))
-        } else {
-            data
+        let contents = self.peer().read(&kinds(&[mime.to_owned()]))?;
+        let data = match contents {
+            Contents {
+                text: Some(text), ..
+            } => text.into_bytes(),
+            Contents { png: Some(png), .. } => png,
+            Contents { files, .. } => uri_list(&files).into_bytes(),
         };
         File::from(to).write_all(&data)
+    }
+
+    /// Another client's selection, as the MIME type of it that `wanted` chooses.
+    fn selected(&self, wanted: impl FnOnce(&[String]) -> Option<&str>) -> Option<Vec<u8>> {
+        let (mut reader, writer) = io::pipe().ok()?;
+        match &*self.selection.lock().unwrap() {
+            Selection::Guest(offer) => {
+                let types = offer.data::<Mutex<Vec<String>>>()?.lock().unwrap();
+                offer.receive(wanted(&types)?.to_owned(), writer.as_fd());
+            }
+            Selection::None | Selection::Mac(_) => return None,
+        }
+        self.connection.flush().ok()?;
+        drop(writer);
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).ok()?;
+        Some(data)
     }
 }
 
 impl Clipboard for Session {
     /// Makes the Mac's clipboard the selection.
-    fn offered(&self, types: Vec<String>) {
+    fn offered(&self, _: &Peer, kinds: Vec<Kind>) {
         let source = self.manager.create_data_source(&self.handle, ());
-        for mime in types {
-            source.offer(mime);
+        for kind in kinds {
+            source.offer(types(kind)[0].to_owned());
         }
         let previous = std::mem::replace(
             &mut *self.selection.lock().unwrap(),
@@ -211,26 +224,63 @@ impl Clipboard for Session {
         let _ = self.connection.flush();
     }
 
-    /// Reads another client's selection in `mime` through a pipe.
-    fn data(&self, mime: &str) -> Option<Vec<u8>> {
-        let (mut reader, writer) = io::pipe().ok()?;
-        match &*self.selection.lock().unwrap() {
-            Selection::Guest(offer) => offer.receive(mime.to_owned(), writer.as_fd()),
-            Selection::None | Selection::Mac(_) => return None,
+    fn read(&self, kind: Kind) -> Contents {
+        let data = self.selected(|offered| {
+            let offered = |mime: &&str| offered.iter().any(|offered| offered == mime);
+            types(kind).iter().copied().find(offered)
+        });
+        let mut contents = Contents::default();
+        match kind {
+            Kind::Text => contents.text = data.and_then(|text| String::from_utf8(text).ok()),
+            Kind::Png => contents.png = data,
+            Kind::Files => contents.files = data.map_or_else(Vec::new, |list| paths(&list)),
         }
-        self.connection.flush().ok()?;
-        drop(writer);
-        let mut data = Vec::new();
-        reader.read_to_end(&mut data).ok()?;
-        if mime == URI_LIST {
-            self.served.name(clipboard::paths(&data));
-        }
-        Some(data)
+        contents
     }
+}
 
-    fn file(&self, path: &Path) -> Option<File> {
-        self.served.open(path)
+/// The MIME types that a Wayland client may offer a kind of content under, the agent's own first.
+fn types(kind: Kind) -> &'static [&'static str] {
+    match kind {
+        Kind::Text => &[
+            "text/plain;charset=utf-8",
+            "text/plain",
+            "UTF8_STRING",
+            "STRING",
+        ],
+        Kind::Png => &["image/png"],
+        Kind::Files => &["text/uri-list"],
     }
+}
+
+/// The kinds of content among the MIME types `offered`.
+fn kinds(offered: &[String]) -> Vec<Kind> {
+    let has = |kind: &Kind| {
+        types(*kind)
+            .iter()
+            .any(|mime| offered.iter().any(|offered| offered == mime))
+    };
+    [Kind::Text, Kind::Png, Kind::Files]
+        .into_iter()
+        .filter(has)
+        .collect()
+}
+
+/// The local files that a `text/uri-list` names; other URIs and comments are skipped.
+fn paths(uri_list: &[u8]) -> Vec<PathBuf> {
+    String::from_utf8_lossy(uri_list)
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| url::Url::parse(line.trim()).ok()?.to_file_path().ok())
+        .collect()
+}
+
+/// A `text/uri-list` of `paths`, each line ended by CRLF.
+fn uri_list(paths: &[PathBuf]) -> String {
+    let urls = paths
+        .iter()
+        .filter_map(|path| url::Url::from_file_path(path).ok());
+    urls.map(|url| format!("{url}\r\n")).collect()
 }
 
 impl Dispatch<ExtDataControlDeviceV1, ()> for State {
@@ -260,7 +310,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
                     previous.destroy();
                 }
                 drop(selection);
-                let _ = session.peer().offer(types);
+                let _ = session.peer().offer(kinds(&types));
             }
             ext_data_control_device_v1::Event::Selection { id: None } => {
                 if let Selection::Guest(previous) =
@@ -413,3 +463,32 @@ impl Dispatch<ZxdgOutputV1, u32> for State {
 delegate_noop!(State: ignore WlSeat);
 delegate_noop!(State: ignore ExtDataControlManagerV1);
 delegate_noop!(State: ignore ZxdgOutputManagerV1);
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        /// A list names the files that it was made from, whatever characters their names hold.
+        #[test]
+        fn a_uri_list_names_the_paths_it_was_made_from(
+            names in proptest::collection::vec(proptest::collection::vec("[^/\0]{1,8}", 1..4), 0..4),
+        ) {
+            prop_assume!(names.iter().flatten().all(|name| name != "." && name != ".."));
+            let paths: Vec<PathBuf> =
+                names.iter().map(|names| PathBuf::from(format!("/{}", names.join("/")))).collect();
+            prop_assert_eq!(super::paths(uri_list(&paths).as_bytes()), paths);
+        }
+    }
+
+    #[test]
+    fn a_uri_list_names_only_local_files() {
+        let list = b"# file:///no\r\nfile:///tmp/a%20b\r\nhttps://example.org/\r\nfile:///tmp/c\n";
+        assert_eq!(
+            paths(list),
+            [PathBuf::from("/tmp/a b"), PathBuf::from("/tmp/c")]
+        );
+    }
+}

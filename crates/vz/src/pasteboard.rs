@@ -1,10 +1,10 @@
 //! The Mac's pasteboard as a guest's clipboard reaches it: text, PNG images and file URLs.
 
-use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
 
+use hypervisor_core::clipboard::{Contents, Kind};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2::{ClassType, msg_send};
@@ -19,25 +19,6 @@ const POLL: Duration = Duration::from_millis(200);
 
 /// The name of a scratch app's pasteboard.
 const SCRATCH: &str = "local.hypervisor.scratch";
-
-/// A kind of content the pasteboard holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// `public.utf8-plain-text`
-    Text,
-    /// `public.png`
-    Png,
-    /// `public.file-url`, one item per file.
-    Files,
-}
-
-/// Contents of the pasteboard.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Contents {
-    pub text: Option<String>,
-    pub png: Option<Vec<u8>>,
-    pub files: Vec<PathBuf>,
-}
 
 enum Request {
     Kinds(Sender<Vec<Kind>>),

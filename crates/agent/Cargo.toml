@@ -14,5 +14,9 @@ thiserror.workspace = true
 rustix = { version = "1", features = ["fs", "time"] }
 evdev = "0.13"
 clap.workspace = true
+url = "2"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+
+[dev-dependencies]
+proptest.workspace = true

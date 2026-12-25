@@ -11,11 +11,11 @@ use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use hypervisor_core::clipboard::{self, COPIES, PNG, Peer, Served, TEXT, URI_LIST};
+use hypervisor_core::clipboard::{self, COPIES, Clipboard, Contents, Kind, Peer};
 use hypervisor_core::input::Output;
 use hypervisor_core::log;
 use vz::Machine;
-use vz::pasteboard::{Contents, Kind, Pasteboard};
+use vz::pasteboard::Pasteboard;
 
 /// The pasteboard and the session agent's connection, when there is one.
 pub struct Session {
@@ -26,27 +26,13 @@ pub struct Session {
 
 /// The Mac's side, as the guest reaches it.
 struct Mac {
-    this: Weak<Mac>,
     /// The pasteboard; none while the clipboard is off.
     pasteboard: Option<Pasteboard>,
     /// Takes the guest's layout of its displays.
     outputs: Box<dyn Fn(Vec<Output>) + Send + Sync>,
     peer: Mutex<Option<Arc<Peer>>>,
-    /// The files the last `text/uri-list` given to the guest named.
-    served: Served,
     /// `~/<COPIES>`, where the guest's files are copied.
     copies: PathBuf,
-    /// Held while a guest selection is copied to the pasteboard, so copies land in order.
-    copying: Mutex<()>,
-}
-
-/// The MIME type a kind is offered under.
-fn mime(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Text => TEXT,
-        Kind::Png => PNG,
-        Kind::Files => URI_LIST,
-    }
 }
 
 impl Session {
@@ -58,21 +44,18 @@ impl Session {
             let owner = Arc::clone(&owner);
             move |kinds| {
                 if let Some(mac) = owner.get().and_then(Weak::upgrade) {
-                    mac.offer(&kinds);
+                    mac.offer(kinds);
                 }
             }
         });
         if pasteboard.is_none() {
             log!("no pasteboard outside the login session: the clipboard is off");
         }
-        let mac = Arc::new_cyclic(|this| Mac {
-            this: this.clone(),
+        let mac = Arc::new(Mac {
             pasteboard,
             outputs: Box::new(outputs),
             peer: Mutex::new(None),
-            served: Served::default(),
             copies: home.join(COPIES),
-            copying: Mutex::new(()),
         });
         let _ = owner.set(Arc::downgrade(&mac));
         Session {
@@ -100,7 +83,12 @@ impl Session {
         let Ok(writer) = reader.try_clone() else {
             return;
         };
-        let peer = clipboard::connect(File::from(reader), File::from(writer), self.mac.clone());
+        let peer = clipboard::connect(
+            File::from(reader),
+            File::from(writer),
+            self.mac.clone(),
+            self.mac.copies.clone(),
+        );
         *self.mac.peer.lock().unwrap() = Some(peer);
         self.connection = Some(connection);
         log!("the guest's session is connected");
@@ -108,7 +96,7 @@ impl Session {
         let mac = Arc::clone(&self.mac);
         std::thread::spawn(move || {
             if let Some(pasteboard) = &mac.pasteboard {
-                mac.offer(&pasteboard.kinds());
+                mac.offer(pasteboard.kinds());
             }
         });
     }
@@ -119,72 +107,32 @@ impl Mac {
         self.peer.lock().unwrap().clone()
     }
 
-    /// Offers the pasteboard's kinds to the guest.
-    fn offer(&self, kinds: &[Kind]) {
+    /// Offers the pasteboard's contents to the guest.
+    fn offer(&self, kinds: Vec<Kind>) {
         if let Some(peer) = self.peer()
             && !kinds.is_empty()
         {
-            let _ = peer.offer(kinds.iter().map(|kind| mime(*kind).to_owned()).collect());
+            let _ = peer.offer(kinds);
         }
-    }
-
-    /// Copies the guest's selection to the pasteboard: its text, its PNG image, and copies of its
-    /// files.
-    fn copy(&self, types: &[String]) -> std::io::Result<()> {
-        let (Some(peer), Some(pasteboard)) = (self.peer(), &self.pasteboard) else {
-            return Ok(());
-        };
-        let _copying = self.copying.lock().unwrap();
-        let has = |mime: &str| types.iter().any(|offered| offered == mime);
-        let mut contents = Contents::default();
-        if let Some(text) = clipboard::text_type(types) {
-            contents.text = String::from_utf8(peer.want(text)?).ok();
-        }
-        if has(PNG) {
-            contents.png = Some(peer.want(PNG)?);
-        }
-        if has(URI_LIST) {
-            let paths = clipboard::paths(&peer.want(URI_LIST)?);
-            contents.files = clipboard::localize(&peer, &paths, &self.copies);
-        }
-        if contents != Contents::default() {
-            pasteboard.write(contents);
-        }
-        Ok(())
     }
 }
 
-impl clipboard::Clipboard for Mac {
-    fn offered(&self, types: Vec<String>) {
-        let Some(mac) = self.this.upgrade() else {
+impl Clipboard for Mac {
+    /// Copies the guest's selection to the pasteboard.
+    fn offered(&self, peer: &Peer, kinds: Vec<Kind>) {
+        let Some(pasteboard) = &self.pasteboard else {
             return;
         };
-        std::thread::spawn(move || {
-            if let Err(error) = mac.copy(&types) {
-                log!("the guest's clipboard was not copied: {error}");
-            }
-        });
-    }
-
-    fn data(&self, mime: &str) -> Option<Vec<u8>> {
-        let pasteboard = self.pasteboard.as_ref()?;
-        match mime {
-            URI_LIST => {
-                let files = pasteboard.read(Kind::Files).files;
-                let list = clipboard::uri_list(&files);
-                self.served.name(files);
-                Some(list)
-            }
-            PNG => pasteboard.read(Kind::Png).png,
-            _ if clipboard::text_type(&[mime.to_owned()]).is_some() => {
-                pasteboard.read(Kind::Text).text.map(String::into_bytes)
-            }
-            _ => None,
+        match peer.read(&kinds) {
+            Ok(contents) if contents != Contents::default() => pasteboard.write(contents),
+            Ok(_) => {}
+            Err(error) => log!("the guest's clipboard was not copied: {error}"),
         }
     }
 
-    fn file(&self, path: &Path) -> Option<File> {
-        self.served.open(path)
+    fn read(&self, kind: Kind) -> Contents {
+        let pasteboard = self.pasteboard.as_ref();
+        pasteboard.map_or_else(Contents::default, |pasteboard| pasteboard.read(kind))
     }
 
     fn outputs(&self, outputs: Vec<Output>) {

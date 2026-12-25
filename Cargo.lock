@@ -403,9 +403,11 @@ dependencies = [
  "clap",
  "evdev",
  "hypervisor-core",
+ "proptest",
  "rustix",
  "serde_json",
  "thiserror 2.0.21",
+ "url",
  "wayland-client",
  "wayland-protocols",
 ]
@@ -423,7 +425,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml",
- "url",
 ]
 
 [[package]]
