@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocol::{Device, InputEvent, POINTER};
 
+// The types and codes of `linux/input-event-codes.h` that the guest's devices report.
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
 pub const EV_REL: u16 = 0x02;
@@ -238,8 +239,11 @@ fn press(code: u16, down: bool) -> [InputEvent; 2] {
 /// pixels, as the guest's session reports it (`hypervisor-agent session`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
+    /// The display's index.
     pub display: usize,
+    /// Its left edge.
     pub x: i32,
+    /// Its top edge.
     pub y: i32,
     pub width: u32,
     pub height: u32,

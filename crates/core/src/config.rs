@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 /// The memory that the Mac keeps when a file states none.
 const RESERVE: u64 = 2 * GIB;
 
+/// Why a guest's file, name or size was refused.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Not TOML, or a value of the wrong type or form.
@@ -90,7 +91,9 @@ impl<'de> Deserialize<'de> for Bytes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sound {
+    /// Whether the Mac plays what the guest plays. Default: `true`.
     pub output: bool,
+    /// Whether the guest hears the Mac's microphone. Default: `false`.
     pub input: bool,
 }
 
@@ -103,14 +106,15 @@ impl Default for Sound {
     }
 }
 
-/// The file. A key that it does not state has its default.
+/// A guest's `config.toml`. A key that it does not state has its default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// `None` is the Mac's memory less 2 GiB.
+    /// The guest's memory; `None` is the Mac's less 2 GiB.
     pub memory: Option<Bytes>,
     /// The disk grows to at least this size at a start.
     pub disk_size: Option<Bytes>,
+    /// The guest's sound streams.
     pub sound: Sound,
     /// Whether the guest has `/dev/kvm`, at the price of slower wakeups of its threads.
     pub nested_virtualization: bool,
@@ -122,20 +126,26 @@ pub struct Config {
 /// What the Mac can give a guest.
 #[derive(Debug, Clone, Copy)]
 pub struct Host {
+    /// The number of its processors.
     pub cpus: usize,
-    /// Physical memory.
+    /// Its physical memory, in bytes.
     pub memory: u64,
-    /// The largest machine that Virtualization.framework makes.
+    /// The memory of the largest machine that Virtualization.framework makes, in bytes.
     pub maximum_guest_memory: u64,
 }
 
 /// What a machine is built from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hardware {
+    /// The number of its processors.
     pub cpus: usize,
+    /// Its memory, in bytes.
     pub memory: u64,
+    /// The address of its network device.
     pub mac: Mac,
+    /// Its sound streams.
     pub sound: Sound,
+    /// Whether it can run virtual machines of its own.
     pub nested_virtualization: bool,
 }
 
@@ -162,6 +172,7 @@ impl fmt::Display for Mac {
 }
 
 impl Config {
+    /// Reads the text of a guest's file. Its unknown keys are in [`unknown`](Config::unknown), and no error.
     pub fn parse(text: &str) -> Result<Config, Error> {
         let mut unknown = Vec::new();
         let file = toml::Deserializer::parse(text)?;

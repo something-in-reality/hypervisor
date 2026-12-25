@@ -41,6 +41,7 @@ use objc2_io_kit::{
 };
 use objc2_virtualization::*;
 
+/// Why something that the Mac was asked for failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// A Virtualization.framework error, with the operation that raised it.
@@ -133,9 +134,11 @@ pub fn power() -> Power {
     Power { ac, battery }
 }
 
-/// The guest's serial console: the descriptor the guest reads and the one it writes.
+/// The guest's serial console.
 pub struct Serial {
+    /// What the guest reads.
     pub input: OwnedFd,
+    /// Where it writes.
     pub output: OwnedFd,
 }
 
@@ -303,6 +306,7 @@ impl Machine {
         })
     }
 
+    /// Lets a paused machine go on.
     #[expect(unsafe_code, reason = "VZVirtualMachine calls on its own queue")]
     pub fn resume(&self) -> Result<(), Error> {
         self.complete("resume", |vm, handler| unsafe {

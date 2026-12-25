@@ -21,6 +21,7 @@ pub struct Venus {
 }
 
 impl Venus {
+    /// Starts virglrenderer, which a process can do once.
     pub fn new() -> Result<Venus, RutabagaError> {
         let fences = Arc::<Mutex<Fences<Answer>>>::default();
         let signalled = Arc::clone(&fences);

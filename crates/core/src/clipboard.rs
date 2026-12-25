@@ -47,6 +47,7 @@ pub enum Kind {
 /// What a clipboard holds, or some of it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Contents {
+    /// Plain text.
     pub text: Option<String>,
     /// A PNG image.
     pub png: Option<Vec<u8>>,

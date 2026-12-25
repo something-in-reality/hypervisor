@@ -1,8 +1,8 @@
 //! The messages between the hypervisor and the guest's agent, one JSON object per line.
 //!
-//! The hypervisor connects to the guest's vsock port `PORT`; systemd starts one agent per
-//! connection with the connection as its standard input and output. Each `ToGuest` is answered by
-//! one `ToHost`.
+//! The hypervisor connects to the guest's vsock port [`PORT`]; systemd starts one agent per
+//! connection with the connection as its standard input and output. Each [`ToGuest`] is answered by
+//! one [`ToHost`].
 
 use std::io::{self, Read};
 
@@ -13,6 +13,7 @@ use crate::input::EV_SYN;
 /// The agent's vsock port in the guest.
 pub const PORT: u32 = 1024;
 
+/// A request to the guest's agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToGuest {
@@ -33,13 +34,16 @@ pub struct Power {
     pub battery: Option<Battery>,
 }
 
+/// The Mac's internal battery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Battery {
     /// The charge, in percent.
     pub capacity: u8,
+    /// What the battery does.
     pub status: BatteryStatus,
 }
 
+/// A battery's status, as Linux names it (`power_supply`'s `status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BatteryStatus {
@@ -67,17 +71,17 @@ impl Battery {
     }
 }
 
+/// The agent's answer to a request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToHost {
     /// The request was carried out.
     Done,
-    Error {
-        message: String,
-    },
+    /// The request failed.
+    Error { message: String },
 }
 
-/// The input port in the guest: the hypervisor writes `InputEvent`s, which the agent replays on
+/// The input port in the guest: the hypervisor writes [`InputEvent`]s, which the agent replays on
 /// its uinput keyboard and pointer.
 pub const INPUT_PORT: u32 = 1025;
 
@@ -97,15 +101,21 @@ pub enum Device {
 /// on the wire, little-endian: device, type, code, zero, value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputEvent {
+    /// The device that reports it.
     pub device: Device,
+    /// The event's type (`EV_*`).
     pub kind: u16,
+    /// What of the device changed: a key, a button or an axis.
     pub code: u16,
+    /// The key's state, the axis's position, or the distance moved.
     pub value: i32,
 }
 
 impl InputEvent {
+    /// The bytes of an event on the wire.
     pub const SIZE: usize = 12;
 
+    /// The event's bytes on the wire.
     pub fn encode(&self) -> [u8; Self::SIZE] {
         let mut bytes = [0; Self::SIZE];
         let device: u16 = match self.device {

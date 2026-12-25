@@ -44,7 +44,7 @@ impl Gpu {
     }
 
     /// Drops what is left of a machine that is gone, for the next one. `restarted` is not called for it
-    /// afterwards. An error if the renderer still waits for the Mac's driver after [`CLEARS`].
+    /// afterwards. An error if the renderer still waits for the Mac's driver after 10 s.
     pub fn clear(&self) -> Result<(), Error> {
         let (cleared, done) = mpsc::channel();
         let ivars = self.0.ivars();

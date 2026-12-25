@@ -260,6 +260,7 @@ pub struct Frames {
 pub struct Report {
     /// Frames presented after the window's first, and the seconds they took.
     pub frames: u32,
+    /// The window's length.
     pub seconds: f64,
     /// The longest interval between two frames on the screen, in seconds.
     pub longest: f64,

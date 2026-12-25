@@ -26,14 +26,18 @@ pub use venus::Venus;
 /// A fence timeline: a ring of a context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ring {
+    /// The context.
     pub ctx_id: u32,
+    /// The ring's index in the context.
     pub ring_idx: u8,
 }
 
 /// A point on a ring's timeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fence {
+    /// The timeline.
     pub ring: Ring,
+    /// The point, by the number that the driver gave it.
     pub fence_id: u64,
 }
 
@@ -50,9 +54,13 @@ pub struct Region {
 
 /// A blob resource as `RESOURCE_CREATE_BLOB` describes it.
 pub struct CreateBlob {
+    /// Whose memory it is (`VIRTIO_GPU_BLOB_MEM_*`).
     pub mem: u32,
+    /// What it is used for (`VIRTIO_GPU_BLOB_FLAG_*`).
     pub flags: u32,
+    /// The context's own id for the memory.
     pub id: u64,
+    /// Its size in bytes.
     pub size: u64,
 }
 
@@ -72,6 +80,7 @@ impl Mapped {
         }
     }
 
+    /// Where the memory begins in this process.
     pub fn address(&self) -> u64 {
         self.address
     }
@@ -84,13 +93,18 @@ pub trait Renderer {
     fn capsets(&self) -> u32;
     /// The id, greatest version and greatest size of the capset at `index`.
     fn capset_info(&self, index: u32) -> Result<(u32, u32, u32), Refused>;
+    /// The capset `id`'s bytes, in `version`.
     fn capset(&self, id: u32, version: u32) -> Result<Vec<u8>, Refused>;
+    /// Makes context `ctx_id` for the guest's program `name`. `init` holds its capset's id (`CTX_CREATE`).
     fn create_context(&mut self, ctx_id: u32, init: u32, name: &str) -> Result<(), Refused>;
+    /// Ends a context and the work it was given.
     fn destroy_context(&mut self, ctx_id: u32) -> Result<(), Refused>;
     /// Runs a context's command stream, after the fences `fences` of other contexts.
     fn submit(&mut self, ctx_id: u32, commands: &mut [u8], fences: &[u64]) -> Result<(), Refused>;
     /// Holds `answer` until the work that `fence`'s ring has been given is done, or its context is gone.
     fn create_fence(&mut self, fence: Fence, answer: Answer) -> Result<(), Refused>;
+    /// Makes `blob`, of context `ctx_id`, the resource `resource_id`. `backing` is the guest's memory for it, if
+    /// it has any.
     fn create_blob(
         &mut self,
         ctx_id: u32,
@@ -98,11 +112,15 @@ pub trait Renderer {
         blob: CreateBlob,
         backing: Option<Vec<Region>>,
     ) -> Result<(), Refused>;
+    /// Drops a resource.
     fn unref(&mut self, resource_id: u32) -> Result<(), Refused>;
+    /// Gives a resource the guest's memory `backing`.
     fn attach_backing(&mut self, resource_id: u32, backing: Vec<Region>) -> Result<(), Refused>;
+    /// Takes the guest's memory from a resource.
     fn detach_backing(&mut self, resource_id: u32) -> Result<(), Refused>;
     /// Gives context `ctx_id` the resource.
     fn attach(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Refused>;
+    /// Takes the resource from context `ctx_id`.
     fn detach(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Refused>;
     /// Maps the `size` bytes of a blob's memory, which outlive the blob while they are mapped.
     fn map(&mut self, resource_id: u32, size: u64) -> Result<Mapped, Refused>;
@@ -282,9 +300,11 @@ pub struct Display {
     pub refresh: u32,
 }
 
-/// A frame of a scanout, whose layout lies within `pixels`.
+/// A frame of a scanout.
 pub struct Frame<'a, P> {
+    /// Where the frame lies in `pixels`, and within them.
     pub layout: Layout,
+    /// The resource's pixels.
     pub pixels: &'a P,
 }
 
@@ -307,6 +327,7 @@ pub enum Cursor {
 
 /// The Mac as the device needs it: its displays, and the region through which the guest sees host memory.
 pub trait Host {
+    /// The memory that a display reads a resource's pixels from.
     type Pixels: Pixels;
 
     /// Shows `frame` on display `index`. `answer` is held for as long as the display reads the frame's pixels,
@@ -323,13 +344,18 @@ pub trait Host {
 /// Host memory at `offset` in the host-visible region.
 #[derive(Clone)]
 pub struct Placed {
+    /// The memory, mapped in this process.
     pub memory: Mapped,
+    /// Where it begins in the region, in bytes.
     pub offset: u64,
+    /// Its size, in whole pages.
     pub size: u64,
     /// Whether the region refused it, so that unmapping it fails and the guest never sees the memory.
     pub refused: Arc<AtomicBool>,
 }
 
+/// The virtio-gpu device. It takes the driver's requests, keeps its resources and scanouts, and has the
+/// [`Renderer`] draw and the [`Host`] show.
 pub struct Gpu<R, H: Host> {
     renderer: R,
     host: H,

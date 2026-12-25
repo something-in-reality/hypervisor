@@ -6,12 +6,14 @@
 /// An offscreen display's mode: its size in pixels and refresh rate in hertz.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Mode {
+    /// Width and height.
     pub pixels: (u32, u32),
+    /// Refreshes a second.
     pub refresh: u32,
 }
 
 impl Mode {
-    /// The built-in panel's scaled mode, which the owner's guests run at.
+    /// A 14-inch MacBook Pro's panel at 1800 by 1169 points.
     pub const DEFAULT: Mode = Mode {
         pixels: (3600, 2338),
         refresh: 120,
@@ -50,6 +52,7 @@ pub struct Refreshes {
 }
 
 impl Refreshes {
+    /// A display that refreshes `refresh` times a second.
     pub fn new(refresh: u32) -> Self {
         Refreshes {
             period: 1.0 / f64::from(refresh.max(1)),

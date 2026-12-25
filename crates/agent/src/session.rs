@@ -195,7 +195,8 @@ impl Session {
         File::from(to).write_all(&data)
     }
 
-    /// Another client's selection, unless it stops giving it for [`SILENCE`], as the MIME type of it that `wanted` chooses.
+    /// Another client's selection, as the MIME type that `wanted` chooses of its types; `None` if the client gives
+    /// nothing for [`SILENCE`].
     fn selected(&self, wanted: impl FnOnce(&[String]) -> Option<&str>) -> Option<Vec<u8>> {
         let (mut reader, writer) = io::pipe().ok()?;
         match &*self.selection.lock().unwrap() {

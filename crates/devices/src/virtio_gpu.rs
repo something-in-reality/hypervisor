@@ -21,6 +21,7 @@ pub const F_FLUSH_REFRESH: u32 = 23;
 
 /// The shared memory region that holds mapped blob resources.
 pub const SHM_ID_HOST_VISIBLE: u8 = 1;
+/// The scanouts of a device at most.
 pub const MAX_SCANOUTS: usize = 16;
 
 pub const CMD_GET_DISPLAY_INFO: u32 = 0x0100;
