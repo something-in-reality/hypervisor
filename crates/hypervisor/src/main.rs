@@ -84,7 +84,11 @@ enum Error {
     /// The machine failed while the guest ran.
     #[error("the guest's machine stopped: {0}")]
     Failed(String),
-    #[error("the Mac's disk is full: the guest is paused, and goes on once {0} are free")]
+    #[error(
+        "the Mac's disk is full: the guest is paused, and goes on once {0} are free. System Settings > \
+         General > Storage shows what takes the room. The Finder may show more as available, since it \
+         counts what macOS can still clear"
+    )]
     Full(Bytes),
     #[error("the app was not opened")]
     Open(#[source] std::io::Error),

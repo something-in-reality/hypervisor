@@ -61,7 +61,9 @@ module does.
   `automatic`, VZ gave a guest wrong data after an fstrim. Space that the guest frees stays with it, and so
   does memory that it has touched.
 - A guest whose disk image finds no more room on the Mac loses data. It is paused below 4 GiB free, or below
-  what the image can still grow by if that is less, and goes on from 5 GiB (`room`).
+  what the image can still grow by if that is less, and goes on from 5 GiB (`room`). Only what `statvfs`
+  counts is room: macOS clears purgeable files when far less is free, and a request that it refuses
+  (`F_PREALLOCATE`) does not make it clear any.
 - Host and guest meet on virtio-vsock, dialled by the host: 1024 the agent, 1025 the input devices, 1026 the
   session. Everything else is the network: the Mac reaches the guest at its address on VZ's NAT, and by its
   `.local` name if it runs an mDNS responder.
