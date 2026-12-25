@@ -18,6 +18,7 @@ use std::thread;
 use hypervisor_core::clipboard::{self, COPIES, Clipboard, Contents, Kind, Peer};
 use hypervisor_core::input::Output;
 use hypervisor_core::log;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
@@ -78,6 +79,12 @@ pub fn run() -> io::Result<()> {
     peer.wait();
     Ok(())
 }
+
+/// How long a client may leave the agent waiting for more of its selection.
+const SILENCE: Timespec = Timespec {
+    tv_sec: 5,
+    tv_nsec: 0,
+};
 
 /// The Wayland event queue's state.
 struct State(Arc<Session>);
@@ -188,7 +195,7 @@ impl Session {
         File::from(to).write_all(&data)
     }
 
-    /// Another client's selection, as the MIME type of it that `wanted` chooses.
+    /// Another client's selection, unless it stops giving it for [`SILENCE`], as the MIME type of it that `wanted` chooses.
     fn selected(&self, wanted: impl FnOnce(&[String]) -> Option<&str>) -> Option<Vec<u8>> {
         let (mut reader, writer) = io::pipe().ok()?;
         match &*self.selection.lock().unwrap() {
@@ -201,8 +208,17 @@ impl Session {
         self.connection.flush().ok()?;
         drop(writer);
         let mut data = Vec::new();
-        reader.read_to_end(&mut data).ok()?;
-        Some(data)
+        let mut part = vec![0; 64 << 10];
+        loop {
+            let mut ready = [PollFd::new(&reader, PollFlags::IN)];
+            if poll(&mut ready, Some(&SILENCE)).ok()? == 0 {
+                return None;
+            }
+            match reader.read(&mut part).ok()? {
+                0 => return Some(data),
+                length => data.extend_from_slice(&part[..length]),
+            }
+        }
     }
 }
 
