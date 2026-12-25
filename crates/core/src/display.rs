@@ -4,8 +4,6 @@
 use std::fmt;
 
 pub mod offscreen;
-#[cfg(test)]
-mod replay;
 pub mod snapshot;
 
 /// The guest's mode on a Mac screen, in pixels: the grid that reaches the panel resampled at most
@@ -63,39 +61,34 @@ impl Clock {
     }
 }
 
-/// A display's frames between the GPU device, which stages them, and its presenter, which takes
-/// the newest. A staged frame replaces one not yet taken; `D` is what waits for a frame to be
-/// copied, such as a flush's answer.
+/// A display's frame between the GPU device, which stages it, and its presenter, which takes it; and the
+/// answers `A` that the guest waits for, each given by being dropped.
 ///
-/// What waits is answered once its frame or a later one is copied, or, paced, at the display's
-/// first refresh after that copy by its [`Clock`], so a display nobody sees holds nothing longer
-/// than a refresh.
-pub struct Mailbox<F, D> {
-    frame: Option<(u64, F)>,
-    staged: u64,
-    copied: u64,
-    /// When the last frame of this mailbox was copied; `None` before the first.
-    copied_at: Option<f64>,
+/// A frame that another replaces before it is taken hands its answers on to that one. An answer is given once
+/// its frame is copied, or, paced, at the display's first refresh after the copy by its [`Clock`], so a display
+/// that nobody sees holds nothing longer than a refresh.
+pub struct Mailbox<F, A> {
+    frame: Option<F>,
+    /// The answers for the staged frame.
+    waiting: Waiting<A>,
     clock: Clock,
-    /// What waits for a frame: the frame's number, whether it is paced, and it.
-    waiting: Vec<(u64, bool, D)>,
     /// Paced answers whose frame is copied, each with when the copy was.
-    due: Vec<(f64, D)>,
+    due: Vec<(f64, A)>,
+    ended: bool,
 }
 
-impl<F, D> Mailbox<F, D> {
-    /// A mailbox on `clock` that numbers on from `staged`, a display's frames staged so far into
-    /// mailboxes before it, each of which counts as copied: what waits for one of them is
-    /// answered at once.
-    pub fn numbered_from(staged: u64, clock: Clock) -> Self {
+/// The answers for a frame that is not copied yet, each with whether it is paced.
+pub type Waiting<A> = Vec<(bool, A)>;
+
+impl<F, A> Mailbox<F, A> {
+    /// A mailbox on `clock`.
+    pub fn new(clock: Clock) -> Self {
         Self {
             frame: None,
-            staged,
-            copied: staged,
-            copied_at: None,
-            clock,
             waiting: Vec::new(),
+            clock,
             due: Vec::new(),
+            ended: false,
         }
     }
 
@@ -109,98 +102,56 @@ impl<F, D> Mailbox<F, D> {
         self.clock = self.clock.refreshed(at);
     }
 
-    /// Stages `frame` in place of one not yet taken and returns its number, from 1 after the
-    /// number it was made with.
-    pub fn stage(&mut self, frame: F) -> u64 {
-        self.staged += 1;
-        self.frame = Some((self.staged, frame));
-        self.staged
-    }
-
-    /// The number of frames staged so far.
-    pub fn staged(&self) -> u64 {
-        self.staged
+    /// Stages `frame` in place of one not yet taken. An ended mailbox takes none.
+    pub fn stage(&mut self, frame: F, paced: bool, answer: A) {
+        if !self.ended {
+            self.frame = Some(frame);
+            self.waiting.push((paced, answer));
+        }
     }
 
     /// The staged frame.
     pub fn frame(&self) -> Option<&F> {
-        self.frame.as_ref().map(|(_, frame)| frame)
+        self.frame.as_ref()
     }
 
-    /// Takes the staged frame and its number, if `wanted` holds for it.
-    pub fn take_if(&mut self, wanted: impl FnOnce(&F) -> bool) -> Option<(u64, F)> {
-        self.frame.take_if(|(_, frame)| wanted(frame))
+    /// Takes the staged frame, if `wanted` holds for it, and the answers for it.
+    pub fn take_if(&mut self, wanted: impl FnOnce(&F) -> bool) -> Option<(F, Waiting<A>)> {
+        let frame = self.frame.take_if(|frame| wanted(frame))?;
+        Some((frame, std::mem::take(&mut self.waiting)))
     }
 
-    /// Holds `done` until frame `number` or a later one is copied, and if `paced` until the
-    /// display's refresh after that; returns it if it is answered already. Frame 0 is no frame
-    /// and waits for nothing, nor does a frame of an earlier mailbox.
-    pub fn after(&mut self, number: u64, paced: bool, done: D) -> Option<D> {
-        if self.copied < number {
-            self.waiting.push((number, paced, done));
-            return None;
-        }
-        match self.copied_at {
-            Some(copied) if paced && number > 0 && !self.ended() => {
-                self.due.push((copied, done));
-                None
-            }
-            _ => Some(done),
+    /// The frame that `answers` were taken with was copied at `at`: they are given, and the paced ones are due.
+    pub fn copied(&mut self, answers: Waiting<A>, at: f64) {
+        if !self.ended {
+            let paced = answers.into_iter().filter(|(paced, _)| *paced);
+            self.due.extend(paced.map(|(_, answer)| (at, answer)));
         }
     }
 
-    /// Ends the mailbox: the staged frame is dropped, every frame counts as copied, and what
-    /// waited is returned. What waits after this is answered at once, and nothing is taken.
-    pub fn end(&mut self) -> Vec<D> {
-        self.frame = None;
-        self.copied = u64::MAX;
-        let waiting = std::mem::take(&mut self.waiting).into_iter();
-        let due = std::mem::take(&mut self.due).into_iter();
-        waiting
-            .map(|(_, _, done)| done)
-            .chain(due.map(|(_, done)| done))
-            .collect()
-    }
-
-    /// Whether the mailbox is ended.
-    pub fn ended(&self) -> bool {
-        self.copied == u64::MAX
-    }
-
-    /// Frame `number` was copied, or dropped, at `at`: returns what waited for it or an earlier
-    /// frame unpaced; what waited paced is due from then.
-    pub fn copied(&mut self, number: u64, at: f64) -> Vec<D> {
-        if self.ended() {
-            return Vec::new();
-        }
-        self.copied = self.copied.max(number);
-        self.copied_at = Some(self.copied_at.map_or(at, |last| last.max(at)));
-        let mut ready = Vec::new();
-        for (waits, paced, done) in std::mem::take(&mut self.waiting) {
-            match (waits <= self.copied, paced) {
-                (false, _) => self.waiting.push((waits, paced, done)),
-                (true, false) => ready.push(done),
-                (true, true) => self.due.push((at, done)),
-            }
-        }
-        ready
-    }
-
-    /// Returns the paced answers whose refresh is `now` or before.
-    pub fn due(&mut self, now: f64) -> Vec<D> {
-        let (ready, due) = std::mem::take(&mut self.due)
-            .into_iter()
-            .partition(|(copied, _)| self.clock.next(*copied) <= now);
-        self.due = due;
-        ready.into_iter().map(|(_, done)| done).collect()
+    /// Gives the paced answers whose refresh is `now` or before.
+    pub fn answer(&mut self, now: f64) {
+        let clock = self.clock;
+        self.due.retain(|(copied, _)| clock.next(*copied) > now);
     }
 
     /// The refresh of the earliest paced answer.
     pub fn next(&self) -> Option<f64> {
-        self.due
-            .iter()
-            .map(|(copied, _)| self.clock.next(*copied))
-            .min_by(f64::total_cmp)
+        let refreshes = self.due.iter().map(|(copied, _)| self.clock.next(*copied));
+        refreshes.min_by(f64::total_cmp)
+    }
+
+    /// Ends the mailbox: drops the staged frame and gives every answer.
+    pub fn end(&mut self) {
+        self.ended = true;
+        self.frame = None;
+        self.waiting.clear();
+        self.due.clear();
+    }
+
+    /// Whether the mailbox is ended.
+    pub fn ended(&self) -> bool {
+        self.ended
     }
 }
 
@@ -253,7 +204,8 @@ const PAUSE: f64 = 0.1;
 /// A display's frames from their flush to the screen, on one clock in seconds.
 #[derive(Default)]
 pub struct Frames {
-    /// When the last frame was flushed.
+    /// The frames flushed, and when the last one was.
+    flushes: u64,
     flushed: f64,
     /// When the last key went down that no frame was flushed since.
     pressed: Option<f64>,
@@ -348,15 +300,16 @@ impl Frames {
         self.pressed = Some(now);
     }
 
-    /// A frame was flushed at `now`; returns the pause it ends, in seconds, if one of a second or
-    /// more.
-    pub fn flushed(&mut self, now: f64) -> Option<f64> {
+    /// A frame was flushed at `now`; returns its number, and the pause it ends, in seconds, if one of a second
+    /// or more.
+    pub fn flushed(&mut self, now: f64) -> (u64, Option<f64>) {
+        self.flushes += 1;
         let idle = (self.flushed != 0.0 && now - self.flushed >= 1.0).then_some(now - self.flushed);
         self.flushed = now;
         if let Some(pressed) = self.pressed.take() {
             self.window.key.add(now - pressed);
         }
-        idle
+        (self.flushes, idle)
     }
 
     /// The presenter held a drawable at `now` for a frame flushed at `flushed`.
@@ -545,6 +498,10 @@ pub fn recording(text: &str) -> Vec<(f64, Event)> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
     use proptest::prelude::*;
 
     use super::*;
@@ -564,79 +521,131 @@ mod tests {
         assert_eq!(mode((3600, 2338), Some((0, 0))), (3600, 2338));
     }
 
-    fn mailbox<F>() -> Mailbox<F, u32> {
-        Mailbox::numbered_from(0, Clock::new(100))
+    /// What a guest, a presenter and a display do to a mailbox.
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Stage { paced: bool },
+        Take,
+        Copied,
+        Answer,
     }
 
-    #[test]
-    fn a_staged_frame_replaces_one_not_taken() {
-        let mut mailbox = mailbox::<&str>();
-        assert_eq!(mailbox.stage("a"), 1);
-        assert_eq!(mailbox.stage("b"), 2);
-        assert_eq!(mailbox.frame(), Some(&"b"));
-        assert_eq!(mailbox.take_if(|_| true), Some((2, "b")));
-        assert_eq!(mailbox.take_if(|_| true), None);
-        assert_eq!(mailbox.staged(), 2);
+    /// An answer: its number, and where it is noted when it is given.
+    struct Given(usize, Rc<RefCell<Vec<usize>>>);
+
+    impl Drop for Given {
+        fn drop(&mut self) {
+            self.1.borrow_mut().push(self.0);
+        }
+    }
+
+    proptest! {
+        /// Each flush is answered once: after the copy of its frame or of a later one, a paced one no sooner than
+        /// the refresh that follows, and at the end at the latest.
+        #[test]
+        fn a_flush_is_answered_once_and_after_its_frame_is_copied(
+            steps in proptest::collection::vec(
+                prop_oneof![
+                    any::<bool>().prop_map(|paced| Step::Stage { paced }),
+                    Just(Step::Take),
+                    Just(Step::Copied),
+                    Just(Step::Answer),
+                ],
+                0..64,
+            ),
+        ) {
+            let clock = Clock::new(100);
+            let mut mailbox = Mailbox::new(clock);
+            let given = Rc::<RefCell<Vec<usize>>>::default();
+            // Of each flush, whether it is paced and when its frame was copied.
+            let mut flushes = Vec::<(bool, Option<f64>)>::new();
+            let mut taken = VecDeque::new();
+            let mut now = 1.0;
+            for step in steps {
+                now += 1e-3;
+                let before = given.borrow().len();
+                match step {
+                    Step::Stage { paced } => {
+                        let flush = flushes.len();
+                        mailbox.stage(flush, paced, Given(flush, Rc::clone(&given)));
+                        flushes.push((paced, None));
+                    }
+                    Step::Take => {
+                        if let Some((frame, answers)) = mailbox.take_if(|_| true) {
+                            prop_assert_eq!(frame, flushes.len() - 1, "the newest");
+                            taken.push_back((frame, answers));
+                        }
+                    }
+                    Step::Copied => {
+                        if let Some((frame, answers)) = taken.pop_front() {
+                            for (_, copied) in &mut flushes[..=frame] {
+                                copied.get_or_insert(now);
+                            }
+                            mailbox.copied(answers, now);
+                        }
+                    }
+                    Step::Answer => {
+                        mailbox.answer(now);
+                        prop_assert!(mailbox.next().is_none_or(|refresh| refresh > now));
+                    }
+                }
+                for &flush in &given.borrow()[before..] {
+                    let (paced, copied) = flushes[flush];
+                    let copied = copied.expect("copied before it is answered");
+                    prop_assert!(!paced || now >= clock.next(copied));
+                }
+            }
+            mailbox.end();
+            taken.into_iter().for_each(|(_, answers)| mailbox.copied(answers, now));
+            mailbox.stage(0, true, Given(flushes.len(), Rc::clone(&given)));
+            given.borrow_mut().sort();
+            prop_assert_eq!(&*given.borrow(), &(0..=flushes.len()).collect::<Vec<_>>());
+        }
+
+        /// A compositor that flushes some time after each answer, less than a refresh, flushes a refresh apart.
+        #[test]
+        fn a_paced_guest_flushes_once_a_refresh(
+            hz in 30u32..240,
+            phase in 0.0f64..1.0,
+            work in 0.05f64..0.8,
+        ) {
+            let period = 1.0 / f64::from(hz);
+            let mut mailbox = Mailbox::<(), ()>::new(Clock::new(hz).refreshed(phase * period));
+            let mut flushed = 1.0;
+            let mut answers = Vec::new();
+            for _ in 0..8 {
+                mailbox.copied(vec![(true, ())], flushed + 0.1 * period);
+                let refresh = mailbox.next().unwrap();
+                mailbox.answer(refresh);
+                prop_assert_eq!(mailbox.next(), None);
+                answers.push(refresh);
+                flushed = refresh + work * period;
+            }
+            for pair in answers.windows(2) {
+                prop_assert!((pair[1] - pair[0] - period).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]
     fn a_frame_not_wanted_stays() {
-        let mut mailbox = mailbox::<u32>();
-        mailbox.stage(7);
+        let mut mailbox = Mailbox::new(Clock::new(100));
+        mailbox.stage(7, false, 'a');
         assert_eq!(mailbox.take_if(|&frame| frame == 8), None);
-        assert_eq!(mailbox.take_if(|&frame| frame == 7), Some((1, 7)));
-    }
-
-    #[test]
-    fn what_waits_runs_once_its_frame_or_a_later_one_is_copied() {
-        let mut mailbox = mailbox::<()>();
-        for _ in 0..3 {
-            mailbox.stage(());
-        }
-        assert_eq!(mailbox.after(1, false, 10), None);
-        assert_eq!(mailbox.after(2, false, 20), None);
-        assert_eq!(mailbox.after(3, false, 30), None);
-        assert_eq!(mailbox.copied(2, 1.0), [10, 20]);
-        // Frame 2 is copied already; frame 0 is no frame and waits for nothing.
-        assert_eq!(mailbox.after(2, false, 21), Some(21));
-        assert_eq!(mailbox.after(0, true, 1), Some(1));
-        // A late report of an earlier frame releases nothing more.
-        assert!(mailbox.copied(1, 1.001).is_empty());
-        assert_eq!(mailbox.copied(3, 1.002), [30]);
-    }
-
-    #[test]
-    fn a_paced_answer_waits_for_the_first_refresh_after_its_copy() {
-        let mut mailbox = mailbox::<()>();
-        mailbox.refreshed(0.003);
-        mailbox.stage(());
-        assert_eq!(mailbox.after(1, true, 10), None);
-        assert_eq!(mailbox.next(), None, "not copied yet");
-        assert!(mailbox.copied(1, 1.0).is_empty());
-        assert!((mailbox.next().unwrap() - 1.003).abs() < 1e-9);
-        assert!(mailbox.due(1.0029).is_empty());
-        assert_eq!(mailbox.due(1.003), [10]);
-        assert_eq!(mailbox.next(), None);
-        // An answer asked for after its frame's copy is paced from the copy.
-        assert_eq!(mailbox.after(1, true, 11), None);
-        assert_eq!(mailbox.due(1.003), [11]);
+        assert_eq!(mailbox.take_if(|_| true), Some((7, vec![(false, 'a')])));
     }
 
     #[test]
     fn a_refresh_moves_the_phase_and_the_rate_the_period() {
-        let mut mailbox = mailbox::<()>();
-        mailbox.stage(());
-        mailbox.after(1, true, 10);
-        mailbox.copied(1, 1.0137);
+        let mut mailbox = Mailbox::<(), ()>::new(Clock::new(100));
+        mailbox.copied(vec![(true, ())], 1.0137);
         assert!((mailbox.next().unwrap() - 1.02).abs() < 1e-9);
         mailbox.refreshed(1.0171);
         assert!((mailbox.next().unwrap() - 1.0171).abs() < 1e-9);
-        assert_eq!(mailbox.due(1.0171), [10]);
         mailbox.set_rate(50);
-        mailbox.stage(());
-        mailbox.after(2, true, 20);
-        mailbox.copied(2, 2.0);
-        assert!((mailbox.next().unwrap() - 2.0171).abs() < 1e-9);
+        assert!((mailbox.next().unwrap() - 1.0171).abs() < 1e-9);
+        mailbox.refreshed(1.0181);
+        assert!((mailbox.next().unwrap() - 1.0181).abs() < 1e-9);
     }
 
     proptest! {
@@ -653,28 +662,6 @@ mod tests {
             let refreshes = (next - phase) / period;
             prop_assert!((refreshes - refreshes.round()).abs() < 1e-6);
         }
-    }
-
-    #[test]
-    fn an_ended_mailbox_answers_everything_and_the_next_numbers_on() {
-        let mut first = mailbox::<()>();
-        first.stage(());
-        first.stage(());
-        assert_eq!(first.after(1, true, 10), None);
-        assert_eq!(first.after(2, false, 20), None);
-        first.copied(1, 1.0);
-        assert_eq!(first.end(), [20, 10]);
-        assert!(first.ended() && first.frame().is_none());
-        assert_eq!(first.after(1, true, 11), Some(11));
-        assert!(first.copied(2, 1.1).is_empty() && first.ended());
-        // A frame staged into the ended mailbox's display numbers on in the next one, and an
-        // answer for a frame of the ended one is given at once there, paced or not.
-        let mut next = Mailbox::<(), u32>::numbered_from(first.staged(), Clock::new(100));
-        assert!(!next.ended());
-        assert_eq!(next.after(1, true, 12), Some(12));
-        assert_eq!(next.stage(()), 3);
-        assert_eq!(next.after(3, false, 30), None);
-        assert_eq!(next.copied(3, 2.0), [30]);
     }
 
     #[test]
@@ -746,7 +733,7 @@ mod tests {
         frames.flushed(1.0);
         frames.pressed(1.5);
         frames.pressed(1.6);
-        assert_eq!(frames.flushed(1.616), None);
+        assert_eq!(frames.flushed(1.616), (2, None));
         frames.flushed(1.7);
         assert_eq!(frames.window.key.count(), 1);
         assert!((frames.window.key.max() - 16.0).abs() < 1e-6);
@@ -755,9 +742,9 @@ mod tests {
     #[test]
     fn a_flush_reports_the_pause_it_ends() {
         let mut frames = Frames::default();
-        assert_eq!(frames.flushed(10.0), None);
-        assert_eq!(frames.flushed(10.5), None);
-        assert_eq!(frames.flushed(12.0), Some(1.5));
+        assert_eq!(frames.flushed(10.0), (1, None));
+        assert_eq!(frames.flushed(10.5), (2, None));
+        assert_eq!(frames.flushed(12.0), (3, Some(1.5)));
     }
 
     #[test]

@@ -6,12 +6,12 @@ use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use block2::RcBlock;
-use hypervisor_core::display::{Clock, DRAWABLES, Event, Frames, Mailbox};
+use hypervisor_core::display::{Clock, DRAWABLES, Event, Frames, Mailbox, Waiting};
 use hypervisor_core::log;
-use hypervisor_devices::gpu::{Frame, Mapped, Pixels};
+use hypervisor_devices::gpu::{Answer, Frame, Layout, Mapped, Pixels};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -93,17 +93,12 @@ impl DerefMut for FrameBuffer {
     }
 }
 
-/// What waits for a frame to be copied: a flush's answer.
-type Done = Box<dyn FnOnce() + Send>;
-
-/// A frame handed to a presenter: a texture, or `height` rows `stride` bytes apart from `offset`
-/// in a buffer; `flushed` is when the guest flushed it, on the media clock.
+/// A frame handed to a presenter; `number` counts the display's frames, and `flushed` is when the guest flushed
+/// it, on the media clock.
 struct Staged {
-    buffer: FrameBuffer,
-    offset: usize,
-    stride: usize,
-    width: usize,
-    height: usize,
+    pixels: FrameBuffer,
+    layout: Layout,
+    number: u64,
     flushed: f64,
 }
 
@@ -139,7 +134,7 @@ pub(super) struct Presenter {
     index: usize,
     destination: Destination,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    mailbox: Mutex<Mailbox<Staged, Done>>,
+    mailbox: Mutex<Mailbox<Staged, Answer>>,
     /// Signalled when a frame is staged.
     staged: Condvar,
     /// Signalled when a paced answer is due, the clock changes, or the mailbox ends.
@@ -163,9 +158,8 @@ unsafe impl Send for Presenter {}
 unsafe impl Sync for Presenter {}
 
 impl Presenter {
-    /// A presenter for display `index` into `target`, and its threads; its frames number on
-    /// from `staged`, the display's frames staged before ([`Mailbox::numbered_from`]).
-    pub(super) fn new(index: usize, target: Target, staged: u64) -> Arc<Self> {
+    /// A presenter for display `index` into `target`, and its threads.
+    pub(super) fn new(index: usize, target: Target) -> Arc<Self> {
         let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
         let queue = device.newCommandQueue().expect("a Metal command queue");
         let (scale, refresh) = match target {
@@ -175,7 +169,7 @@ impl Presenter {
                     index,
                     destination: Destination::Offscreen(Offscreen::new(device, refresh)),
                     queue,
-                    mailbox: Mutex::new(Mailbox::numbered_from(staged, Clock::new(refresh))),
+                    mailbox: Mutex::new(Mailbox::new(Clock::new(refresh))),
                     staged: Condvar::new(),
                     due: Condvar::new(),
                     frames: Mutex::default(),
@@ -214,7 +208,7 @@ impl Presenter {
             index,
             destination: Destination::Layer(layer),
             queue,
-            mailbox: Mutex::new(Mailbox::numbered_from(staged, Clock::new(refresh))),
+            mailbox: Mutex::new(Mailbox::new(Clock::new(refresh))),
             staged: Condvar::new(),
             due: Condvar::new(),
             frames: Mutex::new(frames),
@@ -246,18 +240,11 @@ impl Presenter {
         }
     }
 
-    /// Ends the presenter: its thread ends, the frame staged and not taken is dropped, and every
-    /// flush waiting for a frame is answered. Returns the frames staged on it, which the
-    /// display's next presenter numbers on from.
-    pub(super) fn end(&self) -> u64 {
-        let (waiting, staged) = {
-            let mut mailbox = self.mailbox.lock().unwrap();
-            (mailbox.end(), mailbox.staged())
-        };
+    /// Ends the presenter: its threads end, and every flush that waits for a frame is answered.
+    pub(super) fn end(&self) {
+        self.mailbox.lock().unwrap().end();
         self.staged.notify_all();
         self.due.notify_all();
-        waiting.into_iter().for_each(|then| then());
-        staged
     }
 
     /// A key went down: the next frame flushed is its answer.
@@ -265,57 +252,31 @@ impl Presenter {
         self.frames.lock().unwrap().pressed(CACurrentMediaTime());
     }
 
-    /// Stages `frame` for the next refresh and returns its number. It never waits:
-    /// [`after`](Self::after) holds each flush's answer until its frame is copied. A frame that
-    /// cannot be shown is number 0, which waits for nothing.
-    pub(super) fn stage(&self, frame: Frame<'_, FrameBuffer>) -> u64 {
-        let flushed = CACurrentMediaTime();
-        let (width, height) = (frame.width as usize, frame.height as usize);
-        let (stride, offset) = (frame.stride as usize, frame.offset as usize);
-        if stride < width * 4 || frame.pixels.len() < offset + stride * height {
-            return 0;
+    /// Stages `frame` for the next refresh, with its flush's `answer`; it never waits.
+    pub(super) fn stage(&self, frame: Frame<'_, FrameBuffer>, paced: bool, answer: Answer) {
+        let (index, flushed) = (self.index, CACurrentMediaTime());
+        let (number, idle) = self.frames.lock().unwrap().flushed(flushed);
+        if let Some(idle) = idle {
+            let at = wall(flushed);
+            log!("display {index}: frame after {idle:.1} s idle flushed at {at:.3}");
         }
-        let index = self.index;
-        if let Some(idle) = self.frames.lock().unwrap().flushed(flushed) {
-            log!(
-                "display {index}: frame after {idle:.1} s idle flushed at {:.3}",
-                wall(flushed)
-            );
-        }
-        let number = self.mailbox.lock().unwrap().stage(Staged {
-            buffer: frame.pixels.clone(),
-            offset,
-            stride,
-            width,
-            height,
+        let staged = Staged {
+            pixels: frame.pixels.clone(),
+            layout: frame.layout,
+            number,
             flushed,
-        });
+        };
+        self.mailbox.lock().unwrap().stage(staged, paced, answer);
         self.staged.notify_one();
         record(
             flushed,
             Event::Flush {
                 display: index,
                 number,
-                width: frame.width,
-                height: frame.height,
+                width: frame.layout.width,
+                height: frame.layout.height,
             },
         );
-        number
-    }
-
-    /// Calls `then` once frame `number` or a later one is copied: at once if it is. A `paced`
-    /// one is called at the display's first refresh after that copy, one period of its mode
-    /// after the copy at most.
-    pub(super) fn after(&self, number: u64, paced: bool, then: impl FnOnce() + Send + 'static) {
-        let answered = self
-            .mailbox
-            .lock()
-            .unwrap()
-            .after(number, paced, Box::new(then));
-        match answered {
-            Some(then) => then(),
-            None => self.due.notify_one(),
-        }
     }
 
     /// The window's screen refreshes `refresh` times a second.
@@ -335,13 +296,7 @@ impl Presenter {
         let mut mailbox = self.mailbox.lock().unwrap();
         while !mailbox.ended() {
             let now = CACurrentMediaTime();
-            let ready = mailbox.due(now);
-            if !ready.is_empty() {
-                drop(mailbox);
-                ready.into_iter().for_each(|then| then());
-                mailbox = self.mailbox.lock().unwrap();
-                continue;
-            }
+            mailbox.answer(now);
             mailbox = match mailbox.next() {
                 Some(refresh) => {
                     let wait = Duration::from_secs_f64((refresh - now).max(0.0));
@@ -359,29 +314,13 @@ impl Presenter {
         let mut first = true;
         // The frame size and filter the layer is set for.
         let mut layout = None;
-        // Frames taken and frames that got no drawable since `since`, reported every 5 s.
-        let (mut since, mut taken, mut undrawn, mut staged_since) = (Instant::now(), 0, 0, 0);
         loop {
             let mut mailbox = self.mailbox.lock().unwrap();
             let (width, height) = loop {
-                if since.elapsed() >= Duration::from_secs(5) {
-                    log!(
-                        "display {index}: {} frames staged, {taken} taken, {undrawn} without a drawable in 5 s",
-                        mailbox.staged() - staged_since
-                    );
-                    (since, taken, undrawn, staged_since) =
-                        (Instant::now(), 0, 0, mailbox.staged());
-                }
                 match mailbox.frame() {
-                    Some(staged) => break (staged.width, staged.height),
+                    Some(staged) => break (staged.layout.width, staged.layout.height),
                     None if mailbox.ended() => return,
-                    None => {
-                        mailbox = self
-                            .staged
-                            .wait_timeout(mailbox, Duration::from_secs(5))
-                            .unwrap()
-                            .0
-                    }
+                    None => mailbox = self.staged.wait(mailbox).unwrap(),
                 }
             };
             drop(mailbox);
@@ -407,13 +346,13 @@ impl Presenter {
                 // their own, as this thread has no run loop to commit an implicit one.
                 if let Some(layer) = self.layer() {
                     let backing = layer.bounds().size.width * layer.contentsScale();
-                    let whole = backing % width as f64 == 0.0;
+                    let whole = backing % f64::from(width) == 0.0;
                     if layout != Some((width, height, whole)) {
                         layout = Some((width, height, whole));
                         CATransaction::begin();
                         layer.setDrawableSize(CGSize {
-                            width: width as f64,
-                            height: height as f64,
+                            width: f64::from(width),
+                            height: f64::from(height),
                         });
                         layer.setMagnificationFilter(if whole {
                             unsafe { kCAFilterNearest }
@@ -429,9 +368,9 @@ impl Presenter {
                 let asked = CACurrentMediaTime();
                 let surface = match &self.destination {
                     Destination::Layer(layer) => layer.nextDrawable().map(Surface::Drawable),
-                    Destination::Offscreen(offscreen) => {
-                        offscreen.next(width, height).map(Surface::Texture)
-                    }
+                    Destination::Offscreen(offscreen) => offscreen
+                        .next(width as usize, height as usize)
+                        .map(Surface::Texture),
                 };
                 record(
                     asked,
@@ -441,42 +380,38 @@ impl Presenter {
                     },
                 );
                 // The newest frame; one of another size waits for a drawable of its own.
-                let staged = self
-                    .mailbox
-                    .lock()
-                    .unwrap()
-                    .take_if(|staged| (staged.width, staged.height) == (width, height));
-                let Some((number, staged)) = staged else {
-                    return;
-                };
-                taken += 1;
-                if !surface.is_some_and(|surface| self.show(number, staged, surface)) {
-                    undrawn += 1;
-                    self.copied(number);
+                let staged = (self.mailbox.lock().unwrap()).take_if(|staged| {
+                    (staged.layout.width, staged.layout.height) == (width, height)
+                });
+                if let Some((staged, answers)) = staged {
+                    // Without a drawable, or a command buffer, the frame is dropped, and its answers with it.
+                    match surface {
+                        Some(surface) => self.show(staged, answers, surface),
+                        None => self.unshown(),
+                    }
                 }
             });
         }
     }
 
-    /// Copies frame `number` into `surface` and presents it; whether the copy was committed.
-    /// Once the GPU has copied it, what waits for the frame runs, so the guest reuses no buffer
-    /// the copy still reads.
-    fn show(self: &Arc<Self>, number: u64, staged: Staged, surface: Surface) -> bool {
+    /// Copies `staged` into `surface` and presents it. The answers are given from when the GPU has copied it, so
+    /// the guest reuses no buffer that the copy still reads.
+    fn show(self: &Arc<Self>, staged: Staged, answers: Waiting<Answer>, surface: Surface) {
         let Staged {
-            buffer,
-            offset,
-            stride,
-            width,
-            height,
+            pixels,
+            layout,
+            number,
             flushed,
         } = staged;
         let index = self.index;
-        super::snapshot::offer(&buffer[offset..], stride, width, height);
+        let (width, height) = (layout.width as usize, layout.height as usize);
+        let (stride, offset) = (layout.stride as usize, layout.offset as usize);
+        super::snapshot::offer(&pixels[offset..], stride, width, height);
         let Some(commands) = self.queue.commandBuffer() else {
-            return false;
+            return self.unshown();
         };
         let Some(blit) = commands.blitCommandEncoder() else {
-            return false;
+            return self.unshown();
         };
         let size = MTLSize {
             width,
@@ -490,7 +425,7 @@ impl Presenter {
         };
         unsafe {
             blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                &buffer.0,
+                &pixels.0,
                 offset,
                 stride,
                 stride * height,
@@ -515,6 +450,7 @@ impl Presenter {
         let presenter = Arc::clone(self);
         let committed = CACurrentMediaTime();
         self.frames.lock().unwrap().drawable(flushed, committed);
+        let answers = Cell::new(answers);
         let copied = RcBlock::new(
             move |commands: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 let commands = unsafe { commands.as_ref() };
@@ -526,7 +462,8 @@ impl Presenter {
                     commands.GPUStartTime(),
                     commands.GPUEndTime(),
                 );
-                presenter.copied(number);
+                (presenter.mailbox.lock().unwrap()).copied(answers.take(), CACurrentMediaTime());
+                presenter.due.notify_one();
                 if let Destination::Offscreen(offscreen) = &presenter.destination {
                     presenter.presented(number, flushed, offscreen.show(CACurrentMediaTime()));
                 }
@@ -534,7 +471,6 @@ impl Presenter {
         );
         unsafe { commands.addCompletedHandler(RcBlock::as_ptr(&copied)) };
         commands.commit();
-        true
     }
 
     /// Frame `number`, flushed at `flushed`, was presented at `time` on the media clock, 0 if its drawable
@@ -549,13 +485,10 @@ impl Presenter {
                 at: time,
             },
         );
-        let mut frames = self.frames.lock().unwrap();
         if time == 0.0 {
-            if let Some(unshown) = frames.unshown() {
-                log!("display {index}: {unshown} frames not shown");
-            }
-            return;
+            return self.unshown();
         }
+        let mut frames = self.frames.lock().unwrap();
         let before = frames.counted();
         let report = frames.presented(flushed, time);
         if before == 0 && frames.counted() == 1 {
@@ -578,16 +511,11 @@ impl Presenter {
         }
     }
 
-    /// Frame `number` is copied, or dropped: runs what waited for it unpaced; what waited
-    /// paced is due.
-    fn copied(&self, number: u64) {
-        let ready = self
-            .mailbox
-            .lock()
-            .unwrap()
-            .copied(number, CACurrentMediaTime());
-        self.due.notify_one();
-        ready.into_iter().for_each(|then| then());
+    /// A frame was not shown, for want of a drawable or since macOS dropped it.
+    fn unshown(&self) {
+        if let Some(unshown) = self.frames.lock().unwrap().unshown() {
+            log!("display {}: {unshown} frames not shown", self.index);
+        }
     }
 }
 
@@ -635,15 +563,16 @@ mod tests {
     fn show(presenter: &Presenter, frames: usize) {
         let pixels = FrameBuffer::zeroed(64 * 64 * 4).unwrap();
         for _ in 0..frames {
-            let number = presenter.stage(Frame {
+            let layout = Layout {
                 width: 64,
                 height: 64,
                 stride: 256,
                 offset: 0,
-                pixels: &pixels,
-            });
+            };
+            let pixels = &pixels;
             let (copied, wait) = mpsc::channel();
-            presenter.after(number, false, move || copied.send(()).unwrap());
+            let answer = Answer::new(move |_| copied.send(()).unwrap());
+            presenter.stage(Frame { layout, pixels }, false, answer);
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
         }
     }
@@ -654,7 +583,7 @@ mod tests {
             scale: 1.0,
             refresh: 120,
         };
-        let presenter = Presenter::new(0, target, 0);
+        let presenter = Presenter::new(0, target);
         // Metal's caches are full after about a thousand frames.
         show(&presenter, 1200);
         let (ports, blocks) = held();

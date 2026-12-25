@@ -19,3 +19,6 @@ zerocopy = { version = "0.8", features = ["derive"] }
 # rutabaga_gfx's own crate for descriptors of memory and their mappings.
 magma-gpu = { version = "0.1.91", optional = true }
 rutabaga_gfx = { version = "0.1.90", features = ["virgl_renderer"], optional = true }
+
+[dev-dependencies]
+proptest.workspace = true

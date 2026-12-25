@@ -5,27 +5,33 @@ use rutabaga_gfx::{
     RUTABAGA_CAPSET_VENUS, ResourceCreateBlob, Rutabaga, RutabagaBuilder, RutabagaComponentType,
     RutabagaError, RutabagaFence, RutabagaFenceHandler, RutabagaIovec,
 };
+use std::sync::{Arc, Mutex};
 
-use super::{CreateBlob, Fence, Mapped, Refused, Region, Renderer, Ring};
+use super::fences::Fences;
+use super::{Answer, CreateBlob, Fence, Mapped, Refused, Region, Renderer, Ring};
 use crate::Error;
 use crate::virtio_gpu::{FLAG_FENCE, FLAG_INFO_RING_IDX};
 use hypervisor_core::log;
 
 /// virglrenderer's Venus, in its render server: a process of its own with one worker process per
 /// context, so a fault in the Vulkan driver ends that context alone.
-pub struct Venus(Rutabaga);
+pub struct Venus {
+    renderer: Rutabaga,
+    /// The answers that wait for a fence, which each context's ring thread signals.
+    fences: Arc<Mutex<Fences<Answer>>>,
+}
 
 impl Venus {
-    /// The renderer; `fence` is called, from each context's ring thread, for each fence that
-    /// retires.
-    pub fn new(fence: impl Fn(Fence) + Send + Sync + 'static) -> Result<Venus, Error> {
-        let handler = RutabagaFenceHandler::new(move |f: RutabagaFence| {
-            fence(Fence {
+    pub fn new() -> Result<Venus, Error> {
+        let fences = Arc::<Mutex<Fences<Answer>>>::default();
+        let signalled = Arc::clone(&fences);
+        let handler = RutabagaFenceHandler::new(move |fence: RutabagaFence| {
+            signalled.lock().unwrap().signal(Fence {
                 ring: Ring {
-                    ctx_id: f.ctx_id,
-                    ring_idx: f.ring_idx,
+                    ctx_id: fence.ctx_id,
+                    ring_idx: fence.ring_idx,
                 },
-                fence_id: f.fence_id,
+                fence_id: fence.fence_id,
             });
         });
         // The builder asks virglrenderer for its sync thread and for fences as they signal, and
@@ -34,7 +40,7 @@ impl Venus {
             .set_default_component(RutabagaComponentType::VirglRenderer)
             .set_use_render_server(true)
             .build()
-            .map(Venus)
+            .map(|renderer| Venus { renderer, fences })
             .map_err(|error| Error::Gpu(format!("rutabaga: {error}")))
     }
 }
@@ -57,42 +63,46 @@ fn iovecs(regions: Vec<Region>) -> Vec<RutabagaIovec> {
 
 impl Renderer for Venus {
     fn capsets(&self) -> u32 {
-        self.0.get_num_capsets()
+        self.renderer.get_num_capsets()
     }
 
     fn capset_info(&self, index: u32) -> Result<(u32, u32, u32), Refused> {
-        self.0.get_capset_info(index).map_err(refused)
+        self.renderer.get_capset_info(index).map_err(refused)
     }
 
     fn capset(&self, id: u32, version: u32) -> Result<Vec<u8>, Refused> {
-        self.0.get_capset(id, version).map_err(refused)
+        self.renderer.get_capset(id, version).map_err(refused)
     }
 
     fn create_context(&mut self, ctx_id: u32, init: u32, name: &str) -> Result<(), Refused> {
-        self.0
+        self.renderer
             .create_context(ctx_id, init, Some(name))
             .map_err(refused)
     }
 
     fn destroy_context(&mut self, ctx_id: u32) -> Result<(), Refused> {
-        self.0.destroy_context(ctx_id).map_err(refused)
+        let gone = self.renderer.destroy_context(ctx_id).map_err(refused);
+        self.fences.lock().unwrap().end(ctx_id);
+        gone
     }
 
     fn submit(&mut self, ctx_id: u32, commands: &mut [u8], fences: &[u64]) -> Result<(), Refused> {
-        self.0
+        self.renderer
             .submit_command(ctx_id, commands, fences)
             .map_err(refused)
     }
 
-    fn create_fence(&mut self, fence: Fence) -> Result<(), Refused> {
-        self.0
+    fn create_fence(&mut self, fence: Fence, answer: Answer) -> Result<(), Refused> {
+        self.renderer
             .create_fence(RutabagaFence {
                 flags: FLAG_FENCE | FLAG_INFO_RING_IDX,
                 fence_id: fence.fence_id,
                 ctx_id: fence.ring.ctx_id,
                 ring_idx: fence.ring.ring_idx,
             })
-            .map_err(refused)
+            .map_err(refused)?;
+        self.fences.lock().unwrap().hold(fence, answer);
+        Ok(())
     }
 
     fn create_blob(
@@ -108,39 +118,39 @@ impl Renderer for Venus {
             blob_id: blob.id,
             size: blob.size,
         };
-        self.0
+        self.renderer
             .resource_create_blob(ctx_id, resource_id, blob, backing.map(iovecs), None)
             .map_err(refused)
     }
 
     fn unref(&mut self, resource_id: u32) -> Result<(), Refused> {
-        self.0.unref_resource(resource_id).map_err(refused)
+        self.renderer.unref_resource(resource_id).map_err(refused)
     }
 
     fn attach_backing(&mut self, resource_id: u32, backing: Vec<Region>) -> Result<(), Refused> {
-        self.0
+        self.renderer
             .attach_backing(resource_id, iovecs(backing))
             .map_err(refused)
     }
 
     fn detach_backing(&mut self, resource_id: u32) -> Result<(), Refused> {
-        self.0.detach_backing(resource_id).map_err(refused)
+        self.renderer.detach_backing(resource_id).map_err(refused)
     }
 
     fn attach(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Refused> {
-        self.0
+        self.renderer
             .context_attach_resource(ctx_id, resource_id)
             .map_err(refused)
     }
 
     fn detach(&mut self, ctx_id: u32, resource_id: u32) -> Result<(), Refused> {
-        self.0
+        self.renderer
             .context_detach_resource(ctx_id, resource_id)
             .map_err(refused)
     }
 
     fn map(&mut self, resource_id: u32, size: u64) -> Result<Mapped, Refused> {
-        let memory = self.0.export_blob(resource_id).map_err(refused)?;
+        let memory = self.renderer.export_blob(resource_id).map_err(refused)?;
         let mapping = Handle::try_from(memory).and_then(|memory| {
             MemoryMapping::from_safe_descriptor(
                 memory.os_handle,
@@ -153,7 +163,7 @@ impl Renderer for Venus {
     }
 
     fn map_info(&mut self, resource_id: u32) -> Result<u32, Refused> {
-        self.0.map_info(resource_id).map_err(refused)
+        self.renderer.map_info(resource_id).map_err(refused)
     }
 }
 
@@ -166,7 +176,7 @@ mod tests {
     use rutabaga_gfx::RUTABAGA_CAPSET_VENUS;
 
     use super::Venus;
-    use crate::gpu::{Fence, Renderer, Ring};
+    use crate::gpu::{Answer, Fence, Renderer, Ring};
 
     /// The one child process of `parent`.
     fn child(parent: u32) -> u32 {
@@ -191,15 +201,11 @@ mod tests {
         assert!(status.success());
     }
 
-    /// The render server and a context's worker: Venus's capset, a fence the worker retires
-    /// across processes, and the fences of a worker that dies. A fence a stopped worker holds
-    /// retires within a second of the worker's death, and one created after it retires or is
-    /// refused: no request waits for a dead worker.
+    /// Requests wait for a fence across the processes, and none waits for a dead worker: what a stopped one holds
+    /// is let go of within a second of its death, and what comes after it at once.
     #[test]
     fn a_dead_workers_fences_retire() {
-        let (sender, fences) = mpsc::channel();
-        let mut venus = Venus::new(move |fence: Fence| sender.send(fence).unwrap()).unwrap();
-
+        let mut venus = Venus::new().unwrap();
         assert_eq!(venus.capsets(), 1);
         let (id, version, size) = venus.capset_info(0).unwrap();
         assert_eq!(id, RUTABAGA_CAPSET_VENUS);
@@ -209,26 +215,26 @@ mod tests {
             ctx_id: 1,
             ring_idx: 0,
         };
-        let fence = |fence_id| Fence { ring, fence_id };
-        let retired = |within| {
-            fences
-                .recv_timeout(Duration::from_millis(within))
-                .map(|fence| (fence.ring, fence.fence_id))
+        let (sender, answers) = mpsc::channel();
+        let mut fence = |venus: &mut Venus, fence_id| {
+            let sender = sender.clone();
+            let answer = Answer::new(move |_| sender.send(fence_id).unwrap());
+            venus.create_fence(Fence { ring, fence_id }, answer).is_ok()
         };
+        let answered = |within| answers.recv_timeout(Duration::from_millis(within));
         venus.create_context(ring.ctx_id, id, "test").unwrap();
         let worker = child(child(std::process::id()));
 
-        venus.create_fence(fence(7)).unwrap();
-        assert_eq!(retired(10_000), Ok((ring, 7)));
+        assert!(fence(&mut venus, 7));
+        assert_eq!(answered(10_000), Ok(7));
 
         signal("-STOP", worker);
-        venus.create_fence(fence(8)).unwrap();
-        assert!(retired(300).is_err());
+        assert!(fence(&mut venus, 8));
+        assert!(answered(300).is_err());
         signal("-KILL", worker);
-        assert_eq!(retired(1000), Ok((ring, 8)));
+        assert_eq!(answered(1000), Ok(8));
 
-        if venus.create_fence(fence(9)).is_ok() {
-            assert_eq!(retired(1000), Ok((ring, 9)));
-        }
+        fence(&mut venus, 9);
+        assert_eq!(answered(1000), Ok(9));
     }
 }

@@ -27,7 +27,7 @@ use hypervisor_core::display::{Event, Refresh};
 use hypervisor_core::input::{Keyboard, Output};
 use hypervisor_core::log;
 use hypervisor_core::protocol::{Device, InputEvent};
-use hypervisor_devices::gpu::{Cursor, Display, Frame};
+use hypervisor_devices::gpu::{Answer, Cursor, Display, Frame};
 use hypervisor_devices::virtio_gpu::MAX_SCANOUTS;
 use objc2::MainThreadMarker;
 use objc2_quartz_core::CACurrentMediaTime;
@@ -43,8 +43,8 @@ pub struct Screens(Arc<Shared>);
 struct Shared {
     /// The guest's name.
     guest: String,
-    /// Each scanout's display, by index.
-    slots: [Mutex<Slot>; MAX_SCANOUTS],
+    /// Each scanout's display while it is open, by index.
+    slots: [Mutex<Option<Arc<Screen>>>; MAX_SCANOUTS],
     /// `HYPERVISOR_TEST_SCREEN`'s offscreen mode: a display opens without a window, in it.
     offscreen: Option<OffscreenMode>,
     /// Whether this is a scratch app ([`crate::scratch`]): its windows open without activating
@@ -61,17 +61,6 @@ struct Shared {
 
 /// Called with a display's index and its new mode, `None` when it closes.
 type Changed = Box<dyn Fn(usize, Option<Display>) + Send>;
-
-/// A scanout's display.
-#[derive(Default)]
-struct Slot {
-    /// The display while it is open.
-    screen: Option<Arc<Screen>>,
-    /// The frames staged on the scanout so far, over every time it was open: a display opened
-    /// again numbers its frames on from here, so a flush staged before it closed waits for none
-    /// of the new display's frames.
-    staged: u64,
-}
 
 /// Why a display did not open.
 #[derive(Debug, thiserror::Error)]
@@ -135,7 +124,7 @@ impl Screens {
 
     /// Display `index` while it is open.
     fn screen(&self, index: usize) -> Option<Arc<Screen>> {
-        self.0.slots.get(index)?.lock().unwrap().screen.clone()
+        self.0.slots.get(index)?.lock().unwrap().clone()
     }
 
     /// The open displays, each with its index.
@@ -248,18 +237,14 @@ impl Screens {
         let index = (0..MAX_SCANOUTS)
             .find(|&index| self.screen(index).is_none())
             .ok_or(Unopened::Full)?;
-        let staged = self.0.slots[index].lock().unwrap().staged;
         let (presenter, mode) = match self.0.offscreen {
             Some(mode) => {
                 let target = Target::Offscreen {
                     refresh: mode.refresh,
                 };
-                (
-                    Presenter::new(index, target, staged),
-                    offscreen_display(mode),
-                )
+                (Presenter::new(index, target), offscreen_display(mode))
             }
-            None => window::open(mtm, self, index, staged).ok_or(Unopened::NoScreen)?,
+            None => window::open(mtm, self, index).ok_or(Unopened::NoScreen)?,
         };
         let screen = Screen {
             presenter,
@@ -267,7 +252,7 @@ impl Screens {
             moved: Mutex::new(None),
             refresh: Mutex::default(),
         };
-        self.0.slots[index].lock().unwrap().screen = Some(Arc::new(screen));
+        *self.0.slots[index].lock().unwrap() = Some(Arc::new(screen));
         log!(
             "display {index} opened, {}x{} pixels, {}x{} mm at {} Hz",
             mode.pixels.0,
@@ -289,14 +274,10 @@ impl Screens {
     /// Display `index` is closed: its presenter ends, answering every flush it holds, and the
     /// guest sees its connector unplugged. Its window, if it has one, is closing.
     fn closed(&self, mtm: MainThreadMarker, index: usize) {
-        {
-            let mut slot = self.0.slots[index].lock().unwrap();
-            let Some(screen) = slot.screen.take() else {
-                return;
-            };
-            // No frame is staged on the display after this: `present` stages under the lock.
-            slot.staged = screen.presenter.end();
-        }
+        let Some(screen) = self.0.slots[index].lock().unwrap().take() else {
+            return;
+        };
+        screen.presenter.end();
         window::closed(mtm, index);
         log!("display {index} closed");
         self.notify(index, None);
@@ -344,34 +325,19 @@ impl Screens {
         }
     }
 
-    /// Stages `frame` for display `index`'s next refresh and returns its number. It never waits:
-    /// [`after`](Self::after) holds each flush's answer until its frame is copied. A frame that
-    /// cannot be shown, or of a display that is off, is number 0, which waits for nothing.
-    pub fn present(&self, index: usize, frame: Frame<'_, FrameBuffer>) -> u64 {
-        let Some(slot) = self.0.slots.get(index) else {
-            return 0;
-        };
-        let slot = slot.lock().unwrap();
-        let Some(screen) = &slot.screen else {
-            return 0;
-        };
-        self.active(index, screen);
-        screen.presenter.stage(frame)
-    }
-
-    /// Calls `then` once display `index` has copied frame `number`, or a later one, and if
-    /// `paced` at the display's first refresh after that, one period of its mode at most: at
-    /// once if the display is off.
-    pub fn after(
+    /// Stages `frame` for display `index`'s next refresh; it never waits. `answer` is dropped once the frame
+    /// or a later one is copied, and if `paced` at the display's first refresh after that, one period of its
+    /// mode at most: at once if the display is off.
+    pub(crate) fn present(
         &self,
         index: usize,
-        number: u64,
+        frame: Frame<'_, FrameBuffer>,
         paced: bool,
-        then: impl FnOnce() + Send + 'static,
+        answer: Answer,
     ) {
-        match self.screen(index) {
-            Some(screen) => screen.presenter.after(number, paced, then),
-            None => then(),
+        if let Some(screen) = self.screen(index) {
+            self.active(index, &screen);
+            screen.presenter.stage(frame, paced, answer);
         }
     }
 
