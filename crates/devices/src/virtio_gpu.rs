@@ -6,11 +6,8 @@
 
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-pub const DEVICE_ID: u16 = 16;
-
 pub const F_VIRGL: u32 = 0;
 pub const F_EDID: u32 = 1;
-pub const F_RESOURCE_UUID: u32 = 2;
 pub const F_RESOURCE_BLOB: u32 = 3;
 pub const F_CONTEXT_INIT: u32 = 4;
 /// `config.blob_alignment` holds the alignment of blob sizes and mapping offsets (Linux 7.2).
@@ -21,14 +18,6 @@ pub const F_BLOB_ALIGNMENT: u32 = 5;
 /// of the device-specific ones below the transport's (virtio 1.3 §6), which the guest module's
 /// kernel patch accepts.
 pub const F_FLUSH_REFRESH: u32 = 23;
-
-/// The device-specific feature bits (virtio 1.3 §6: 0 to 23).
-pub const DEVICE_FEATURES: u64 = (1 << 24) - 1;
-
-/// Whether a driver that accepted `features` is Linux's. The firmware's accepts no device feature.
-pub fn kernel(features: u64) -> bool {
-    features & DEVICE_FEATURES != 0
-}
 
 /// The shared memory region that holds mapped blob resources.
 pub const SHM_ID_HOST_VISIBLE: u8 = 1;
@@ -45,16 +34,12 @@ pub const CMD_RESOURCE_DETACH_BACKING: u32 = 0x0107;
 pub const CMD_GET_CAPSET_INFO: u32 = 0x0108;
 pub const CMD_GET_CAPSET: u32 = 0x0109;
 pub const CMD_GET_EDID: u32 = 0x010a;
-pub const CMD_RESOURCE_ASSIGN_UUID: u32 = 0x010b;
 pub const CMD_RESOURCE_CREATE_BLOB: u32 = 0x010c;
 pub const CMD_SET_SCANOUT_BLOB: u32 = 0x010d;
 pub const CMD_CTX_CREATE: u32 = 0x0200;
 pub const CMD_CTX_DESTROY: u32 = 0x0201;
 pub const CMD_CTX_ATTACH_RESOURCE: u32 = 0x0202;
 pub const CMD_CTX_DETACH_RESOURCE: u32 = 0x0203;
-pub const CMD_RESOURCE_CREATE_3D: u32 = 0x0204;
-pub const CMD_TRANSFER_TO_HOST_3D: u32 = 0x0205;
-pub const CMD_TRANSFER_FROM_HOST_3D: u32 = 0x0206;
 pub const CMD_SUBMIT_3D: u32 = 0x0207;
 pub const CMD_RESOURCE_MAP_BLOB: u32 = 0x0208;
 pub const CMD_RESOURCE_UNMAP_BLOB: u32 = 0x0209;
@@ -87,12 +72,6 @@ pub const MAP_CACHE_MASK: u32 = 0x0f;
 
 pub const FORMAT_B8G8R8A8_UNORM: u32 = 1;
 pub const FORMAT_B8G8R8X8_UNORM: u32 = 2;
-pub const FORMAT_A8R8G8B8_UNORM: u32 = 3;
-pub const FORMAT_X8R8G8B8_UNORM: u32 = 4;
-pub const FORMAT_R8G8B8A8_UNORM: u32 = 67;
-pub const FORMAT_X8B8G8R8_UNORM: u32 = 68;
-pub const FORMAT_A8B8G8R8_UNORM: u32 = 121;
-pub const FORMAT_R8G8B8X8_UNORM: u32 = 134;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, FromBytes, IntoBytes, Immutable, KnownLayout)]
@@ -139,7 +118,7 @@ pub struct resource_create_2d {
 }
 
 /// The body of `RESOURCE_UNREF`, `RESOURCE_DETACH_BACKING`, `CTX_ATTACH_RESOURCE`,
-/// `CTX_DETACH_RESOURCE`, `RESOURCE_ASSIGN_UUID` and `RESOURCE_UNMAP_BLOB`.
+/// `CTX_DETACH_RESOURCE` and `RESOURCE_UNMAP_BLOB`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct resource_id {
@@ -244,45 +223,6 @@ pub struct ctx_create {
 pub struct cmd_submit {
     pub size: u32,
     pub num_in_fences: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
-pub struct resource_create_3d {
-    pub resource_id: u32,
-    pub target: u32,
-    pub format: u32,
-    pub bind: u32,
-    pub width: u32,
-    pub height: u32,
-    pub depth: u32,
-    pub array_size: u32,
-    pub last_level: u32,
-    pub nr_samples: u32,
-    pub flags: u32,
-    pub padding: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
-pub struct box_3d {
-    pub x: u32,
-    pub y: u32,
-    pub z: u32,
-    pub w: u32,
-    pub h: u32,
-    pub d: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
-pub struct transfer_host_3d {
-    pub b: box_3d,
-    pub offset: u64,
-    pub resource_id: u32,
-    pub level: u32,
-    pub stride: u32,
-    pub layer_stride: u32,
 }
 
 #[repr(C)]

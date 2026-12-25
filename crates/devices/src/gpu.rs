@@ -17,6 +17,7 @@ mod answer;
 mod fences;
 #[cfg(feature = "gpu")]
 mod venus;
+pub use crate::virtio_gpu::{MAX_SCANOUTS, SHM_ID_HOST_VISIBLE};
 pub use answer::Answer;
 
 #[cfg(feature = "gpu")]
@@ -119,7 +120,7 @@ pub trait GuestMemory {
 }
 
 /// The longest side of a 2D resource: Linux's virtio-gpu offers no mode beyond it.
-pub const SIDE_MAX: u32 = 8192;
+const SIDE_MAX: u32 = 8192;
 
 /// The bytes of a 2D resource's pixels; `None` for a size no scanout or cursor has.
 fn image_size(width: u32, height: u32) -> Option<usize> {
@@ -336,16 +337,12 @@ pub struct Gpu<R, H: Host> {
     guest: String,
     /// The display plugged into each scanout, by its mode; `None` where none is.
     displays: [Option<Display>; MAX_SCANOUTS],
-    /// The events the configuration space reports (`events_read`) until the driver clears them.
-    events: u32,
     images: HashMap<u32, Image<H::Pixels>>,
     blobs: HashMap<u32, Blob<H::Pixels>>,
     /// The renderer's contexts.
     contexts: BTreeSet<u32>,
     /// What the guest set each scanout to show.
     scanouts: [Option<Scanout>; MAX_SCANOUTS],
-    /// Whether the driver accepted `F_FLUSH_REFRESH`: its fenced flushes are paced.
-    paced: bool,
     /// The features the driver accepted, 0 before it has and after a reset.
     features: u64,
     /// Whether the guest's kernel has let go of the device.
@@ -354,6 +351,22 @@ pub struct Gpu<R, H: Host> {
 
 /// The host's page size: the alignment of blob sizes and offsets in the host-visible region.
 const PAGE: u64 = 16 << 10;
+
+/// The device's virtio id.
+pub const DEVICE_ID: u16 = 16;
+
+/// The feature bits that the device offers.
+pub const FEATURES: u32 = 1 << F_VIRGL
+    | 1 << F_EDID
+    | 1 << F_RESOURCE_BLOB
+    | 1 << F_CONTEXT_INIT
+    | 1 << F_BLOB_ALIGNMENT
+    | 1 << F_FLUSH_REFRESH;
+
+/// Whether a driver that accepted `features` is Linux's. The firmware's accepts none of the device's.
+fn kernel(features: u64) -> bool {
+    features & u64::from(FEATURES) != 0
+}
 
 /// The host-visible region's size: the guest's mapped Vulkan memory at once.
 pub const REGION: u64 = 8 << 30;
@@ -370,12 +383,10 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
             host,
             guest: guest.to_owned(),
             displays: [None; MAX_SCANOUTS],
-            events: 0,
             scanouts: [None; MAX_SCANOUTS],
             images: HashMap::new(),
             blobs: HashMap::new(),
             contexts: BTreeSet::new(),
-            paced: false,
             features: 0,
             left: false,
         }
@@ -384,17 +395,17 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
     /// The driver accepted `features`. Returns whether the guest restarts: its firmware takes the
     /// device that its kernel had.
     pub fn negotiated(&mut self, features: u64) -> bool {
-        self.paced = features & 1 << F_FLUSH_REFRESH != 0;
         self.features = features;
-        std::mem::take(&mut self.left) && !crate::virtio_gpu::kernel(features)
+        let at = if self.paced() { "refresh" } else { "copy" };
+        log!("gpu: the driver accepted features {features:#x}, flushes answered at the {at}");
+        std::mem::take(&mut self.left) && !kernel(features)
     }
 
     /// The driver reset the device: every context and resource is destroyed and no scanout shows
     /// one, as before the driver's first request, and no feature is negotiated. `done` is held until
     /// nothing is mapped in the host-visible region.
     pub fn reset(&mut self, done: Answer) {
-        self.paced = false;
-        self.left |= crate::virtio_gpu::kernel(std::mem::take(&mut self.features));
+        self.left |= kernel(std::mem::take(&mut self.features));
         for ctx_id in std::mem::take(&mut self.contexts) {
             let _ = self.renderer.destroy_context(ctx_id);
         }
@@ -419,19 +430,18 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
     /// (`VIRTIO_GPU_EVENT_DISPLAY`); `None` when `index` is no scanout.
     pub fn display(&mut self, index: usize, display: Option<Display>) -> Option<Vec<u8>> {
         *self.displays.get_mut(index)? = display;
-        self.events |= EVENT_DISPLAY;
         Some(self.config())
     }
 
-    /// The driver wrote `events` to `events_clear`: they are no longer reported.
-    pub fn clear(&mut self, events: u32) {
-        self.events &= !events;
+    /// Whether the driver accepted `F_FLUSH_REFRESH`: its fenced flushes are paced.
+    fn paced(&self) -> bool {
+        self.features & 1 << F_FLUSH_REFRESH != 0
     }
 
-    /// The configuration space's bytes.
+    /// The configuration space's bytes. Displays are all that changes in it, so it always reports their event.
     pub fn config(&self) -> Vec<u8> {
         config {
-            events_read: self.events,
+            events_read: EVENT_DISPLAY,
             num_scanouts: MAX_SCANOUTS as u32,
             num_capsets: self.renderer.capsets(),
             blob_alignment: PAGE as u32,
@@ -628,7 +638,7 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
             }
             CMD_RESOURCE_FLUSH => {
                 let (c, _) = parse::<resource_flush>(body)?;
-                let paced = self.paced && hdr.flags & FLAG_FENCE != 0;
+                let paced = self.paced() && hdr.flags & FLAG_FENCE != 0;
                 for (index, scanout) in self.scanouts.iter().enumerate() {
                     if let Some(Scanout {
                         resource_id,
@@ -1216,10 +1226,9 @@ mod tests {
         )
     }
 
-    /// What the driver reads of the displays: `events_read`, then of each scanout that is enabled its index, its
+    /// What the driver reads of the displays: of each scanout that is enabled its index, its
     /// size from `GET_DISPLAY_INFO`, and its EDID's name, serial number and size from `GET_EDID`.
-    fn read(gpu: &mut Device, config: &[u8]) -> (u32, Vec<Read>) {
-        let events = super::config::read_from_bytes(config).unwrap().events_read;
+    fn read(gpu: &mut Device) -> Vec<Read> {
         let info = ask(gpu, CMD_GET_DISPLAY_INFO, &[]);
         let info = resp_display_info::read_from_bytes(&info).unwrap();
         let displays = (0..MAX_SCANOUTS).filter_map(|scanout| {
@@ -1243,7 +1252,7 @@ mod tests {
                 (scanout, (mode.r.width, mode.r.height), edid)
             })
         });
-        (events, displays.collect())
+        displays.collect()
     }
 
     type Read = (usize, (u32, u32), (String, String, (u32, u32)));
@@ -1252,8 +1261,7 @@ mod tests {
     fn a_driver_sees_a_display_plugged_in_its_mode_changed_and_unplugged() {
         let (mut gpu, _) = device();
         let on = |pixels| vec![(3, pixels, ("dev 3".to_owned(), "3".to_owned(), pixels))];
-        let config = gpu.config();
-        assert_eq!(read(&mut gpu, &config), (0, vec![]));
+        assert_eq!(read(&mut gpu), []);
         let large = Display {
             pixels: (3600, 2338),
             millimetres: (360, 234),
@@ -1265,11 +1273,9 @@ mod tests {
             (None, vec![]),
         ] {
             let config = gpu.display(3, display).unwrap();
-            assert_eq!(read(&mut gpu, &config), (EVENT_DISPLAY, seen));
-            // The driver writes the event to `events_clear` once it has read the displays.
-            gpu.clear(EVENT_DISPLAY);
-            let config = gpu.config();
-            assert_eq!(read(&mut gpu, &config).0, 0);
+            let config = super::config::read_from_bytes(&config).unwrap();
+            assert_eq!(config.events_read, EVENT_DISPLAY);
+            assert_eq!(read(&mut gpu), seen);
         }
         assert_eq!(gpu.display(MAX_SCANOUTS, Some(SMALL)), None);
     }
@@ -1357,14 +1363,7 @@ mod tests {
             "wider than a mode"
         );
         assert!(!shows((1 << 30, 1), 0, 0, X8, 1 << 30));
-        for format in [
-            FORMAT_A8R8G8B8_UNORM,
-            FORMAT_X8R8G8B8_UNORM,
-            FORMAT_R8G8B8A8_UNORM,
-            FORMAT_X8B8G8R8_UNORM,
-            FORMAT_A8B8G8R8_UNORM,
-            FORMAT_R8G8B8X8_UNORM,
-        ] {
+        for format in (0..256).filter(|format| ![X8, FORMAT_B8G8R8A8_UNORM].contains(format)) {
             assert!(!shows((2, 2), 8, 0, format, 16), "format {format}");
         }
     }
@@ -1516,7 +1515,8 @@ mod tests {
         CMD_RESOURCE_MAP_BLOB,
         CMD_RESOURCE_UNMAP_BLOB,
         CMD_UPDATE_CURSOR,
-        CMD_RESOURCE_CREATE_3D,
+        // One that the device doesn't have.
+        0x0204,
     ];
 
     /// A word of a request: often a small one, which names what an earlier request made.

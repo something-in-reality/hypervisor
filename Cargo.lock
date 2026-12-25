@@ -435,7 +435,6 @@ dependencies = [
  "magma-gpu",
  "proptest",
  "rutabaga_gfx",
- "thiserror 2.0.21",
  "zerocopy",
 ]
 

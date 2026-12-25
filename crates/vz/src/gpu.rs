@@ -19,8 +19,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use hypervisor_devices::gpu::{self, Answer, Cursor, Display, Frame, Host, Placed, REGION, Venus};
-use hypervisor_devices::virtio_gpu;
+use hypervisor_devices::gpu::{self, Answer, Cursor, Display, Frame, Host, Placed, Venus};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, Message, define_class, msg_send};
@@ -364,18 +363,11 @@ impl GpuDevice {
     fn configuration(&self) -> Retained<VZCustomVirtioDeviceConfiguration> {
         let ivars = self.ivars();
         let configuration = VZCustomVirtioDeviceConfiguration::new();
-        configuration.setDeviceID(virtio_gpu::DEVICE_ID);
+        configuration.setDeviceID(gpu::DEVICE_ID);
         configuration.setPCIClassID(0x03);
         configuration.setPCISubclassID(0x80);
         configuration.setVirtioQueueCount(2);
-        configuration.optionalFeatures().setSubset0(
-            1 << virtio_gpu::F_VIRGL
-                | 1 << virtio_gpu::F_EDID
-                | 1 << virtio_gpu::F_RESOURCE_BLOB
-                | 1 << virtio_gpu::F_CONTEXT_INIT
-                | 1 << virtio_gpu::F_BLOB_ALIGNMENT
-                | 1 << virtio_gpu::F_FLUSH_REFRESH,
-        );
+        configuration.optionalFeatures().setSubset0(gpu::FEATURES);
         let specific = VZVirtioDeviceSpecificConfiguration::initWithConfigurationData(
             VZVirtioDeviceSpecificConfiguration::alloc(),
             &NSData::with_bytes(&ivars.config),
@@ -383,8 +375,8 @@ impl GpuDevice {
         configuration.setDeviceSpecificConfiguration(Some(&specific));
         let region = VZVirtioSharedMemoryRegionConfiguration::initWithRegionID_size(
             VZVirtioSharedMemoryRegionConfiguration::alloc(),
-            virtio_gpu::SHM_ID_HOST_VISIBLE,
-            REGION,
+            gpu::SHM_ID_HOST_VISIBLE,
+            gpu::REGION,
         );
         configuration.setSharedMemoryRegions(&NSArray::from_retained_slice(&[region]));
         let provider = VZCustomVirtioDeviceDelegateProvider::initWithDeviceQueue_delegate(
@@ -432,14 +424,6 @@ fn render(
                 }
             }
             Job::Features(features) => {
-                log!(
-                    "gpu: the driver accepted features {features:#x}, flushes {}",
-                    if features & 1 << virtio_gpu::F_FLUSH_REFRESH != 0 {
-                        "answered at the display's refresh"
-                    } else {
-                        "answered at the copy"
-                    }
-                );
                 if gpu.negotiated(features) {
                     restarted();
                 }

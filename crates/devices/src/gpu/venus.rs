@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 
 use super::fences::Fences;
 use super::{Answer, CreateBlob, Fence, Mapped, Refused, Region, Renderer, Ring};
-use crate::Error;
 use crate::virtio_gpu::{FLAG_FENCE, FLAG_INFO_RING_IDX};
 use hypervisor_core::log;
 
@@ -22,7 +21,7 @@ pub struct Venus {
 }
 
 impl Venus {
-    pub fn new() -> Result<Venus, Error> {
+    pub fn new() -> Result<Venus, RutabagaError> {
         let fences = Arc::<Mutex<Fences<Answer>>>::default();
         let signalled = Arc::clone(&fences);
         let handler = RutabagaFenceHandler::new(move |fence: RutabagaFence| {
@@ -41,7 +40,6 @@ impl Venus {
             .set_use_render_server(true)
             .build()
             .map(|renderer| Venus { renderer, fences })
-            .map_err(|error| Error::Gpu(format!("rutabaga: {error}")))
     }
 }
 

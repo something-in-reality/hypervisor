@@ -27,8 +27,7 @@ use hypervisor_core::display::{Event, Refresh};
 use hypervisor_core::input::{Keyboard, Output};
 use hypervisor_core::log;
 use hypervisor_core::protocol::{Device, InputEvent};
-use hypervisor_devices::gpu::{Answer, Cursor, Display, Frame};
-use hypervisor_devices::virtio_gpu::MAX_SCANOUTS;
+use hypervisor_devices::gpu::{Answer, Cursor, Display, Frame, MAX_SCANOUTS};
 use objc2::MainThreadMarker;
 use objc2_quartz_core::CACurrentMediaTime;
 
