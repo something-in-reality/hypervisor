@@ -33,7 +33,7 @@ use objc2_quartz_core::CACurrentMediaTime;
 
 pub(crate) use input::monitor_keys;
 pub use presenter::FrameBuffer;
-use presenter::{Presenter, Target};
+use presenter::{Destination, Presenter};
 
 /// The guest's displays as the Mac shows them, which the GPU device presents into.
 #[derive(Clone)]
@@ -227,10 +227,9 @@ impl Screens {
             .ok_or(Unopened::Full)?;
         let (presenter, mode) = match self.0.offscreen {
             Some(mode) => {
-                let target = Target::Offscreen {
-                    refresh: mode.refresh,
-                };
-                (Presenter::new(index, target), offscreen_display(mode))
+                let destination = Destination::offscreen(mode.refresh);
+                let presenter = Presenter::new(index, destination, mode.refresh);
+                (presenter, offscreen_display(mode))
             }
             None => window::open(mtm, self, index).ok_or(Unopened::NoScreen)?,
         };

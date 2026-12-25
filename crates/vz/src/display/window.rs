@@ -20,7 +20,7 @@ use objc2_foundation::{NSNotification, NSNumber, NSObject, NSObjectProtocol, NSS
 
 use super::Screens;
 use super::input::InputView;
-use super::presenter::{Presenter, Target};
+use super::presenter::{Destination, Presenter};
 
 const STYLE: NSWindowStyleMask = NSWindowStyleMask::Titled
     .union(NSWindowStyleMask::Closable)
@@ -57,10 +57,11 @@ fn placed_on(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
     NSScreen::mainScreen(mtm).or_else(|| NSScreen::screens(mtm).firstObject())
 }
 
-/// Makes display `index`'s window, its view showing a new presenter's layer, as macOS places a document window: its content two thirds of the visible
-/// frame of its screen, centred, and each further window cascaded from the last. Returns the
-/// presenter and the display's mode, or `None` if the Mac has no screen; the window is not shown until
-/// [`show`].
+/// Makes display `index`'s window, whose view shows a new presenter's layer. Returns the presenter and the display's
+/// mode, or `None` if the Mac has no screen.
+///
+/// The window is placed as macOS places a document's: its content is two thirds of its screen's visible frame,
+/// centred, and each further window is cascaded from the last. It is not shown until [`show`].
 pub(super) fn open(
     mtm: MainThreadMarker,
     screens: &Screens,
@@ -107,13 +108,11 @@ pub(super) fn open(
     });
     CASCADE.set(Some(window.cascadeTopLeftFromPoint(from)));
 
-    let target = Target::Layer {
-        scale: window.backingScaleFactor(),
-        refresh: window
-            .screen()
-            .map_or(60, |screen| screen.maximumFramesPerSecond().max(1) as u32),
-    };
-    let presenter = Presenter::new(index, target);
+    let destination = Destination::layer(window.backingScaleFactor());
+    let refresh = window
+        .screen()
+        .map_or(60, |screen| screen.maximumFramesPerSecond().max(1) as u32);
+    let presenter = Presenter::new(index, destination, refresh);
     let view = InputView::new(mtm, screens.clone(), index);
     view.setWantsLayer(true);
     view.setLayer(presenter.layer().map(|layer| &**layer));

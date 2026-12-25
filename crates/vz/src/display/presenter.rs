@@ -102,18 +102,53 @@ struct Staged {
 }
 
 /// Where a presenter copies frames.
-pub(super) enum Target {
-    /// A window's layer of `scale` pixels to a point, shown at its display's refresh, `refresh`
-    /// times a second.
-    Layer { scale: f64, refresh: u32 },
-    /// Textures no screen shows, refreshed `refresh` times a second (`offscreen`).
-    Offscreen { refresh: u32 },
+pub(super) enum Destination {
+    /// A window's layer, which its screen shows.
+    Layer(Retained<CAMetalLayer>),
+    /// Textures that no screen shows.
+    Offscreen(Offscreen),
 }
 
-/// A presenter's target as it is made.
-enum Destination {
-    Layer(Retained<CAMetalLayer>),
-    Offscreen(Offscreen),
+impl Destination {
+    /// A layer for a window with `scale` pixels to a point.
+    pub(super) fn layer(scale: f64) -> Destination {
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&device()));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        // The guest's picture is sRGB, which macOS matches to the panel's colours.
+        let srgb = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) };
+        layer.setColorspace(srgb.as_deref());
+        layer.setFramebufferOnly(false);
+        layer.setMaximumDrawableCount(DRAWABLES);
+        layer.setOpaque(true);
+        layer.setContentsScale(scale);
+        Destination::Layer(layer)
+    }
+
+    /// Textures that are refreshed `refresh` times a second.
+    pub(super) fn offscreen(refresh: u32) -> Destination {
+        Destination::Offscreen(Offscreen::new(device(), refresh))
+    }
+}
+
+/// The Mac's GPU.
+fn device() -> Retained<ProtocolObject<dyn MTLDevice>> {
+    MTLCreateSystemDefaultDevice().expect("a Metal device")
+}
+
+/// The text over the bottom left corner of `layer`.
+fn overlay(layer: &CAMetalLayer) -> Retained<CATextLayer> {
+    let text = CATextLayer::new();
+    text.setFrame(CGRect::new(
+        CGPoint::new(0.0, 0.0),
+        CGSize::new(460.0, 58.0),
+    ));
+    text.setContentsScale(layer.contentsScale());
+    text.setFontSize(14.0);
+    text.setForegroundColor(Some(&CGColor::new_srgb(1.0, 1.0, 1.0, 1.0)));
+    text.setBackgroundColor(Some(&CGColor::new_srgb(0.0, 0.0, 0.0, 0.7)));
+    layer.addSublayer(&text);
+    text
 }
 
 /// What a frame is copied into: a layer's drawable, or an offscreen texture.
@@ -157,69 +192,29 @@ unsafe impl Send for Presenter {}
 unsafe impl Sync for Presenter {}
 
 impl Presenter {
-    /// A presenter for display `index` into `target`, and its threads.
-    pub(super) fn new(index: usize, target: Target) -> Arc<Self> {
-        let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
-        let queue = device.newCommandQueue().expect("a Metal command queue");
-        let (scale, refresh) = match target {
-            Target::Layer { scale, refresh } => (scale, refresh),
-            Target::Offscreen { refresh } => {
-                return Self::start(Self {
-                    index,
-                    destination: Destination::Offscreen(Offscreen::new(device, refresh)),
-                    queue,
-                    mailbox: Mutex::new(Mailbox::new(Clock::new(refresh))),
-                    staged: Condvar::new(),
-                    due: Condvar::new(),
-                    frames: Mutex::default(),
-                    overlay: None,
-                });
+    /// The presenter of display `index`, which is refreshed `refresh` times a second, and its threads: one copies
+    /// the frames, and a time-constraint one, which macOS wakes on time, gives the paced answers.
+    pub(super) fn new(index: usize, destination: Destination, refresh: u32) -> Arc<Self> {
+        let overlay = match &destination {
+            Destination::Layer(layer) if std::env::var_os("HYPERVISOR_OVERLAY").is_some() => {
+                Some(overlay(layer))
             }
+            _ => None,
         };
-        let layer = CAMetalLayer::new();
-        layer.setDevice(Some(&device));
-        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        // The guest's picture is sRGB, which macOS matches to the panel's colours.
-        let srgb = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) };
-        layer.setColorspace(srgb.as_deref());
-        layer.setFramebufferOnly(false);
-        layer.setMaximumDrawableCount(DRAWABLES);
-        layer.setOpaque(true);
-        layer.setContentsScale(scale);
-        let overlay = std::env::var_os("HYPERVISOR_OVERLAY").map(|_| {
-            let text = CATextLayer::new();
-            text.setFrame(CGRect::new(
-                CGPoint::new(0.0, 0.0),
-                CGSize::new(460.0, 58.0),
-            ));
-            text.setContentsScale(scale);
-            text.setFontSize(14.0);
-            text.setForegroundColor(Some(&CGColor::new_srgb(1.0, 1.0, 1.0, 1.0)));
-            text.setBackgroundColor(Some(&CGColor::new_srgb(0.0, 0.0, 0.0, 0.7)));
-            layer.addSublayer(&text);
-            text
-        });
         let frames = match overlay {
             Some(_) => Frames::every(1.0),
             None => Frames::default(),
         };
-        Self::start(Self {
+        let presenter = Arc::new(Self {
             index,
-            destination: Destination::Layer(layer),
-            queue,
+            destination,
+            queue: device().newCommandQueue().expect("a Metal command queue"),
             mailbox: Mutex::new(Mailbox::new(Clock::new(refresh))),
             staged: Condvar::new(),
             due: Condvar::new(),
             frames: Mutex::new(frames),
             overlay,
-        })
-    }
-
-    /// Starts `presenter`'s thread, and the thread that gives its paced answers at their
-    /// refreshes: a time-constraint one, which macOS wakes on time.
-    fn start(presenter: Self) -> Arc<Self> {
-        let index = presenter.index;
-        let presenter = Arc::new(presenter);
+        });
         let thread = Arc::clone(&presenter);
         crate::qos::interactive(&format!("hypervisor-display-{index}"), move || thread.run())
             .expect("a presenter thread");
