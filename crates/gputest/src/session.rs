@@ -323,10 +323,12 @@ impl Guest {
         const REQUEST: &[u8] = b"\"input\"\n";
         let encode = |tick: Vec<InputEvent>| tick.iter().flat_map(InputEvent::encode).collect();
         let ticks: Vec<Vec<u8>> = ticks.into_iter().map(encode).collect();
-        // `locket run` may keep the end of its input from the program, so `dd` counts the bytes.
+        // `locket run` may keep the end of its input from the program, so `dd` counts the bytes. macOS may not wake a
+        // `read` when the other side only shuts down its writing side, as `nc` does at the end of its input, but does
+        // when it closes: `nc` closes once nothing has come or gone for 5 s.
         let length = REQUEST.len() + ticks.iter().map(Vec::len).sum::<usize>();
         let shell = format!(
-            "/bin/dd bs=1 count={length} 2>/dev/null | /usr/bin/nc -U {MAC}/home/gputest/control.sock"
+            "/bin/dd bs=1 count={length} 2>/dev/null | /usr/bin/nc -w 5 -U {MAC}/home/gputest/control.sock"
         );
         feed("locket", &["run", "laptop", &shell], |app| {
             app.write_all(REQUEST)?;
