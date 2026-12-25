@@ -542,10 +542,7 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
             }
             CMD_RESOURCE_CREATE_2D => {
                 let (c, _) = parse::<resource_create_2d>(body)?;
-                if c.resource_id == 0 || self.images.contains_key(&c.resource_id) {
-                    log!("gpu: 2D resource {} is not new", c.resource_id);
-                    return Err(RESP_ERR_INVALID_RESOURCE_ID);
-                }
+                self.is_new(c.resource_id)?;
                 let size = image_size(c.width, c.height).ok_or(RESP_ERR_INVALID_PARAMETER)?;
                 let held: usize = self.images.values().map(|image| image.pixels.len()).sum();
                 if held + size > IMAGES {
@@ -735,6 +732,7 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
             }
             CMD_RESOURCE_CREATE_BLOB => {
                 let (c, rest) = parse::<resource_create_blob>(body)?;
+                self.is_new(c.resource_id)?;
                 let entries = entries(rest, c.nr_entries)?;
                 let iovecs = match c.blob_mem {
                     BLOB_MEM_GUEST | BLOB_MEM_HOST3D_GUEST => Some(iovecs(&entries, memory)?),
@@ -834,6 +832,15 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
             }
             _ => Err(RESP_ERR_UNSPEC),
         }
+    }
+
+    /// Refuses an id that no new resource may have.
+    fn is_new(&self, resource_id: u32) -> Result<(), u32> {
+        let taken = |id| self.images.contains_key(&id) || self.blobs.contains_key(&id);
+        if resource_id == 0 || taken(resource_id) {
+            return Err(RESP_ERR_INVALID_RESOURCE_ID);
+        }
+        Ok(())
     }
 
     /// The cursor image in the 2D resource `resource_id`.
@@ -1058,7 +1065,7 @@ mod tests {
             Some(vec![0; len])
         }
         fn host(_: Mapped, len: usize) -> Option<Self> {
-            Some(vec![0; len])
+            (len <= IMAGES).then(|| vec![0; len])
         }
     }
 
@@ -1402,11 +1409,10 @@ mod tests {
             blob_id: 7,
             size: 16,
         };
-        assert_eq!(
-            type_of(&ask(gpu, CMD_RESOURCE_CREATE_BLOB, create.as_bytes())),
-            RESP_OK_NODATA
-        );
-        map(gpu, resource_id, at)
+        match type_of(&ask(gpu, CMD_RESOURCE_CREATE_BLOB, create.as_bytes())) {
+            RESP_OK_NODATA => map(gpu, resource_id, at),
+            refused => refused,
+        }
     }
 
     fn map(gpu: &mut Device, resource_id: u32, at: u64) -> u32 {
@@ -1429,6 +1435,7 @@ mod tests {
             RESP_ERR_INVALID_PARAMETER,
             "mapped already"
         );
+        assert_eq!(blob(&mut gpu, 3, 6), RESP_ERR_INVALID_RESOURCE_ID);
         assert_eq!(blob(&mut gpu, 4, 2), RESP_ERR_INVALID_PARAMETER, "not free");
         assert_eq!(map(&mut gpu, 4, REGION / PAGE), RESP_ERR_INVALID_PARAMETER);
         assert_eq!(
