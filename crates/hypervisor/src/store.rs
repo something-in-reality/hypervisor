@@ -1,6 +1,6 @@
 //! The guests of `~/.hypervisor`. A guest is a directory there that holds a `config.toml`.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -82,6 +82,9 @@ impl Store {
     }
 }
 
+/// The most bytes that a log keeps.
+const LOG: u64 = 64 << 20;
+
 /// A guest's files.
 #[derive(Clone, Debug)]
 pub struct Guest {
@@ -126,6 +129,16 @@ impl Guest {
         Ok(Config::parse(&text)?)
     }
 
+    /// Empties each log that has grown past [`LOG`]: the guest writes one of them, and what it does wrong the other.
+    pub fn bound_logs(&self) -> io::Result<()> {
+        for log in [self.log(), self.console_log()] {
+            if fs::metadata(&log)?.len() > LOG {
+                File::options().write(true).open(&log)?.set_len(0)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the guest's file was written after `time`.
     pub fn changed_since(&self, time: SystemTime) -> io::Result<bool> {
         Ok(fs::metadata(self.config())?.modified()? > time)
@@ -164,6 +177,13 @@ mod tests {
         let vm = store.guest("vm").unwrap();
         fs::write(vm.log(), "").unwrap();
         assert_eq!(store.last().unwrap().name, "vm");
+
+        let console = File::create(vm.console_log()).unwrap();
+        for (length, kept) in [(LOG, LOG), (LOG + 1, 0)] {
+            console.set_len(length).unwrap();
+            vm.bound_logs().unwrap();
+            assert_eq!(console.metadata().unwrap().len(), kept);
+        }
 
         let written = fs::metadata(vm.config()).unwrap().modified().unwrap();
         assert!(!vm.changed_since(written).unwrap());

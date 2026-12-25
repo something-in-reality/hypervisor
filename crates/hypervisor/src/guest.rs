@@ -316,6 +316,7 @@ impl Running {
         loop {
             match self.received.recv_timeout(TICK) {
                 Err(RecvTimeoutError::Timeout) => {
+                    let _ = self.guest.bound_logs();
                     let enough = room::enough(&self.guest.disk(), paused).unwrap_or(true);
                     if enough == paused {
                         paused = self.pause(machine, !enough);
@@ -486,7 +487,7 @@ impl Links<'_> {
             }
         }
         if self.input.lock().unwrap().is_none()
-            && let Ok(connection) = self.machine.connect(protocol::INPUT_PORT)
+            && let Ok(connection) = dial(self.machine, protocol::INPUT_PORT, TICK)
         {
             log!("connected the guest's input devices");
             *self.input.lock().unwrap() = Some(connection);
@@ -497,9 +498,14 @@ impl Links<'_> {
 
 /// Connects to the guest's agent, which then has `limit` for each answer.
 fn connect(machine: &Machine, limit: Duration) -> io::Result<Agent<Connection>> {
-    let connection = machine.connect(protocol::PORT)?;
+    dial(machine, protocol::PORT, limit).map(Agent::new)
+}
+
+/// Connects to `port` of the guest, which ends the connection if it lets a read or a write wait for `limit`.
+fn dial(machine: &Machine, port: u32, limit: Duration) -> io::Result<Connection> {
+    let connection = machine.connect(port)?;
     for timeout in [Timeout::Recv, Timeout::Send] {
         set_socket_timeout(&connection, timeout, Some(limit))?;
     }
-    Ok(Agent::new(connection))
+    Ok(connection)
 }
