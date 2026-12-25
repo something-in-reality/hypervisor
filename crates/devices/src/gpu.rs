@@ -371,8 +371,13 @@ fn kernel(features: u64) -> bool {
 /// The host-visible region's size: the guest's mapped Vulkan memory at once.
 pub const REGION: u64 = 8 << 30;
 
-/// The most bytes that the guest's 2D resources have together: sixteen displays' worth of a console's.
+/// The most bytes that the guest's 2D resources have together, each in pages of its own: sixteen displays' worth of
+/// a console's.
 const IMAGES: usize = 1 << 30;
+
+/// The most blobs at once: as many allocations as Vulkan promises a program (`maxMemoryAllocationCount`). Each
+/// holds two of the process's 10240 descriptors.
+const BLOBS: usize = 4096;
 
 impl<R: Renderer, H: Host> Gpu<R, H> {
     /// A device of guest `guest` with `MAX_SCANOUTS` scanouts and no display plugged in, forwarding to
@@ -554,8 +559,9 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
                 let (c, _) = parse::<resource_create_2d>(body)?;
                 self.is_new(c.resource_id)?;
                 let size = image_size(c.width, c.height).ok_or(RESP_ERR_INVALID_PARAMETER)?;
-                let held: usize = self.images.values().map(|image| image.pixels.len()).sum();
-                if held + size > IMAGES {
+                let pages = |len: usize| len.next_multiple_of(PAGE as usize);
+                let held = self.images.values().map(|image| pages(image.pixels.len()));
+                if held.sum::<usize>() + pages(size) > IMAGES {
                     return Err(RESP_ERR_OUT_OF_MEMORY);
                 }
                 let pixels = H::Pixels::zeroed(size).ok_or(RESP_ERR_OUT_OF_MEMORY)?;
@@ -743,6 +749,9 @@ impl<R: Renderer, H: Host> Gpu<R, H> {
             CMD_RESOURCE_CREATE_BLOB => {
                 let (c, rest) = parse::<resource_create_blob>(body)?;
                 self.is_new(c.resource_id)?;
+                if self.blobs.len() == BLOBS {
+                    return Err(RESP_ERR_OUT_OF_MEMORY);
+                }
                 let entries = entries(rest, c.nr_entries)?;
                 let iovecs = match c.blob_mem {
                     BLOB_MEM_GUEST | BLOB_MEM_HOST3D_GUEST => Some(iovecs(&entries, memory)?),
@@ -1462,6 +1471,42 @@ mod tests {
         unmap(&mut gpu, CMD_RESOURCE_UNREF);
         assert_eq!(world.calls(), ["unref 3"]);
         assert_eq!(mappings(), 0);
+    }
+
+    #[test]
+    fn what_the_resources_hold_together_is_limited() {
+        let (mut gpu, _) = device();
+        picture(&mut gpu, &[]);
+        // A pixel takes a page, and the picture has one.
+        let create = |gpu: &mut Device, resource_id, width, height| {
+            let create = resource_create_2d {
+                resource_id,
+                format: FORMAT_B8G8R8X8_UNORM,
+                width,
+                height,
+            };
+            type_of(&ask(gpu, CMD_RESOURCE_CREATE_2D, create.as_bytes()))
+        };
+        // Four large ones, the last of two rows less, leave four pages.
+        for (resource_id, less) in [(2, 0), (3, 0), (4, 0), (5, 2)] {
+            let made = create(&mut gpu, resource_id, SIDE_MAX, SIDE_MAX - less);
+            assert_eq!(made, RESP_OK_NODATA);
+        }
+        for resource_id in 6..9 {
+            assert_eq!(create(&mut gpu, resource_id, 1, 1), RESP_OK_NODATA);
+        }
+        assert_eq!(create(&mut gpu, 9, 1, 1), RESP_ERR_OUT_OF_MEMORY);
+
+        let first = 10;
+        for n in 0..BLOBS {
+            let mapped = blob(&mut gpu, first + n as u32, n as u64);
+            assert_eq!(mapped, RESP_OK_MAP_INFO);
+        }
+        let next = first + BLOBS as u32;
+        assert_eq!(blob(&mut gpu, next, BLOBS as u64), RESP_ERR_OUT_OF_MEMORY);
+        let unref = (CMD_RESOURCE_UNREF, 0);
+        send(&mut gpu, &Ram(vec![]), unref, &[id(first).as_bytes()]);
+        assert_eq!(blob(&mut gpu, next, 0), RESP_OK_MAP_INFO);
     }
 
     #[test]
