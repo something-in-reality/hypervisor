@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use dispatch2::{DispatchQueue, run_on_main};
 use hypervisor_core::display::offscreen::{Mode as OffscreenMode, mode as offscreen_mode};
-use hypervisor_core::display::{Event, Refresh};
+use hypervisor_core::display::{Event, Newest, Refresh};
 use hypervisor_core::input::{Keyboard, Output};
 use hypervisor_core::log;
 use hypervisor_core::protocol::{Device, InputEvent};
@@ -31,6 +31,7 @@ use hypervisor_devices::gpu::{Answer, Cursor, Display, Frame, MAX_SCANOUTS};
 use objc2::MainThreadMarker;
 use objc2_quartz_core::CACurrentMediaTime;
 
+use input::PointerImage;
 pub(crate) use input::monitor_keys;
 pub use presenter::FrameBuffer;
 use presenter::{Destination, Presenter};
@@ -77,6 +78,8 @@ struct Screen {
     size: Mutex<Display>,
     /// The request for the Mac display's full refresh rate while the guest is in use.
     refresh: Mutex<Refresh>,
+    /// The guest's pointer image, for the main thread; the Mac's arrow until the guest gives one.
+    pointer: Mutex<Newest<PointerImage>>,
 }
 
 impl Screens {
@@ -237,6 +240,7 @@ impl Screens {
             presenter,
             size: Mutex::new(mode),
             refresh: Mutex::default(),
+            pointer: Mutex::default(),
         };
         *self.0.slots[index].lock().unwrap() = Some(Arc::new(screen));
         log!(
@@ -330,7 +334,20 @@ impl Screens {
     /// The guest's pointer image on a display becomes the Mac cursor's image over its view; where
     /// the guest shows none, a clear one.
     pub fn cursor(&self, cursor: Cursor) {
-        input::cursor(cursor);
+        let (index, image) = match cursor {
+            Cursor::Image {
+                scanout,
+                hot,
+                pixels,
+            } => (scanout, PointerImage::new(&pixels, hot)),
+            Cursor::Hidden { scanout } => (scanout, PointerImage::clear()),
+        };
+        let (Some(screen), Some(image)) = (self.screen(index), image) else {
+            return;
+        };
+        if screen.pointer.lock().unwrap().put(image) {
+            DispatchQueue::main().exec_async(move || input::pointer_changed(index));
+        }
     }
 }
 

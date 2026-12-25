@@ -8,10 +8,9 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
-use dispatch2::DispatchQueue;
 use hypervisor_core::input::Pointer;
 use hypervisor_core::protocol::InputEvent;
-use hypervisor_devices::gpu::{CURSOR, Cursor};
+use hypervisor_devices::gpu::CURSOR;
 use objc2::rc::Retained;
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
@@ -37,35 +36,47 @@ use objc2_quartz_core::{CACurrentMediaTime, CADisplayLink, CAFrameRateRange};
 use super::Screens;
 use super::window;
 
-/// A cursor image, which the main thread makes the view's cursor from.
-struct CursorImage(CFRetained<CGImage>);
+/// The guest's pointer image.
+pub(super) struct PointerImage {
+    image: CFRetained<CGImage>,
+    /// The hot spot in the image's pixels.
+    hot: (u32, u32),
+}
 
 #[expect(unsafe_code, reason = "a CGImage is immutable and thread-safe")]
-unsafe impl Send for CursorImage {}
+unsafe impl Send for PointerImage {}
 
-/// A `CURSOR`-pixel square image of B8G8R8A8 rows with premultiplied alpha, as DRM's cursor
-/// planes take.
-fn cursor_image(pixels: &[u8]) -> Option<CFRetained<CGImage>> {
-    let side = CURSOR as usize;
-    let data = CFData::from_bytes(pixels);
-    let provider = CGDataProvider::with_cf_data(Some(&data))?;
-    let space = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) }?;
-    unsafe {
-        CGImage::new(
-            side,
-            side,
-            8,
-            32,
-            side * 4,
-            Some(&space),
-            CGBitmapInfo(
-                CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
-            ),
-            Some(&provider),
-            std::ptr::null(),
-            false,
-            CGColorRenderingIntent::RenderingIntentDefault,
-        )
+impl PointerImage {
+    /// A `CURSOR`-pixel square image of B8G8R8A8 rows with premultiplied alpha, as DRM's cursor
+    /// planes take, with its hot spot.
+    pub(super) fn new(pixels: &[u8], hot: (u32, u32)) -> Option<PointerImage> {
+        let side = CURSOR as usize;
+        let data = CFData::from_bytes(pixels);
+        let provider = CGDataProvider::with_cf_data(Some(&data))?;
+        let space = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) }?;
+        let image = unsafe {
+            CGImage::new(
+                side,
+                side,
+                8,
+                32,
+                side * 4,
+                Some(&space),
+                CGBitmapInfo(
+                    CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
+                ),
+                Some(&provider),
+                std::ptr::null(),
+                false,
+                CGColorRenderingIntent::RenderingIntentDefault,
+            )
+        }?;
+        Some(PointerImage { image, hot })
+    }
+
+    /// An image that shows nothing.
+    pub(super) fn clear() -> Option<PointerImage> {
+        PointerImage::new(&[0; (CURSOR * CURSOR * 4) as usize], (0, 0))
     }
 }
 
@@ -206,26 +217,15 @@ impl Screens {
     }
 }
 
-/// The guest's pointer image on a display becomes the Mac cursor's image over its view; where the
-/// guest shows none, a clear one.
-pub(super) fn cursor(cursor: Cursor) {
-    let (scanout, hot, pixels) = match cursor {
-        Cursor::Image {
-            scanout,
-            hot,
-            pixels,
-        } => (scanout, hot, pixels),
-        Cursor::Hidden { scanout } => (scanout, (0, 0), vec![0; (CURSOR * CURSOR * 4) as usize]),
-    };
-    let Some(image) = cursor_image(&pixels) else {
+/// Display `index`'s view takes the guest's pointer image, on the main thread.
+pub(super) fn pointer_changed(index: usize) {
+    let Some(view) = window::view(index) else {
         return;
     };
-    let shown = Shown::Image(CursorImage(image), hot);
-    DispatchQueue::main().exec_async(move || {
-        if let Some(view) = window::view(scanout) {
-            view.show(shown);
-        }
-    });
+    if let Some(screen) = view.ivars().screens.screen(index) {
+        screen.pointer.lock().unwrap().looked();
+    }
+    view.cursor_changed();
 }
 
 /// Asks display `index`'s Mac display for its full refresh rate, on the main thread.
@@ -243,20 +243,11 @@ pub(super) fn set_rate(index: usize, rate: f32) {
     }
 }
 
-/// What the Mac's cursor shows over a display's view.
-enum Shown {
-    /// The Mac's arrow: the guest has given no pointer image.
-    Arrow,
-    /// The guest's pointer image, with its hot spot in the image's pixels.
-    Image(CursorImage, (u32, u32)),
-}
-
 pub(super) struct ViewIvars {
     screens: Screens,
     /// The display the view shows.
     index: usize,
     pointer: RefCell<Pointer>,
-    shown: RefCell<Shown>,
     /// The display link whose frame rate is the request for the display's full refresh rate,
     /// paused while the guest is quiet.
     link: OnceCell<Retained<CADisplayLink>>,
@@ -364,7 +355,6 @@ impl InputView {
             screens,
             index,
             pointer: RefCell::default(),
-            shown: RefCell::new(Shown::Arrow),
             link: OnceCell::new(),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -402,28 +392,17 @@ impl InputView {
         self.ivars().screens.input(events);
     }
 
-    /// The guest's pointer image changed.
-    fn show(&self, shown: Shown) {
-        *self.ivars().shown.borrow_mut() = shown;
-        self.cursor_changed();
-    }
-
     /// The cursor the view gives the Mac's pointer: the guest's image, sized as the frame is
     /// shown. `None`, the Mac's arrow, while the guest has given no image.
     fn cursor(&self) -> Option<Retained<NSCursor>> {
-        let ivars = self.ivars();
+        let screen = self.ivars().screens.screen(self.ivars().index)?;
         // Scanout pixels to the view's points; the frame fills the view.
-        let width = ivars
-            .screens
-            .size(ivars.index)
-            .map_or(0, |size| size.pixels.0);
+        let width = screen.size.lock().unwrap().pixels.0;
         let scale = self.bounds().size.width / f64::from(width.max(1));
         let side = hypervisor_core::display::cursor_points(CURSOR, width, self.bounds().size.width);
         let size = CGSize::new(side, side);
-        let shown = ivars.shown.borrow();
-        let Shown::Image(CursorImage(image), hot) = &*shown else {
-            return None;
-        };
+        let pointer = screen.pointer.lock().unwrap();
+        let PointerImage { image, hot } = pointer.get()?;
         let image = NSImage::initWithCGImage_size(NSImage::alloc(), image, size);
         // The hot spot is from the image's top left, in points.
         let hot = CGPoint::new(f64::from(hot.0) * scale, f64::from(hot.1) * scale);

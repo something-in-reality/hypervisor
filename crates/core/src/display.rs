@@ -155,6 +155,42 @@ impl<F, A> Mailbox<F, A> {
     }
 }
 
+/// The newest of the values that one thread hands to another. The other is told of the first, and comes to look
+/// when it can; until then a newer value takes the place of the last, so none are queued.
+pub struct Newest<T> {
+    value: Option<T>,
+    /// Whether the other thread is told and has not looked.
+    told: bool,
+}
+
+impl<T> Default for Newest<T> {
+    fn default() -> Self {
+        Self {
+            value: None,
+            told: false,
+        }
+    }
+}
+
+impl<T> Newest<T> {
+    /// Hands over `value`; returns whether the other thread is to be told.
+    #[must_use]
+    pub fn put(&mut self, value: T) -> bool {
+        self.value = Some(value);
+        !std::mem::replace(&mut self.told, true)
+    }
+
+    /// The other thread came to look: it is told of the next value again.
+    pub fn looked(&mut self) {
+        self.told = false;
+    }
+
+    /// The newest value, if there was one.
+    pub fn get(&self) -> Option<&T> {
+        self.value.as_ref()
+    }
+}
+
 /// The count, sum and maximum of a duration's samples, in seconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Samples {
@@ -672,6 +708,18 @@ mod tests {
         assert_eq!(cursor_points(64, 2560, 2560.0), 64.0);
         // A window two thirds of the built-in panel.
         assert_eq!(cursor_points(64, 2400, 1200.0), 32.0);
+    }
+
+    #[test]
+    fn many_values_between_two_looks_are_one_message() {
+        let mut newest = Newest::default();
+        let mut told = |from| {
+            let told = (from..from + 1000).filter(|&n| newest.put(n)).count();
+            newest.looked();
+            (told, newest.get().copied())
+        };
+        assert_eq!(told(0), (1, Some(999)));
+        assert_eq!(told(1000), (1, Some(1999)));
     }
 
     #[test]
