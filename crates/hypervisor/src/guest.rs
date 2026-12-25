@@ -68,12 +68,19 @@ pub fn run(store: &Store, name: Option<&str>) -> Result<(), Error> {
     };
     let guest = guest.inspect_err(alert)?;
     log(&guest)?;
-    if control::state(&guest.socket()).is_some() {
-        return match shown {
-            true => command::show(&guest),
-            false => Ok(()),
-        };
-    }
+    // Another process runs the guest, or ends, and then this one follows it.
+    let _claim = loop {
+        if let Some(claim) = guest.claim()? {
+            break claim;
+        }
+        if control::state(&guest.socket()).is_some() {
+            return match shown {
+                true => command::show(&guest),
+                false => Ok(()),
+            };
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
     log!("{}", command::BEGINS);
     raise_descriptors();
     let (events, received) = mpsc::channel();

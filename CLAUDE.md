@@ -41,7 +41,8 @@ module does.
 ## The app
 
 - **One process is one guest**, since virglrenderer starts once in a process. A second guest is a second
-  instance of the app.
+  instance of the app. The process holds a lock on the guest's directory: another one for the same guest shows
+  the first's displays and ends, or takes over once the first has ended.
 - **A disk never runs twice**: Virtualization holds an exclusive lock on it for as long as a machine runs. A lock
   of the app's own would shut its own machine out.
 - AppKit has the main thread. The guest's thread (`guest::Running::run`) boots a machine, waits for one

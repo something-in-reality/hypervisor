@@ -1,6 +1,6 @@
 //! The guests of `~/.hypervisor`. A guest is a directory there that holds a `config.toml`.
 
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -139,6 +139,16 @@ impl Guest {
         Ok(())
     }
 
+    /// Makes this process the guest's one for as long as it keeps what this returns; `None` while it is another's.
+    pub fn claim(&self) -> Result<Option<File>, Error> {
+        let directory = File::open(&self.directory).map_err(file(&self.directory))?;
+        match directory.try_lock() {
+            Ok(()) => Ok(Some(directory)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(file(&self.directory)(error)),
+        }
+    }
+
     /// Whether the guest's file was written after `time`.
     pub fn changed_since(&self, time: SystemTime) -> io::Result<bool> {
         Ok(fs::metadata(self.config())?.modified()? > time)
@@ -177,6 +187,11 @@ mod tests {
         let vm = store.guest("vm").unwrap();
         fs::write(vm.log(), "").unwrap();
         assert_eq!(store.last().unwrap().name, "vm");
+
+        let claim = vm.claim().unwrap();
+        assert!(claim.is_some() && vm.claim().unwrap().is_none());
+        drop(claim);
+        assert!(vm.claim().unwrap().is_some());
 
         let console = File::create(vm.console_log()).unwrap();
         for (length, kept) in [(LOG, LOG), (LOG + 1, 0)] {
