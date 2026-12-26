@@ -71,8 +71,13 @@ impl Pasteboard {
                     }
                     let count = pasteboard.changeCount();
                     if count != seen {
-                        seen = count;
-                        changed(kinds(&pasteboard));
+                        // The count rises when a program clears the pasteboard, before it puts in what it copies:
+                        // an empty one is looked at again.
+                        let kinds = kinds(&pasteboard);
+                        if !kinds.is_empty() {
+                            seen = count;
+                            changed(kinds);
+                        }
                     }
                 });
             }

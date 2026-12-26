@@ -119,6 +119,8 @@ pasteboard() {
 }
 hash() { shasum -a 256 | cut -d" " -f1; }
 
+# What `copy` puts on the pasteboard comes 300 ms after the clearing, so that the app looks at it in between.
+clear='p.clearContents; $.NSThread.sleepForTimeInterval(0.3);'
 copy() {
   file="$PWD/clip/a file"
   mkdir -p clip
@@ -126,13 +128,13 @@ copy() {
   sum=$(hash <"$file")
   case $1 in
     text)
-      pasteboard "p.clearContents; p.setStringForType(\"from the Mac, ü $sum\", \$.NSPasteboardTypeString)" >&2
+      pasteboard "$clear p.setStringForType(\"from the Mac, ü $sum\", \$.NSPasteboardTypeString)" >&2
       echo "from the Mac, ü $sum" ;;
     picture)
-      pasteboard "p.clearContents; p.setDataForType(\$.NSData.dataWithContentsOfFile(\"$file\"), \$.NSPasteboardTypePNG)" >&2
+      pasteboard "$clear p.setDataForType(\$.NSData.dataWithContentsOfFile(\"$file\"), \$.NSPasteboardTypePNG)" >&2
       echo "$sum" ;;
     file)
-      pasteboard "p.clearContents; p.writeObjects(\$([\"$file\", \"$PWD/clip\"].map(path => \$.NSURL.fileURLWithPath(path))))" >&2
+      pasteboard "$clear p.writeObjects(\$([\"$file\", \"$PWD/clip\"].map(path => \$.NSURL.fileURLWithPath(path))))" >&2
       echo "a file $sum" ;;
   esac
 }
