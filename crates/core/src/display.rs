@@ -230,8 +230,8 @@ impl fmt::Display for Samples {
     }
 }
 
-/// How long a window of frames runs before its [`Report`], unless [`Frames::every`] says.
-const WINDOW: f64 = 5.0;
+/// How long a window of frames runs before its [`Report`], in seconds.
+const WINDOW: f64 = 1.0;
 
 /// A pause between flushes after which a frame stands alone: macOS reports a frame as presented
 /// only when the next one is, so a frame that a pause follows has no time on the screen.
@@ -251,8 +251,6 @@ pub struct Frames {
     window: Report,
     /// Frames whose drawable was never shown.
     unshown: u64,
-    /// The seconds a window runs before its report, if not [`WINDOW`].
-    every: Option<f64>,
 }
 
 /// A window of presented frames; times are `mean/max` in milliseconds.
@@ -322,14 +320,6 @@ impl fmt::Display for Report {
 }
 
 impl Frames {
-    /// Frames whose windows report every `seconds`.
-    pub fn every(seconds: f64) -> Self {
-        Self {
-            every: Some(seconds),
-            ..Self::default()
-        }
-    }
-
     /// A key went down at `now`: the next frame flushed is its answer.
     pub fn pressed(&mut self, now: f64) {
         self.pressed.get_or_insert(now);
@@ -364,7 +354,7 @@ impl Frames {
     }
 
     /// A frame flushed at `flushed` was presented at `time`; returns the window's report once it
-    /// has run 5 s. A frame that a pause followed is not counted.
+    /// has run its time. A frame that a pause followed is not counted.
     pub fn presented(&mut self, flushed: f64, time: f64) -> Option<Report> {
         if self.flushed - flushed >= PAUSE && time >= self.flushed {
             return None;
@@ -377,7 +367,7 @@ impl Frames {
         self.last = time;
         self.window.screen.add(time - flushed);
         let seconds = time - self.since;
-        (seconds >= self.every.unwrap_or(WINDOW)).then(|| Report {
+        (seconds >= WINDOW).then(|| Report {
             frames: self.window.screen.count() - 1,
             seconds,
             ..std::mem::take(&mut self.window)
@@ -678,21 +668,21 @@ mod tests {
     }
 
     #[test]
-    fn a_window_reports_after_five_seconds() {
+    fn a_window_reports_after_a_second() {
         let mut frames = Frames::default();
         let mut report = None;
-        // 100 frames/s for 5 s, each on the screen 10 ms after its flush, one interval of 35 ms.
+        // 100 frames/s for a second, each on the screen 10 ms after its flush, one interval of 35 ms.
         let mut time = 1.0;
-        for frame in 0..=501 {
-            time += if frame == 250 { 0.035 } else { 0.01 };
+        for frame in 0..=101 {
+            time += if frame == 50 { 0.035 } else { 0.01 };
             frames.flushed(time);
             frames.drawable(time, time + 0.001);
             frames.copied(time + 0.001, time + 0.003, time + 0.004);
             report = report.or(frames.presented(time, time + 0.01));
         }
         let report = report.expect("a report");
-        assert_eq!(report.frames, 498);
-        assert!((report.seconds - 5.005).abs() < 1e-6);
+        assert_eq!(report.frames, 98);
+        assert!((report.seconds - 1.005).abs() < 1e-6);
         assert!((report.longest - 0.035).abs() < 1e-9);
         assert!((report.screen.mean() - 10.0).abs() < 1e-6);
         assert!((report.drawable.mean() - 1.0).abs() < 1e-6);

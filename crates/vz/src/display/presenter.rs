@@ -201,10 +201,6 @@ impl Presenter {
             }
             _ => None,
         };
-        let frames = match overlay {
-            Some(_) => Frames::every(1.0),
-            None => Frames::default(),
-        };
         let presenter = Arc::new(Self {
             index,
             destination,
@@ -212,7 +208,7 @@ impl Presenter {
             mailbox: Mutex::new(Mailbox::new(Clock::new(refresh))),
             staged: Condvar::new(),
             due: Condvar::new(),
-            frames: Mutex::new(frames),
+            frames: Mutex::default(),
             overlay,
         });
         let thread = Arc::clone(&presenter);
@@ -478,25 +474,23 @@ impl Presenter {
         if time == 0.0 {
             return self.unshown();
         }
-        let mut frames = self.frames.lock().unwrap();
-        let report = frames.presented(flushed, time);
-        if let Some(report) = report {
+        let report = self.frames.lock().unwrap().presented(flushed, time);
+        if let (Some(report), Some(overlay)) = (report, &self.overlay) {
             log!("display {index}: {report}");
-            if let Some(overlay) = &self.overlay {
-                // A transaction of its own, as this thread has no run loop.
-                CATransaction::begin();
-                CATransaction::setDisableActions(true);
-                // A string, which a text layer takes.
-                unsafe { overlay.setString(Some(&NSString::from_str(&report.readout()))) };
-                CATransaction::commit();
-                CATransaction::flush();
-            }
+            // A transaction of its own, as this thread has no run loop.
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            // A string, which a text layer takes.
+            unsafe { overlay.setString(Some(&NSString::from_str(&report.readout()))) };
+            CATransaction::commit();
+            CATransaction::flush();
         }
     }
 
     /// A frame was not shown, for want of a drawable or since macOS dropped it.
     fn unshown(&self) {
-        if let Some(unshown) = self.frames.lock().unwrap().unshown() {
+        let unshown = self.frames.lock().unwrap().unshown();
+        if let Some(unshown) = unshown {
             log!("display {}: {unshown} frames not shown", self.index);
         }
     }
